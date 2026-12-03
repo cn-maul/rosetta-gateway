@@ -153,6 +153,8 @@ export const router = createHashRouter([
         handle: { title: '设置', adminOnly: true },
         loader: authedLoader(true),
       },
+      { path: '/wallet', element: <Navigate to="/account" replace /> },
+      { path: '/profile', element: <Navigate to="/account" replace /> },
       { path: '*', element: <Navigate to="/" replace /> },
     ],
   },

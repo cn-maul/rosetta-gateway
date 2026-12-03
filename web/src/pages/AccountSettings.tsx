@@ -1,8 +1,9 @@
-import { useState, useSyncExternalStore } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Button, Input, Label, TextField, toast } from '@heroui/react'
 import { api, ApiFail, saveToken, session } from '../api'
 import { fmtTokens } from '../fmt'
+import type { Stats } from '../types'
 import { checkPasswordStrength } from '../password'
 import { PageHeader } from '../ui/PageHeader'
 import { SectionCard } from '../ui/SectionCard'
@@ -17,6 +18,22 @@ export function AccountSettings() {
   const [confirmPwd, setConfirmPwd] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  const [stats, setStats] = useState<Stats | null>(null)
+
+  // 进入页面拉一次实时统计：/me 的配额是登录瞬间快照，页面常开不会更新。
+  // 失败时静默保留 me 的值，不弹错。
+  useEffect(() => {
+    let cancelled = false
+    api
+      .stats()
+      .then((s) => {
+        if (!cancelled) setStats(s)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const submit = async () => {
     if (busy) return
@@ -47,8 +64,8 @@ export function AccountSettings() {
     }
   }
 
-  const quotaTokens = me.me?.quota_tokens ?? 0
-  const usedTokens = me.me?.used_tokens ?? 0
+  const quotaTokens = stats?.quota_tokens ?? me.me?.quota_tokens ?? 0
+  const usedTokens = stats?.used_tokens ?? me.me?.used_tokens ?? 0
   const quotaExhausted = quotaTokens > 0 && usedTokens >= quotaTokens
 
   return (
