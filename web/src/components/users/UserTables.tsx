@@ -1,7 +1,7 @@
 import { Button, Table } from '@heroui/react'
 import { DataTable } from '../../ui/DataTable'
 import { StatusChip } from '../../ui/StatusChip'
-import { fmtTokens, fmtBalance, fmtRemainder } from '../../fmt'
+import { fmtTokens } from '../../fmt'
 import { canDeleteGroup, deleteBlockedTitle, useGroupNames } from './groupUtils'
 import type { Group, User } from '../../types'
 
@@ -45,7 +45,6 @@ export function UsersTable({ users, groups, loading, err, pending, onEdit, onPas
               <Table.Column>分组</Table.Column>
               <Table.Column className="text-right">密钥数量</Table.Column>
               <Table.Column className="text-right">总 token 用量</Table.Column>
-              <Table.Column className="text-right">余额</Table.Column>
               <Table.Column className="text-right">操作</Table.Column>
             </Table.Header>
             <Table.Body>
@@ -74,22 +73,6 @@ export function UsersTable({ users, groups, loading, err, pending, onEdit, onPas
                   <Table.Cell className="text-right tabular-nums">
                     {fmtTokens(u.used_tokens)}
                     {u.quota_tokens > 0 ? <span className="text-muted"> / {fmtTokens(u.quota_tokens)}</span> : null}
-                  </Table.Cell>
-                  <Table.Cell className="text-right tabular-nums">
-                    {/* 「不限」与「0.00 元」是相反的两种状态，绝不能都渲染成 0。 */}
-                    <span className={u.balance_unlimited ? 'text-muted' : ''}>
-                      {fmtBalance(u.balance_cents, u.balance_unlimited)}
-                    </span>
-                    {/* 待结算余数：低单价时一次调用不足一分，余额长时间不动。
-                        不看到它管理员会以为扣费坏了。 */}
-                    {fmtRemainder(u.balance_remainder ?? 0) ? (
-                      <span className="text-muted ml-1 tabular-nums">+{fmtRemainder(u.balance_remainder ?? 0)}</span>
-                    ) : null}
-                    {!u.balance_unlimited && u.balance_cents === 0 ? (
-                      <div>
-                        <StatusChip tone="err">已用尽</StatusChip>
-                      </div>
-                    ) : null}
                   </Table.Cell>
                   <Table.Cell>
                     <div className="flex flex-wrap items-center justify-end gap-1">

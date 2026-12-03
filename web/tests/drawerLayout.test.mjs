@@ -30,8 +30,8 @@ test('AppDrawer 把宽度写在 Dialog 的 style 上，不写在 Content 的 cla
 
 test('请求详情抽屉只讲错误，不再重复表格里的字段', () => {
   const drawer = src('../src/components/UsageDetailDrawer.tsx')
-  // 表格里已经有：模型、密钥、Token、速度、耗时、费用、协议、IP。
-  for (const dup of ['Token 用量', '调用密钥', '公开模型名', '输出速度', '记录费用', '首字 / 总耗时']) {
+  // 表格里已经有：模型、密钥、Token、速度、耗时、协议、IP。
+  for (const dup of ['Token 用量', '调用密钥', '公开模型名', '输出速度', '首字 / 总耗时']) {
     assert.ok(!drawer.includes(dup), `抽屉不该再重复表格已显示的「${dup}」`)
   }
   // 错误详情三件套必须还在。

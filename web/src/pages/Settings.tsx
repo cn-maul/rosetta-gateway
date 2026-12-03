@@ -30,7 +30,6 @@ import { SectionCard } from '../ui/SectionCard'
 import { StatusChip } from '../ui/StatusChip'
 import { fmtNum } from '../fmt'
 import { MODEL_DEFAULT_FALLBACKS, RUNTIME_DEFAULTS } from '../generated/defaults'
-import { PriceSettings } from '../components/PriceSettings'
 import { SiteBrandCard } from '../components/settings/SiteBrandCard'
 import { TokenField } from '../ui/TokenField'
 import { parseTokenCount } from '../tokenCount'
@@ -44,7 +43,7 @@ import type { PruneResult } from '../types'
  * 提供管理面读取接口。
  */
 
-type TabKey = 'site' | 'model' | 'runtime' | 'price'
+type TabKey = 'site' | 'model' | 'runtime'
 
 const TABS: { key: TabKey; label: string }[] = [
   { key: 'site', label: '站点' },
@@ -53,9 +52,6 @@ const TABS: { key: TabKey; label: string }[] = [
   // 这里曾有一个「安全」页，放的是独立于 users 表的管理密码（另有一份凭据文件兜底）。
   // 统一认证后管理密码就是 users 表里某个用户的密码，已由「我的账号」（自助改）
   // 与「用户管理」（管理员重置）各自承担，所以整块删除 —— 不要在这里加回跳转提示之类的残件。
-  // 改价只影响**此后**的用量：历史费用在落库时已按当时的价固化，
-  // 所以这里改的是「往后怎么算」，不是「重算历史」。
-  { key: 'price', label: '模型价格' },
 ]
 
 // 运行时推荐默认值由 Go 侧生成（go generate ./internal/config）。
@@ -187,9 +183,6 @@ export function Settings() {
   // 单独一个输入框而不是改全局配置：手动剪枝是「现在就要收掉」，改配置是
   // 「以后都这么保留」，两者混在一个控件里会让人以为改一次就永久生效。
   const [keepDays, setKeepDays] = useState('')
-
-  // 价格页签是独立组件、自己拉数据；外层「刷新」按钮通过计数器触发它的重拉。
-  const [priceRefresh, setPriceRefresh] = useState(0)
 
   const formRef = useRef(form)
   formRef.current = form
@@ -409,8 +402,7 @@ export function Settings() {
   }, [form.upstream_timeout_ms, form.stream_first_token_timeout_ms, form.failover_max_targets])
 
   const refresh = () => {
-    if (tab === 'price') setPriceRefresh((n) => n + 1)
-    else void load()
+    void load()
   }
 
   const loadFailedBlock = (
@@ -498,9 +490,9 @@ export function Settings() {
       <PageHeader
         title="设置"
         actions={
-          // 站点与价格两个页签各有自己的数据源，外层这个按钮只重取「设置」本体，
-          // 所以在那两个页签上不出现 —— 免得点了没反应。
-          tab === 'site' || tab === 'price' ? undefined : (
+          // 站点页签有自己的数据源，外层这个按钮只重取「设置」本体，
+          // 所以在该页签上不出现 —— 免得点了没反应。
+          tab === 'site' ? undefined : (
             <Button variant="secondary" size="sm" isDisabled={loading} onPress={refresh}>
               刷新
             </Button>
@@ -717,9 +709,6 @@ export function Settings() {
               </div>
             )
           ) : null}
-
-          {/* ---------- 分类 3：模型价格（独立组件，自己拉数据） ---------- */}
-          {tab === 'price' ? <PriceSettings refreshSignal={priceRefresh} /> : null}
 
         </Tabs.Panel>
       </Tabs>

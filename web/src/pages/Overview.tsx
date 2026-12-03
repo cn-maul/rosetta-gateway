@@ -19,7 +19,6 @@ import {
   CartesianGrid,
   Cell,
   ComposedChart,
-  BarChart,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -29,7 +28,7 @@ import {
 } from 'recharts'
 import { api } from '../api'
 import { RequestGeneration } from '../asyncState'
-import { fmtMoney, fmtNum, fmtPercent, fmtSec, fmtSpeed, fmtTokens } from '../fmt'
+import { fmtNum, fmtPercent, fmtSec, fmtSpeed, fmtTokens } from '../fmt'
 import * as timeRange from '../range'
 import { oneOf, usePersistedState } from '../ui/usePersistedState'
 import type { Stats, UsageGroupEntry } from '../types'
@@ -71,11 +70,10 @@ const RANGE_KEYS = RANGES.map((r) => r.key)
 const rangeDays = (key: string) => RANGES.find((r) => r.key === key)?.days ?? 1
 const rangeLabel = (key: string) => RANGES.find((r) => r.key === key)?.label ?? ''
 
-type TrendMetric = 'tokens' | 'count' | 'cost' | 'quality' | 'performance'
+type TrendMetric = 'tokens' | 'count' | 'quality' | 'performance'
 const TREND_METRICS: { key: TrendMetric; label: string }[] = [
   { key: 'tokens', label: 'Token' },
   { key: 'count', label: '请求' },
-  { key: 'cost', label: '费用' },
   { key: 'quality', label: '成功率' },
   { key: 'performance', label: '速度' },
 ]
@@ -112,16 +110,12 @@ export function Overview() {
 
   const statsGen = useRef(new RequestGeneration())
   const trendGen = useRef(new RequestGeneration())
-  const spendGen = useRef(new RequestGeneration())
   const [stats, setStats] = useState<Stats | null>(null)
   const [statsErr, setStatsErr] = useState('')
   const [statsLoading, setStatsLoading] = useState(true)
   const [byDay, setByDay] = useState<UsageGroupEntry[] | null>(null)
   const [trendErr, setTrendErr] = useState('')
   const [trendLoading, setTrendLoading] = useState(true)
-  const [byModel, setByModel] = useState<UsageGroupEntry[] | null>(null)
-  const [spendErr, setSpendErr] = useState('')
-  const [spendLoading, setSpendLoading] = useState(true)
   const [metric, setMetric] = useState<TrendMetric>(lastMetric)
 
   const loadStats = useCallback(async (requested: string) => {
@@ -160,36 +154,14 @@ export function Overview() {
     }
   }, [])
 
-  // 费用去向：与趋势图同一个区间。总览只回答「钱花在哪个模型」，
-  // 更细的按上游/用户拆解交给用量页，避免首页堆满同源表格。
-  const loadSpend = useCallback(async (requested: string) => {
-    const generation = spendGen.current.begin()
-    setSpendLoading(true)
-    setSpendErr('')
-    try {
-      const { from, to } = bounds(requested)
-      const page = await api.usageByModel(from, to, 100)
-      if (!spendGen.current.isCurrent(generation)) return
-      setByModel(page.records)
-    } catch (e) {
-      if (spendGen.current.isCurrent(generation) && !is401(e)) {
-        setSpendErr('费用去向加载失败：' + (e as Error).message)
-      }
-    } finally {
-      if (spendGen.current.isCurrent(generation)) setSpendLoading(false)
-    }
-  }, [])
-
   useEffect(() => {
     void loadStats(rangeKey)
     void loadTrend(rangeKey)
-    void loadSpend(rangeKey)
-  }, [loadStats, loadTrend, loadSpend, rangeKey])
+  }, [loadStats, loadTrend, rangeKey])
 
   const refresh = () => {
     void loadStats(rangeKey)
     void loadTrend(rangeKey)
-    void loadSpend(rangeKey)
   }
 
   const buckets = buildUsageSeries({
@@ -263,20 +235,6 @@ export function Overview() {
         </Alert>
       ) : null}
 
-      {stats && stats.cost_pending_count > 0 ? (
-        <Alert status="warning" className="mb-4">
-          <Alert.Content>
-            <Alert.Title>
-              {fmtNum(stats.cost_pending_count)} 条请求尚未计价，区间费用被低估
-            </Alert.Title>
-            <Alert.Description>
-              这些记录落库时没有可用单价。到「设置 → 模型价格」补齐后，后台对账会按差额补扣；
-              在补齐前，费用图与合计只统计已计价部分。
-            </Alert.Description>
-          </Alert.Content>
-        </Alert>
-      ) : null}
-
       {/* 侧栏 300px 在 lg 就够放，不必等到 xl：否则 1024–1280 的笔记本上
           环形图会独占一整行，卡片里大片留白。 */}
       <div className="grid items-stretch gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
@@ -343,107 +301,9 @@ export function Overview() {
       </div>
 
       <div className="mt-4">
-        <SectionCard
-          title="费用去向"
-          description="同一区间内，钱花在哪些模型上；看完整拆解去「用量与费用」"
-          actions={
-            <Button variant="ghost" size="sm" onPress={() => void navigate('/usage?tab=models')}>
-              查看全部模型
-            </Button>
-          }
-        >
-          <SpendChart rows={byModel} loading={spendLoading} error={spendErr} />
-        </SectionCard>
-      </div>
-
-      <div className="mt-4">
         <Metrics stats={stats} loading={statsLoading} />
       </div>
     </>
-  )
-}
-
-function SpendChart({
-  rows,
-  loading,
-  error,
-}: {
-  rows: UsageGroupEntry[] | null
-  loading: boolean
-  error: string
-}) {
-  if (loading && !rows) return <SkeletonBlock className="h-[260px] w-full" />
-  if (error && !rows) {
-    return (
-      <Alert status="danger">
-        <Alert.Content>
-          <Alert.Title>{error}</Alert.Title>
-        </Alert.Content>
-      </Alert>
-    )
-  }
-  const top = [...(rows ?? [])]
-    .filter((r) => r.cost > 0)
-    .sort((a, b) => b.cost - a.cost)
-    .slice(0, 8)
-  if (top.length === 0) {
-    return <ChartEmpty text={rows && rows.length > 0 ? '该区间还没有已计价费用' : '所选区间内没有调用记录'} />
-  }
-  const total = top.reduce((a, r) => a + r.cost, 0)
-  const max = top[0].cost
-  const data = top.map((r) => ({ ...r, label: r.name || r.key || '未归属' }))
-  return (
-    <div>
-      <div className="h-[260px]" role="img" aria-label={`费用最高的 ${top.length} 个模型，合计 ¥${fmtMoney(total)}`}>
-        <ResponsiveContainer width="100%" height="100%">
-          <BarChart data={data} layout="vertical" margin={{ top: 2, right: 36, bottom: 2, left: 4 }}>
-            <CartesianGrid stroke={CHART_COLORS.grid} strokeDasharray="3 5" horizontal={false} />
-            <XAxis
-              type="number"
-              domain={[0, max * 1.08]}
-              tick={{ fill: CHART_COLORS.muted, fontSize: 10.5 }}
-              axisLine={false}
-              tickLine={false}
-              tickFormatter={(v: number) => `¥${fmtMoney(v)}`}
-            />
-            <YAxis
-              type="category"
-              dataKey="label"
-              width={140}
-              tick={{ fill: CHART_COLORS.foreground, fontSize: 11 }}
-              axisLine={false}
-              tickLine={false}
-              tickFormatter={(value: string) =>
-                value.length > 18 ? value.slice(0, 17) + '…' : value
-              }
-            />
-            <Tooltip
-              cursor={{ fill: CHART_COLORS.accentSoft }}
-              content={({ active, payload }) => {
-                if (!active || !payload?.length) return null
-                const row = payload[0].payload as (typeof data)[number]
-                return (
-                  <ChartTooltipBox title={row.label}>
-                    <TooltipRow label="费用" value={`¥${fmtMoney(row.cost)}`} />
-                    <TooltipRow label="占比" value={shareText(row.cost, total)} />
-                    <TooltipRow label="请求" value={fmtNum(row.count)} />
-                    <TooltipRow label="Token" value={fmtTokens(row.tokens)} />
-                    <TooltipRow
-                      label="成功率"
-                      value={row.ok + row.err > 0 ? `${fmtPercent(row.ok / (row.ok + row.err))}%` : '—'}
-                    />
-                  </ChartTooltipBox>
-                )
-              }}
-            />
-            <Bar dataKey="cost" fill={CHART_COLORS.cost} radius={[0, 4, 4, 0]} maxBarSize={20} />
-          </BarChart>
-        </ResponsiveContainer>
-      </div>
-      <div className="text-muted mt-2 text-[11.5px]">
-        前 {top.length} 个模型合计 ¥{fmtMoney(total)}；未配置价格的模型不会出现在这里。
-      </div>
-    </div>
   )
 }
 
@@ -525,7 +385,6 @@ function TrendChart({
                 <ChartTooltipBox title={row.tip}>
                   <TooltipRow label="请求" value={fmtNum(row.count)} />
                   <TooltipRow label="Token" value={fmtTokens(row.tokens)} />
-                  <TooltipRow label="费用" value={`¥${fmtMoney(row.cost)}`} />
                   <TooltipRow
                     label="成功率"
                     value={row.rate === null ? '—（无结论样本）' : `${fmtPercent(row.rate)}%`}
@@ -546,15 +405,6 @@ function TrendChart({
               fill="url(#trend-fill)"
               dot={singleDot ? { r: 5, fill: CHART_COLORS.accent, strokeWidth: 0 } : false}
               activeDot={{ r: 4 }}
-            />
-          ) : metric === 'cost' ? (
-            <Area
-              type="monotone"
-              dataKey="cost"
-              stroke={CHART_COLORS.cost}
-              strokeWidth={2}
-              fill="url(#trend-fill)"
-              dot={singleDot ? { r: 5, fill: CHART_COLORS.cost, strokeWidth: 0 } : false}
             />
           ) : metric === 'quality' ? (
             <Area
@@ -587,7 +437,6 @@ function TrendChart({
       <div className="text-muted mt-2 text-[11.5px]">
         {metric === 'tokens' && '曲线越高表示消耗的 Token 越多；点击任意点查看对应日期的请求。'}
         {metric === 'count' && '柱高是请求次数；短请求也可能很多，请与 Token 曲线一起看。'}
-        {metric === 'cost' && '费用按落库时固化的金额汇总，改价不会回写历史。'}
         {metric === 'quality' && '成功率为成功 /（成功 + 失败），取消不算失败；整桶没有结论样本时曲线断开。'}
         {metric === 'performance' &&
           '曲线是成功请求的加权输出速度；速度下降但 Token 稳定，通常说明上游在变慢。无请求的时段断开，不显示成 0。'}
@@ -601,7 +450,6 @@ function metricLabel(metric: TrendMetric): string {
 }
 
 function metricAxis(v: number, metric: TrendMetric): string {
-  if (metric === 'cost') return `¥${fmtMoney(v)}`
   if (metric === 'tokens' || metric === 'count') return fmtTokens(v)
   if (metric === 'quality') return `${fmtPercent(v)}%`
   return fmtSpeed(v)
@@ -739,8 +587,8 @@ function CacheChart({ stats, loading }: { stats: Stats | null; loading: boolean 
 function Metrics({ stats, loading }: { stats: Stats | null; loading: boolean }) {
   if (loading && !stats) {
     return (
-      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-separator bg-separator md:grid-cols-4 lg:grid-cols-7" role="status" aria-label="正在读取指标">
-        {Array.from({ length: 7 }, (_, i) => (
+      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-separator bg-separator md:grid-cols-3 lg:grid-cols-6" role="status" aria-label="正在读取指标">
+        {Array.from({ length: 6 }, (_, i) => (
           <div key={i} className="bg-surface p-3.5">
             <SkeletonBlock className="h-3 w-14" />
             <SkeletonBlock className="mt-2 h-6 w-20" />
@@ -755,7 +603,6 @@ function Metrics({ stats, loading }: { stats: Stats | null; loading: boolean }) 
   const items = [
     { label: '请求数', value: fmtNum(stats.total_requests) },
     { label: 'Token', value: fmtTokens(stats.total_tokens) },
-    { label: '记录费用', value: `¥${fmtMoney(stats.cost)}` },
     {
       label: '成功率',
       value: denom > 0 ? `${fmtPercent(rate)}%` : '—',
@@ -768,5 +615,5 @@ function Metrics({ stats, loading }: { stats: Stats | null; loading: boolean }) 
     { label: '首字延迟', value: stats.ttfb_samples > 0 ? `${fmtSec(stats.avg_ttfb_ms)}s` : '—' },
     { label: '生成耗时', value: stats.gen_samples > 0 ? `${fmtSec(stats.avg_gen_ms)}s` : '—' },
   ]
-  return <StatStrip ariaLabel="总览精确指标" className="lg:grid-cols-7" items={items} />
+  return <StatStrip ariaLabel="总览精确指标" className="lg:grid-cols-6" items={items} />
 }

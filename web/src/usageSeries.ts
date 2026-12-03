@@ -22,8 +22,6 @@ export interface UsageBucket {
   ok: number
   /** 桶内失败请求数。 */
   err: number
-  /** 桶内固化费用合计（元）。 */
-  cost: number
   /** 桶内缓存命中 token 合计。 */
   cached: number
   /** 桶内输出速度的加权和与样本数；口径与 UsageGroupEntry.tps 一致。 */
@@ -44,7 +42,6 @@ export interface UsageDayRow {
   key: string
   count: number
   tokens: number
-  cost?: number
   ok?: number
   err?: number
   cached?: number
@@ -100,7 +97,6 @@ export function buildUsageSeries({
     date: string
     count: number
     tokens: number
-    cost: number
     ok: number
     err: number
     cached: number
@@ -115,7 +111,6 @@ export function buildUsageSeries({
       date,
       count: hit?.count ?? 0,
       tokens: hit?.tokens ?? 0,
-      cost: hit?.cost ?? 0,
       ok: hit?.ok ?? 0,
       err: hit?.err ?? 0,
       cached: hit?.cached ?? 0,
@@ -141,7 +136,6 @@ export function buildUsageSeries({
         tokens: d.tokens,
         ok: d.ok,
         err: d.err,
-        cost: d.cost,
         cached: d.cached,
         tpsSum: d.tpsSum,
         labFull: d.date.slice(5), // 09-30
@@ -185,7 +179,6 @@ export function buildUsageSeries({
       tokens: slice.reduce((a, b) => a + b.tokens, 0),
       ok: slice.reduce((a, b) => a + b.ok, 0),
       err: slice.reduce((a, b) => a + b.err, 0),
-      cost: slice.reduce((a, b) => a + b.cost, 0),
       cached: slice.reduce((a, b) => a + b.cached, 0),
       tpsSum: slice.reduce((a, b) => a + b.tpsSum, 0),
       labFull: (monthly ? labFullMonth : first.date.slice(5)) + mark,

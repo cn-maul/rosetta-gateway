@@ -13,7 +13,6 @@ const ProviderDetail = lazy(() => import('./pages/ProviderDetail').then((m) => (
 const Settings = lazy(() => import('./pages/Settings').then((m) => ({ default: m.Settings })))
 const AccessControl = lazy(() => import('./pages/AccessControl').then((m) => ({ default: m.AccessControl })))
 const AccountSettings = lazy(() => import('./pages/AccountSettings').then((m) => ({ default: m.AccountSettings })))
-const Wallet = lazy(() => import('./pages/Wallet').then((m) => ({ default: m.Wallet })))
 
 export interface RouteHandle {
   title: string
@@ -105,13 +104,6 @@ export const router = createHashRouter([
         handle: { title: '可用模型' },
         loader: authedLoader(false),
       },
-      {
-        path: '/wallet',
-        element: <Wallet />,
-        handle: { title: '余额与账单' },
-        loader: authedLoader(false),
-      },
-      { path: '/profile', element: <Navigate to="/wallet" replace /> },
       {
         path: '/keys',
         element: <AccessControl />,

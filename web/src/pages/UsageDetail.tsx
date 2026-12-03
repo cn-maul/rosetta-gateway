@@ -16,7 +16,7 @@ import {
 } from '@heroui/react'
 import { api, isAdmin } from '../api'
 import { effortLabel, effortTitle, effortTone } from '../effortTone'
-import { fmtMoney, fmtNum, fmtSec, fmtSpeed, fmtTimeFull, fmtTokens, statusLabel } from '../fmt'
+import { fmtNum, fmtSec, fmtSpeed, fmtTimeFull, fmtTokens, statusLabel } from '../fmt'
 import { protocolLabel } from '../protocols'
 import { parseRouteTrace } from '../routeTrace'
 import type { AccessKey, User, UsageHistoryEntry } from '../types'
@@ -576,7 +576,6 @@ export function UsageDetail({
                 {admin ? <Table.Column className="whitespace-nowrap">用户</Table.Column> : null}
                 {showKey ? <Table.Column className="whitespace-nowrap">密钥</Table.Column> : null}
                 <Table.Column className="min-w-[112px] whitespace-nowrap">Token 用量</Table.Column>
-                {showLg ? <Table.Column className="whitespace-nowrap">费用</Table.Column> : null}
                 {showXl ? <Table.Column className="whitespace-nowrap">模式</Table.Column> : null}
                 {showLg ? <Table.Column className="whitespace-nowrap">协议</Table.Column> : null}
                 {show2xl ? <Table.Column className="whitespace-nowrap">速度</Table.Column> : null}
@@ -670,7 +669,6 @@ export function UsageDetail({
                         <span className="text-[11px] text-muted">缓存命中 {fmtTokens(h.cached_tokens)}</span>
                       </span>
                     </Table.Cell>
-                    {showLg ? <Table.Cell>¥{fmtMoney(h.cost)}</Table.Cell> : null}
                     {showXl ? (
                       <Table.Cell>
                         <span className="flex flex-col items-start gap-1">

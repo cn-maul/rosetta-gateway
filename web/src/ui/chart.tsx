@@ -14,8 +14,6 @@ export const CHART_COLORS = {
   success: 'var(--success)',
   warning: 'var(--warning)',
   danger: 'var(--danger)',
-  /** 金额固定用暖金色，与「警告」区分。 */
-  cost: 'var(--cost)',
   /** 速度 / 延迟固定用蓝色，与 Token 主色区分。 */
   info: 'var(--info)',
   muted: 'var(--muted)',

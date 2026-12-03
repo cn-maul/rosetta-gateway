@@ -105,81 +105,8 @@ export function fmtPercent(rate: number): string {
   return '<0.1'
 }
 
-/**
- * 金额（元）→ 展示字符串（不带符号，单位由调用方标注）。
- *
- * 大额（≥1 元）固定两位小数、带千分位；小额必须留住有效数字 ——
- * 一次几十万 token 的请求往往只值几分钱，一刀切成两位小数会显示成「0.00」，
- * 与同一屏「有流量」的指标自相矛盾，所以 <1 元时最多保留 4 位小数。
- *
- * 负数保留符号并如实渲染（2026-10-11 前端审计 M3）。原先判据是 `n <= 0`
- * 一律返回 '0.00'，于是「管理员把余额扣成 -5 元」显示成「¥0.00」——
- * 与「账户正好清零」在界面上完全同形，而两者的处置动作相反
- * （一个要充值，一个要查是谁扣的）。
- */
-export function fmtMoney(n: number): string {
-  if (!Number.isFinite(n)) return '0.00'
-  // 只把 0 归零；负数走同一套格式化，Intl 会自带减号。
-  if (n === 0) return '0.00'
-  const abs = Math.abs(n)
-  const opts: Intl.NumberFormatOptions =
-    abs >= 1
-      ? { minimumFractionDigits: 2, maximumFractionDigits: 2 }
-      : { minimumFractionDigits: 2, maximumFractionDigits: 4 }
-  return new Intl.NumberFormat('zh-CN', opts).format(n)
-}
-
-/**
- * 账户余额（**分**）→ 展示字符串。
- *
- * # 为什么必须有这个函数，而不能各页自己 fmtMoney(cents/100)
- *
- * 余额有两个状态，含义**相反**：
- *   - unlimited = true  → 不限额，永远放行
- *   - 0 分              → 账户里真的一分钱都没有，会被 402 拒绝
- *
- * 两者若都渲染成「0.00 元」，界面上就再也分不出「随便用」与「用不了」——
- * 而它们的处置动作完全相反（一个不用管，一个要去充值）。所以判定一律走
- * `unlimited` 标志，绝不拿数值代替；这个函数就是把这条约定收在一处。
- *
- * `cents` 用整数分而非元：余额是反复累加的账目，浮点元的尾数会让
- * 「还剩多少钱」的显示与后端的整数比较对不上（见 store.User.BalanceCents）。
- *
- * @param cents 余额（分）
- * @param unlimited 是否不限额。为 true 时**cents 被忽略**，直接返回「不限」。
- */
-export function fmtBalance(cents: number, unlimited: boolean): string {
-  if (unlimited) return '不限'
-  return fmtMoney(cents / 100)
-}
-
-/** 1 分对应的微元数（1 元 = 1e6 微元）。与 store.MicrosPerCent 保持一致。 */
-export const MICROS_PER_CENT = 10_000
-
-/**
- * 「不足一分」的待结算余数（微元）→ 展示字符串。
- *
- * 为什么需要单独格式化：余额按**分**扣减，而单价可能远低于一分
- * （实测 3 元/百万 token 时，一次一万 token 的调用只有 5 厘），于是会有
- * 相当长一段时间里余额纹丝不动。若界面上只有余额，用户会以为「没扣钱」——
- * 而实际上钱已经消费，只是还没攒够一分。
- *
- * 返回空串表示「没有待结算」，让调用方能直接 `v-if` 隐藏它 ——
- * 绝大多数时候（单价较高、或调用量很大）余数都是 0，一直显示「待结算 0」
- * 只会制造噪音并让人误以为余额有问题。
- *
- * 阈值：小于 1 微元按无处理（四舍五入到分是 0，显示出来没意义）。
- */
-export function fmtRemainder(micros: number): string {
-  if (!micros || micros < 1) return ''
-  // 转成分再交给 fmtMoney：与 fmtBalance 的单位口径一致，
-  // 免得「余数」这一列出现与余额不同的精度习惯。
-  return fmtMoney(micros / MICROS_PER_CENT / 100)
-}
-
 // 毫秒时间戳 → 「YYYY-MM-DD HH:MM:SS」。请求日志用它：排障时经常要跨天/跨年
-// 翻记录，只给 MM-DD 的话年份得靠上下文猜。充值流水那种「最近的记录」仍用
-// 下面的 fmtTimeMs —— 那里每一行都必然是同一年，省下的宽度留给金额。
+// 翻记录，只给 MM-DD 的话年份得靠上下文猜。
 export function fmtTimeFull(tsMs: number): string {
   if (!tsMs) return '—'
   const d = new Date(tsMs)
@@ -187,7 +114,8 @@ export function fmtTimeFull(tsMs: number): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 
-// 毫秒时间戳 → 「MM-DD HH:MM:SS」（充值流水用）
+// 毫秒时间戳 → 「MM-DD HH:MM:SS」。请求详情等「最近的记录」用它：
+// 每一行都必然是同一年，省下的宽度留给内容。
 export function fmtTimeMs(tsMs: number): string {
   if (!tsMs) return '—'
   const d = new Date(tsMs)

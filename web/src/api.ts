@@ -452,12 +452,10 @@ import type {
   UsageHistoryPage,
   HistoryFilters,
   PruneResult,
-  TopupPage,
   User,
   UserRole,
   UserStatus,
   Group,
-  ModelPrice,
   ModelMeta,
 } from './types'
 
@@ -513,14 +511,6 @@ export const api = {
   allModels: () => get<UpstreamModel[]>('/upstream-models'),
   updateModel: (id: string, b: UpstreamModelUpdate) => mutate(() => patch<UpstreamModel>(`/models/${id}`, b)),
   deleteModel: (id: string) => mutate(() => del(`/models/${id}`)),
-  // 批量设置价格：把同一组价格写到多个模型（整体替换，见后端 batchPriceRequest）。
-  //
-  // 只覆盖输入 / 缓存命中 / 输出三档 —— 缓存写入价（Anthropic cache_creation）
-  // 界面上不再暴露，后端也在 2026-10-31 把它改成指针语义：**不带这个字段 = 保持
-  // 原值**，所以这里的类型刻意不声明它 —— 少一个字段就少一次「批量改价把所有
-  // 人配过的缓存写入价清零」的机会。
-  batchUpdateModelPrices: (modelIds: string[], b: { price_input: number; price_cache_hit: number; price_output: number }) =>
-    mutate(() => post<{ updated: number; price_input: number; price_cache_hit: number; price_output: number }>('/models/batch-price', { model_ids: modelIds, ...b })),
 
   discoverModels: (providerId: string) =>
     post<{ status: string; message?: string; models?: DiscoveredModel[] }>(`/providers/${providerId}/models/discover`),
@@ -660,34 +650,6 @@ export const api = {
     },
   ) => patch<User>(`/users/${id}`, b),
   deleteUser: (id: string) => del(`/users/${id}`),
-  /**
-   * 管理员给某用户充值/扣减余额（单位：分，正数充值 / 负数扣减）。
-   *
-   * 刻意用 **delta**（相对调整）而不是「设置绝对值」：绝对值接口上一次误操作
-   * （把 5000 分打成 50 分）会把对方账上的钱直接清零，而充值是高频且意图
-   * 明确的操作，相对调整不可能造成这种结果 —— 打错也只是多充或少充。
-   *
-   * **刻意不包 mutate()**：余额变更不需要重建快照（预检与扣费都直接读库），
-   * 触发一次重建只是白白多一次全量快照重建。
-   */
-  adjustUserBalance: (id: string, deltaCents: number) =>
-    put<User>(`/users/${id}/balance`, { delta_cents: deltaCents }),
-  /**
-   * 充值流水（`{ records, total }`，分页，与调用历史同口径）。
-   *
-   * `limit` / `offset` 与 /usage/history 同一套语义（limit 是每页条数，total
-   * 是**过滤后**的总数、不受 limit 影响），所以两个列表的「共 N 条」读起来是
-   * 同一件事。后端对 limit 做了钳制（默认 50、上限 200），这里不重复钳。
-   *
-   * 作用域由服务端按会话身份决定，不接受查询参数指定查谁（普通用户传
-   * ?user_id= 会被忽略）。
-   *
-   * 作用域按身份收窄：管理员拿**全站**流水（`ListAllTopups`），普通用户只看
-   * 自己（`ListTopupsByUser`）。见 `internal/admin/user_admin_handler.go` 的
-   * ListTopups。
-   */
-  topups: (limit = 50, offset = 0) =>
-    get<TopupPage>(`/topups?limit=${limit}&offset=${offset}`),
   /** 管理员重置他人密码。会递增该用户的 auth_version，其所有会话立即失效。 */
   resetUserPassword: (id: string, password: string) =>
     post(`/users/${id}/password`, { password }),
@@ -726,34 +688,14 @@ export const api = {
    * 而 key 级白名单的设计意图就是「用户自己收紧」—— 普通用户读不到清单，
    * 这个功能对他们就等于不存在。
    *
-   * # 为什么 prices 是**平行数组**而不是把 models 改成对象数组
-   *
-   * 这个端点有三个调用方，其中两个（Keys.vue 的 ModelPicker、Groups.vue）
-   * 只要模型名：ModelPicker 的选项是 string[]（v-model + Set 去重 +
-   * includes 判定），Groups.vue 同样。把 models 改成 [{name, …}] 会同时
-   * 打破这两处，而它们并不需要价格 —— 为了一个页面的展示去改两个组件的
-   * 数据契约，收益与风险完全不成比例。
-   *
-   * 所以 models **保持 string[] 不变**（旧调用方零改动），价格以
-   * `prices[i]` 对应 `models[i]` 的方式并行给出。两者的顺序都由后端保证
-   * 按公开名排序，长度必然相等（后端有测试钉住）。`meta[i]` 同理。
-   */
-  /**
-   * modelNames 返回按身份收窄后的可用模型清单。
-   *
-   * 三个数组 `models` / `prices` / `meta` **逐位对应**（后端保证长度相等，
-   * 有测试钉住），所以下标 i 的模型名、价格、供应商名是同一件事。
-   *
-   * meta 与 prices 都取故障转移链的 position 0（首选目标），否则卡片会
-   * 显示「A 的价配着 B 的供应商」。
+   * meta 取故障转移链的 position 0（首选目标），用于显示供应商名。
    */
   modelNames: () =>
-    get<{ models: string[]; restricted: boolean; prices?: ModelPrice[]; meta?: ModelMeta[] }>(
+    get<{ models: string[]; restricted: boolean; meta?: ModelMeta[] }>(
       '/model-names',
     ).then((r) => ({
       models: r.models ?? [],
       restricted: r.restricted ?? false,
-      prices: r.prices ?? [],
       meta: r.meta ?? [],
     })),
 
@@ -795,16 +737,15 @@ export const api = {
   usageByProvider: (from = 0, to = Date.now(), limit = 200) =>
     get<UsageGroupPage>(`/usage/by-provider?from=${from}&to=${to}&limit=${limit}`),
   /**
-   * 按用户汇总消费（钱包页「消费汇总」一表一行一个用户）。
+   * 按用户汇总用量（一表一行一个用户）。
    *
    * from=0 是「全部历史」（显式传 0，后端用 queryRangeExplicit 区分
-   * 「显式 0」与「没传」—— 后者才回落到近 7 天）。钱包页要的正是全部历史。
+   * 「显式 0」与「没传」—— 后者才回落到近 7 天）。
    *
    * 返回 { records, total }（与上面四个 by-* 同一个形状，见 UsageGroupPage）：
-   * total 是有消费的用户总数、不受 limit 影响，前端要靠它说出
+   * total 是有调用记录的用户总数、不受 limit 影响，前端要靠它说出
    * 「显示前 N / 共 M 位用户」。没有它，一张被 limit 截断的表与一张完整的表
-   * 在界面上完全同形 —— 而这张表是按金额读账的，把「前 N 名」读成全量
-   * 会直接得出错误结论（「合计怎么对不上上面那张汇总卡」）。
+   * 在界面上完全同形 —— 把「前 N 名」读成全量会直接得出错误结论。
    *
    * 该端点 **admin-only**（handler 内 requireAdmin）。路径在普通用户可访问的
    * /admin/api/usage 前缀下，前缀白名单管不到它 —— 所以前端**不能**把它

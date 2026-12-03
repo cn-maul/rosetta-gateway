@@ -90,8 +90,8 @@ test('设置页：有「站点」页签，且该页签不显示外层刷新', as
   assert.ok(settings.includes("key: 'site'"), '设置页缺少「站点」页签')
   assert.ok(settings.includes('SiteBrandCard'), '站点页签没渲染 SiteBrandCard')
   assert.ok(
-    settings.includes("tab === 'site' || tab === 'price' ? undefined :"),
-    '站点/价格页签下不应显示外层的「刷新」（它们各有自己的数据源）',
+    settings.includes("tab === 'site' ? undefined :"),
+    '站点页签下不应显示外层的「刷新」（它有自己的数据源）',
   )
 
   const card = await read('components/settings/SiteBrandCard.tsx')

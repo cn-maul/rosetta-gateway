@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { parseRouteTrace, parseTraceStep } from '../src/routeTrace.ts'
-import { unitPrice, cacheUnitPrice } from '../src/modelPrice.ts'
 
 test('保留模型中的路径、冒号与箭头，保留未知原因原文', () => {
   const step = parseTraceStep('2:backup/org/model:latest -> alias -> fail_switch:vendor:extra')
@@ -46,14 +45,4 @@ test('历史、损坏与未知记录保留原文，不猜测', () => {
   assert.match(parseTraceStep('1:a/b -> future_result:future_reason').outcomeLabel, /未知结果/)
   assert.equal(parseTraceStep('1:a/b -> constructor:toString').reasonLabel, 'toString')
   for (const empty of [null, undefined, '', ' ; ; ']) assert.deepEqual(parseRouteTrace(empty), [])
-})
-
-test('参考单价保留有效数字，并标明缓存沿用与未配置', () => {
-  assert.equal(unitPrice(0.000001), '¥0.000001')
-  assert.equal(unitPrice(1.23456), '¥1.23456')
-  assert.equal(unitPrice(0.0000123456789), '¥0.0000123456789')
-  assert.equal(unitPrice(0), '未配置')
-  assert.equal(cacheUnitPrice(0.0000123456789, 0), '¥0.0000123456789（沿用输入）')
-  assert.equal(cacheUnitPrice(2, 0.1), '¥0.1')
-  assert.equal(cacheUnitPrice(0, 0), '未配置')
 })

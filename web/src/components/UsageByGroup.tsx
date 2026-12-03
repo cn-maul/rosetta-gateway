@@ -1,20 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Table } from "@heroui/react";
-import { fmtNum, fmtTokens, fmtMoney, fmtSec, fmtSpeed } from "../fmt";
+import { fmtNum, fmtTokens, fmtSec, fmtSpeed } from "../fmt";
 import { rangeBounds } from "../range";
 import { RequestGeneration } from "../asyncState";
 import type { UsageGroupEntry, UsageGroupPage } from "../types";
 import { DataTable } from "../ui/DataTable";
 import { StatStrip } from "../ui/StatStrip";
-import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip as ChartTooltip } from "recharts";
-import {
-  CHART_COLORS,
-  ChartEmpty,
-  ChartTooltipBox,
-  TooltipRow,
-  chartShade,
-  shareText,
-} from "../ui/chart";
+import { CHART_COLORS } from "../ui/chart";
 
 /**
  * 用量统计的「按维度汇总」面板 —— 上游 / 模型 / 密钥三个页签共用
@@ -111,13 +103,6 @@ function subLabel(kind: UsageByGroupProps["kind"], r: UsageGroupEntry): string {
   return kind === "model" ? `归组自 ${r.key}` : "";
 }
 
-/** 记录费用为 0 无法反推出「未配价」还是「免费」，须结合请求日志核对。 */
-function costTitle(r: UsageGroupEntry): string {
-  return r.cost === 0
-    ? "记录费用为 0，可能未配置价格；仅凭汇总无法判断，需结合请求日志核对"
-    : "";
-}
-
 export function UsageByGroup({
   firstCol,
   kind,
@@ -170,10 +155,9 @@ export function UsageByGroup({
     (acc, row) => {
       acc.requests += row.count;
       acc.tokens += row.tokens;
-      acc.cost += row.cost;
       return acc;
     },
-    { requests: 0, tokens: 0, cost: 0 },
+    { requests: 0, tokens: 0 },
   );
   // 贡献条只负责「谁占大头」，精确值仍由表格给。取全量行的最大值，避免前几名
   // 之间被重新归一化而看不出相对差距。
@@ -217,7 +201,6 @@ export function UsageByGroup({
             items={[
               { label: "请求", value: fmtNum(totals.requests) },
               { label: "Token", value: fmtTokens(totals.tokens) },
-              { label: "记录费用", value: `¥${fmtMoney(totals.cost)}` },
               {
                 label: truncated ? "范围" : "分组",
                 value: truncated
@@ -228,7 +211,7 @@ export function UsageByGroup({
             ]}
           />
           {rows.length > 0 ? (
-          <div className="grid items-stretch gap-3 lg:grid-cols-[minmax(0,1fr)_260px]">
+          <div className="grid items-stretch gap-3">
             <ContributionBar
               title="Token 构成"
               rows={rows}
@@ -239,7 +222,6 @@ export function UsageByGroup({
               labelOf={(r) => firstCell(kind, r)}
               color={CHART_COLORS.accent}
             />
-            <SharePie rows={rows} kind={kind} />
           </div>
           ) : null}
           {truncated ? (
@@ -263,7 +245,6 @@ export function UsageByGroup({
               <Table.Column>{firstCol}</Table.Column>
               <Table.Column>请求量</Table.Column>
               <Table.Column>Tokens</Table.Column>
-              <Table.Column>记录费用</Table.Column>
               <Table.Column>成功率</Table.Column>
               <Table.Column>性能</Table.Column>
             </Table.Header>
@@ -302,13 +283,6 @@ export function UsageByGroup({
                     <Table.Cell className="text-right tabular-nums">
                       <div className="text-sm font-semibold">
                         {fmtTokens(r.tokens)}
-                      </div>
-                    </Table.Cell>
-                    <Table.Cell className="text-right tabular-nums">
-                      <div title={costTitle(r)}>
-                        <div className="text-sm font-semibold">
-                          ¥{fmtMoney(r.cost)}
-                        </div>
                       </div>
                     </Table.Cell>
                     <Table.Cell className="min-w-28 xl:min-w-32">
@@ -441,97 +415,6 @@ function ContributionBar({
           前 {top.length} 名占 {total > 0 ? `${Math.round((topSum / total) * 100)}%` : "—"}
         </span>
       </div>
-    </div>
-  );
-}
-
-/**
- * 前 8 名的费用占比环。
- *
- * 条形图回答「谁比谁多」，环回答「几家吃掉了整个区间」。两者同源同口径，
- * 但第 9 名以后归入「其余」：不归并的话，环会变成几十条几乎看不见的细缝，
- * 占比数字也就失去了意义。若本来就 ≤ 8 名，则不显示「其余」。
- */
-function SharePie({
-  rows,
-  kind,
-}: {
-  rows: UsageGroupEntry[];
-  kind: UsageByGroupProps["kind"];
-}) {
-  const sorted = rows.toSorted((a, b) => b.cost - a.cost);
-  const top = sorted.slice(0, 8);
-  const rest = sorted.slice(8);
-  const restCost = rest.reduce((a, r) => a + r.cost, 0);
-  const total = sorted.reduce((a, r) => a + r.cost, 0);
-  const data = top
-    .filter((r) => r.cost > 0)
-    .map((r) => ({ key: r.key, name: r.name || r.key || "未归属", value: r.cost }));
-  if (restCost > 0) data.push({ key: "__rest__", name: `其余 ${rest.length} 个`, value: restCost });
-  if (data.length === 0) {
-    return (
-      <div className="border-separator rounded-lg border px-3 py-2.5">
-        <div className="text-muted text-[11.5px]">费用集中度</div>
-        <ChartEmpty text="当前区间没有已计价费用" />
-      </div>
-    );
-  }
-  const unit = kind === "provider" ? "上游" : kind === "model" ? "模型" : "密钥";
-  // 中心读数只算「前 N 名」本身；把「其余」也算进来会让文案声称的
-  // 「前 N 名占比」变成全部已计价费用。分母仍是全部已计价费用。
-  const topEntries = data.filter((d) => d.key !== "__rest__");
-  const topSum = topEntries.reduce((a, d) => a + d.value, 0);
-  // 单一主色的透明度阶梯：费用是同一维度的量，用彩虹色会让读者以为
-  // 颜色本身携带分类信息。降序排列 + 递减透明度，扫一眼就能看出头部。
-  return (
-    <div className="border-separator rounded-lg border px-3 py-2.5">
-      <div className="text-muted mb-1 flex items-center justify-between text-[11.5px]">
-        <span>费用集中度</span>
-        <span>按已计价费用</span>
-      </div>
-      <div className="relative h-[170px]">
-        <ResponsiveContainer width="100%" height="100%">
-          <PieChart>
-            <Pie
-              data={data}
-              dataKey="value"
-              nameKey="name"
-              innerRadius={52}
-              outerRadius={76}
-              paddingAngle={1.5}
-              stroke="none"
-            >
-              {data.map((d, i) => (
-                <Cell
-                  key={d.key}
-                  fill={d.key === "__rest__" ? CHART_COLORS.muted : chartShade(CHART_COLORS.accent, i)}
-                />
-              ))}
-            </Pie>
-            <ChartTooltip
-              content={({ active, payload }) => {
-                if (!active || !payload?.length) return null
-                const row = payload[0].payload as (typeof data)[number]
-                return (
-                  <ChartTooltipBox title={row.name}>
-                    <TooltipRow label="费用" value={`¥${fmtMoney(row.value)}`} />
-                    <TooltipRow label="占已计价" value={shareText(row.value, total)} />
-                  </ChartTooltipBox>
-                )
-              }}
-            />
-          </PieChart>
-        </ResponsiveContainer>
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-          <div className="text-[17px] leading-none font-semibold tabular-nums">
-            {shareText(topSum, total)}
-          </div>
-          <div className="text-muted mt-1 text-[10.5px]">前 {topEntries.length} 名占已计价</div>
-        </div>
-      </div>
-      <p className="text-muted mt-1 text-[10.5px]">
-        按记录费用；未计价请求不在环内。前 {topEntries.length} 名按{unit}计。
-      </p>
     </div>
   );
 }

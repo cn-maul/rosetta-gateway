@@ -2,9 +2,11 @@ import { useState, useSyncExternalStore } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Button, Input, Label, TextField, toast } from '@heroui/react'
 import { api, ApiFail, saveToken, session } from '../api'
+import { fmtTokens } from '../fmt'
 import { checkPasswordStrength } from '../password'
 import { PageHeader } from '../ui/PageHeader'
 import { SectionCard } from '../ui/SectionCard'
+import { StatusChip } from '../ui/StatusChip'
 
 export function AccountSettings() {
   const navigate = useNavigate()
@@ -45,9 +47,36 @@ export function AccountSettings() {
     }
   }
 
+  const quotaTokens = me.me?.quota_tokens ?? 0
+  const usedTokens = me.me?.used_tokens ?? 0
+  const quotaExhausted = quotaTokens > 0 && usedTokens >= quotaTokens
+
   return (
     <div>
       <PageHeader title="账号设置" />
+      <SectionCard title="Token 配额" description="按 token 计量；0 表示不限">
+        <div className="flex flex-wrap items-baseline gap-2.5 text-[13px]">
+          <span className="text-muted">已用</span>
+          <span className="text-[28px] leading-tight font-semibold tabular-nums">
+            {fmtTokens(usedTokens)}
+          </span>
+          <span className="text-muted tabular-nums">
+            / {quotaTokens > 0 ? fmtTokens(quotaTokens) : '不限'}
+          </span>
+          {quotaExhausted ? <StatusChip tone="err">额度已用尽</StatusChip> : null}
+        </div>
+        {quotaTokens > 0 ? (
+          <div className="bg-default-soft mt-3 h-2 overflow-hidden rounded-full" aria-hidden="true">
+            <div
+              className={`h-full rounded-full ${quotaExhausted ? 'bg-danger' : 'bg-accent'}`}
+              style={{ width: `${Math.max(0, Math.min(100, (usedTokens / quotaTokens) * 100))}%` }}
+            />
+          </div>
+        ) : null}
+        <p className="text-muted mt-3 text-[12px] leading-relaxed">
+          额度耗尽后请求会被拒绝；如需调整请联系管理员。
+        </p>
+      </SectionCard>
       <SectionCard title="修改密码" description="修改后需要重新登录">
         <form
           className="flex max-w-[480px] flex-col gap-4.5"

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Button, Input, Label, TextField, toast } from '@heroui/react'
 import { api, ApiFail } from '../../api'
 import { AppModal } from '../../ui/AppModal'
-import { fmtTokens, fmtDateTime, fmtBalance } from '../../fmt'
+import { fmtTokens, fmtDateTime } from '../../fmt'
 import { checkPasswordStrength } from '../../password'
 import { TokenField } from '../../ui/TokenField'
 import { parseTokenCount } from '../../tokenCount'
@@ -248,8 +248,7 @@ export function UserEditModal({
       {user ? (
         <>
           <div className="text-muted mb-3.5 text-[12px]">
-            密钥 {user.key_count} 把 · 已用 {fmtTokens(user.used_tokens)} token · 余额{' '}
-            {fmtBalance(user.balance_cents, user.balance_unlimited)}
+            密钥 {user.key_count} 把 · 已用 {fmtTokens(user.used_tokens)} token
             {user.last_login_at ? ` · 上次登录 ${fmtDateTime(user.last_login_at)}` : ''}
           </div>
           <div className="grid grid-cols-1 gap-x-4.5 gap-y-3 sm:grid-cols-2">

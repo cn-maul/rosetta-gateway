@@ -80,9 +80,7 @@ body {
   --success: oklch(0.58 0.12 166);
   --warning: oklch(0.68 0.13 70);
   --danger: oklch(0.58 0.18 24);
-  /* 图表语义色：费用与提示/警告分开，速度与主用量分开。
-     否则同一张图里「钱」和「慢」都会变成橙色，读者无法从颜色判断维度。 */
-  --cost: oklch(0.64 0.13 70);
+  /* 图表语义色：速度与主用量分开。 */
   --info: oklch(0.57 0.11 250);
   --default: oklch(0.94 0.008 240);
   --radius: 0.5rem;
@@ -108,7 +106,6 @@ body {
   --success: oklch(0.76 0.11 166);
   --warning: oklch(0.79 0.12 72);
   --danger: oklch(0.7 0.16 24);
-  --cost: oklch(0.79 0.12 72);
   --info: oklch(0.75 0.1 250);
   --default: oklch(0.27 0.016 250);
   --field-background: var(--surface-secondary);

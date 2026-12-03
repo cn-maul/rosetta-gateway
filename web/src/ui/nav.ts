@@ -9,7 +9,6 @@ import {
   Server,
   Settings,
   Users,
-  Wallet,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -50,7 +49,6 @@ export const ADMIN_NAV: NavGroup[] = [
     items: [
       { to: '/users', label: '用户与权限', icon: Users },
       { to: '/keys', label: 'API 密钥', icon: KeyRound },
-      { to: '/wallet', label: '账户与充值', icon: Wallet },
     ],
   },
   {
@@ -70,7 +68,6 @@ export const USER_NAV: NavGroup[] = [
       { to: '/keys', label: 'API 密钥', icon: KeyRound },
       { to: '/history', label: '调用日志', icon: FileText },
       { to: '/usage', label: '用量与费用', icon: ChartColumn },
-      { to: '/wallet', label: '余额与账单', icon: Wallet },
     ],
   },
 ]

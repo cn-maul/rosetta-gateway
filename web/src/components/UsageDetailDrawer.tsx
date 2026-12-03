@@ -9,7 +9,7 @@ import { StatusChip } from '../ui/StatusChip'
 /**
  * 请求详情抽屉：**只承载「表格里看不到的东西」——失败原因**。
  *
- * 列表已经把时间、协议、上游、模型、密钥、Token、速度、耗时、费用、状态都印在
+ * 列表已经把时间、协议、上游、模型、密钥、Token、速度、耗时、状态都印在
  * 行里了，抽屉再抄一遍只是让人在两处对照同一批数字。排查失败要的是外面没有的
  * 三样：上游那句原话、完整原始响应、以及这单到底停在哪个上游。
  *
@@ -241,12 +241,12 @@ function DetailContent({ entry }: { entry: UsageHistoryEntry }) {
       {!ev.message && !ev.rawPretty ? (
         <p className="mt-3 rounded-lg bg-surface-tertiary px-3.5 py-2 text-xs leading-relaxed text-muted">
           {entry.status === 'ok'
-            ? '这条请求成功了，没有错误详情。耗时、Token 与费用都印在列表那一行里。'
+            ? '这条请求成功了，没有错误详情。耗时与 Token 都印在列表那一行里。'
             : entry.status === 'canceled'
               ? '这条请求被调用方取消，上游没有返回错误正文。'
               : trace.length > 0
                 ? '网关在本地就终止了这次请求，上游没有返回任何正文 —— 原因见上面的失败决策轨迹。'
-                : '这条请求没有可展示的上游错误正文。失败可能发生在连接阶段（连不上、证书、DNS），或上游没回错误体；错误码与「停在哪」通常已足够定位。整条请求的耗时、Token 与费用在列表那一行里。'}
+                : '这条请求没有可展示的上游错误正文。失败可能发生在连接阶段（连不上、证书、DNS），或上游没回错误体；错误码与「停在哪」通常已足够定位。整条请求的耗时与 Token 在列表那一行里。'}
         </p>
       ) : null}
     </>

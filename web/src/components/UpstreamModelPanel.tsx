@@ -5,7 +5,6 @@ import { DataTable } from '../ui/DataTable'
 import { CHART_COLORS, ChartEmpty, ChartTooltipBox, TooltipRow } from '../ui/chart'
 import { StatusChip, type StatusTone } from '../ui/StatusChip'
 import { fmtSpeed, fmtSec, fmtPercent, fmtTokens } from '../fmt'
-import { unitPrice } from '../modelPrice'
 import { effortTone } from '../effortTone'
 import { thinkingDialectLabel } from '../thinkingDialect'
 import type { UpstreamModel } from '../types'
@@ -20,37 +19,6 @@ import type { UpstreamModel } from '../types'
  * 原来价格与挡位挤在模型名下面当副行，一列里塞四行字，扫不动；
  * 拆列之后同一行内横着比价、竖着比挡位。
  */
-
-/**
- * 单价按「输入 / 输出 / 缓存」三行竖排。
- *
- * 横排成一行会把价格列撑到 220px 以上，加上操作列的四个按钮后整表必然
- * 横向溢出——最右侧的「成功率 / 操作」被挤出视口，既看不到也点不到。
- * 竖排后每行仍能对齐比较，但列宽不再随单价位数增长。
- * 未配置用「—」而不是「未配置」：完整口径在 title 与编辑弹窗里。
- */
-function priceCell(m: UpstreamModel) {
-  const parts: { key: string; label: string; value: number }[] = [
-    { key: 'in', label: '输入', value: m.price_input },
-    { key: 'out', label: '输出', value: m.price_output },
-    { key: 'hit', label: '缓存命中', value: m.price_cache_hit },
-  ]
-  return (
-    <div
-      className="flex flex-col gap-0.5 text-[11.5px] whitespace-nowrap tabular-nums"
-      title={parts.map((p) => `${p.label} ${unitPrice(p.value)}`).join(' · ')}
-    >
-      {parts.map((p) => (
-        <span key={p.key} className="flex items-center gap-1.5">
-          <span className="text-muted w-12 shrink-0 whitespace-nowrap">{p.label}</span>
-          <span className={p.value > 0 ? 'font-medium' : 'text-muted'}>
-            {p.value > 0 ? unitPrice(p.value) : '—'}
-          </span>
-        </span>
-      ))}
-    </div>
-  )
-}
 
 /**
  * 「是否支持思考」与「有哪几档」必须一起显示：
@@ -181,12 +149,10 @@ export function UpstreamModelPanel({
         <Table aria-label="上游模型">
           <Table.ScrollContainer>
             <Table.Content className="min-w-[800px] text-xs [&_td]:px-2 [&_th]:px-2 [&_th]:whitespace-nowrap [&_table]:table-fixed">
-              {/* 整表左对齐（用户要求）：数字列也左对齐，与其余运维表一致。
-                  表头里把价位顺序写进列名，省得每次都要对着数字猜哪格是哪个。 */}
+              {/* 整表左对齐（用户要求）：数字列也左对齐，与其余运维表一致。 */}
               <Table.Header>
               <Table.Column isRowHeader className="w-[172px] min-w-[172px] whitespace-nowrap">模型</Table.Column>
               <Table.Column>上下文 / 最大输出</Table.Column>
-              <Table.Column className="w-[124px] whitespace-nowrap">单价（元/1M）</Table.Column>
               <Table.Column className="w-[112px] whitespace-nowrap">思考</Table.Column>
               <Table.Column className="w-[76px] whitespace-nowrap">性能</Table.Column>
               <Table.Column className="w-[172px] whitespace-nowrap">操作</Table.Column>
@@ -207,7 +173,6 @@ export function UpstreamModelPanel({
                       </div>
                     </Table.Cell>
                     <Table.Cell>{capacityCell(m)}</Table.Cell>
-                    <Table.Cell>{priceCell(m)}</Table.Cell>
                     <Table.Cell>{thinkingCell(m)}</Table.Cell>
                     <Table.Cell>
                       <div

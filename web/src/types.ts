@@ -112,19 +112,8 @@ export interface ModelImportItem {
    * passthrough。空串 = 自动（后端按 model_id 推断）。
    */
   thinking_dialect?: string
-  /** 能否关闭思考的实测纠正；缺席 = 按厂商文档表。 */
+  /** 能否关闭模板的实测纠正；缺席 = 按厂商文档表。 */
   can_disable_thinking?: boolean
-  /**
-   * 单价三档（元 / 1M tokens）。只有「手动添加模型」这一档会填：
-   * 探测导入时上游 /models 从不报价格。留空或填 0 = 不配价（库里落 NULL，
-   * 与「确认免费」的 0 元不是一回事）。
-   *
-   * 缓存写入价刻意不在导入接口里 —— 界面上已经不再暴露它，未配置时计费
-   * 侧按输入价算（internal/store/pricing.go 的 EffectivePrices）。
-   */
-  price_input?: number
-  price_cache_hit?: number
-  price_output?: number
 }
 
 // 全局设置（与 internal/admin/settings_handler.go 对应）。
@@ -159,13 +148,6 @@ export interface UpstreamModel {
   display_name: string
   context_window: number
   max_output_tokens: number
-  // 单价（元 / 百万 tokens），0 = 未配置（费用按 0 计）。
-  // price_input 是缓存未命中的输入价，price_cache_hit 是缓存命中的输入价，
-  // price_cache_creation 是缓存写入的输入价，price_output 是输出价。
-  price_input: number
-  price_cache_hit: number
-  price_cache_creation: number
-  price_output: number
   /**
    * 该模型**真实支持**的思考挡位（强度升序）。
    *
@@ -318,13 +300,6 @@ export interface UpstreamModelUpdate {
    * **null = 清除**（回到厂商文档表）。
    */
   can_disable_thinking?: boolean | null
-  // 单价（元 / 百万 tokens）也走这一个 PATCH：Settings 页「模型价格」正是
-  // 按 provider_id + model_id 直接改这几列，与模型编辑共用同一个端点。
-  price_input?: number
-  price_cache_hit?: number
-  /** 缓存写入（Anthropic cache_creation）的输入价；0 = 未配置，按输入价计。 */
-  price_cache_creation?: number
-  price_output?: number
 }
 
 export interface Route {
@@ -459,23 +434,6 @@ export interface Me {
   status: UserStatus
   quota_tokens: number
   used_tokens: number
-  /**
-   * 我的余额（分）与「不限额」标志。
-   *
-   * 语义与 User.balance_cents 逐字相同：`balance_unlimited = true` 才是不限额，
-   * `0 分`是「真没钱」（会被 402 拒绝）。显示层必须区分这两者。
-   */
-  balance_cents: number
-  balance_unlimited: boolean
-  /**
-   * 不足一分的待结算余数（微元，1e-6 元）。
-   *
-   * 余额按**分**扣减，而单价可能远低于一分（实测 3 元/百万 token 时，
-   * 一次一万 token 的调用只有 5 厘），于是余额会长时间不动。
-   * 界面上必须把它显示出来，否则「余额没变」会被读成「没扣钱」——
-   * 实际上钱已消费，只是还没攒够一分。
-   */
-  balance_remainder: number
   must_set_password: boolean
   is_admin: boolean
   session_enabled: boolean
@@ -497,20 +455,6 @@ export interface User {
   group_id: string
   quota_tokens: number
   used_tokens: number
-  /**
-   * 账户余额，单位**分**（人民币）。
-   *
-   * 与 quota_tokens 的「0 = 不限」刻意相反：`balance_unlimited = true`
-   * 才是不限额；`balance_cents = 0` 是「账户里确实一分钱都没有」，
-   * 它会触发 402。两种状态一个放行一个拒绝，绝不能塌成同一个值。
-   *
-   * 界面必须据此显示「不限」而不是「0.00 元」—— 后者会被读成「没钱了」，
-   * 而实际含义是「不受余额限制」。判定一律看 balance_unlimited。
-   */
-  balance_cents: number
-  balance_unlimited: boolean
-  /** 不足一分的待结算余数（微元）。语义见 Me.balance_remainder。 */
-  balance_remainder: number
   auth_version: number
   remark?: string
   has_password: boolean
@@ -518,53 +462,6 @@ export interface User {
   created_at: number
   last_login_at: number
   is_self: boolean
-}
-
-// ---- 充值流水（balance_topups）----
-//
-// 对应 GET /admin/api/topups。字段名与 internal/store/topup_dao.go 里
-// store.Topup 的 json tag **逐字对齐**（2026-10-11 已核对实际实现），
-// 外加端点补的 username（被充值者的用户名）。
-//
-// 作用域按身份收窄：管理员拿**全站**流水，普通用户只看自己。
-// 见 `internal/admin/user_admin_handler.go` 的 ListTopups。
-export interface TopupRecord {
-  id: string
-  /** 被充值的用户（不是操作者）。 */
-  user_id: string
-  /** 被充值用户的用户名，由端点补上。 */
-  username: string
-  /**
-   * 本次增减额（分）。正数 = 充值，负数 = 扣减。
-   *
-   * 刻意存相对量而不是「调整前/后两个绝对值」：余额是相对变动，流水要回答
-   * 的是「发生了什么变化」。逐笔核对应以 delta_cents 求和，而不是逐行比
-   * balance_after —— 并发充值下后者不保证首尾相接（见 store.Topup 的注释）。
-   */
-  delta_cents: number
-  /** 本次调整**之后**的余额（分），由 UPDATE ... RETURNING 回读的权威值。 */
-  balance_after: number
-  /**
-   * 本次是否把一个**不限额**用户切成了有限额。
-   *
-   * 不显示它的话，「+100 元」会被读成普通的加钱，而它实际可能是一次
-   * 额度降级（不限 → 100 元），那对用户是实打实的限制收紧。
-   */
-  was_unlimited: boolean
-  /** 操作者（管理员）的 id 与用户名。 */
-  operator_id: string
-  operator_username: string
-  /** 毫秒时间戳。 */
-  ts: number
-  /** 管理员可选备注（充值原因、工单号…）。可空。 */
-  remark?: string
-}
-
-/** GET /admin/api/topups 的响应（分页）。 */
-export interface TopupPage {
-  records: TopupRecord[]
-  /** 过滤后的总条数（不受 limit 影响），供「共 N 条」显示。 */
-  total: number
 }
 
 // ---- 分组与模型白名单（P1，对应 internal/admin/group_handler.go）----
@@ -587,27 +484,9 @@ export interface Group {
 }
 
 /**
- * 一个公开模型名的三项单价（元 / 百万 tokens）。
- *
- * **0 = 未配置，不是「免费」**：界面必须显示「未配置」而不是 0.00，
- * 否则会被读成「确认这一档不要钱」——而未配置时实际计费按 0（见
- * store.PriceUsage），两者恰好重合但**意图完全不同**：
- * 一个是「算过了，就是免费」，一个是「还没人填」。与 Settings.vue 的
- * priceCell 同口径。
- */
-export interface ModelPrice {
-  name: string
-  price_input: number
-  price_output: number
-  price_cache_hit: number
-  /** 缓存写入价；0 = 未配置（按 price_input 计）。 */
-  price_cache_creation: number
-}
-
-/**
  * 把公开模型名连到上游模型行，供探测数据挂到同一张卡片上。
  *
- * 与 ModelPrice 同为 model-names 的平行数组元素（meta[i] ↔ models[i]）。
+ * 与 models 同为 model-names 的平行数组元素（meta[i] ↔ models[i]）。
  *
  * 只含上游模型行 id 与供应商名 —— 刻意不给 endpoint / 凭据 / 协议：
  * model-names 普通用户也可读，多给一个字段就多一条可枚举的信息。
@@ -664,36 +543,16 @@ export interface Stats {
   avg_gen_ms: number
   /** 参与生成耗时平均的请求数；0 = 暂无样本。 */
   gen_samples: number
-  // 费用（元）：每条用量落库**当时**按模型单价算好并固化的金额求和
-  // （usage_records.cost_total）。改价只影响此后的记录，不回溯历史。
-  //
-  // 普通用户拿到的是**自己**的合计（2026-10-10 起）—— 此前服务端对普通用户
-  // 强制归零，依据是「网关不做计费结算」，但余额计费落地后该前提已不成立。
-  cost: number
-  /** 费用仍为 0、等待重算的记录数；与“未配置价格”的可核对信号。 */
-  cost_pending_count: number
   /** 所选区间最近一次成功请求的毫秒时间戳；0 = 无成功请求。 */
   last_success_at: number
   /** 本次统计实际采用的查询边界（毫秒）。 */
   requested_from: number
   requested_to: number
   /**
-   * 当前登录者的账户余额（分）与待结算余数（微元），随 stats 一并下发。
-   *
-   * 放在 stats 而不是让前端再调 /me：总览本来就在拉 stats，省一次请求；
-   * 且余额与费用是同一件事的两面，放一张卡片里才读得通。
-   *
-   * 语义与 Me 的同名字段逐字相同：`balance_unlimited = true` 才是不限额，
-   // `0 分`是「真没钱」。
-   */
-  balance_cents: number
-  balance_remainder: number
-  balance_unlimited: boolean
-  /**
    * 当前登录者的用户级 Token 配额与已用量（2026-10-11 前端审计 H1 的收尾）。
    *
    * 此前前端只能从 /me 拿这两个字段，而 /me 是**登录快照** —— 页面开着不放时
-   * 「已用量」会长期停更。现在随 stats 一并下发，与余额同一套刷新时机。
+   * 「已用量」会长期停更。现在随 stats 一并下发，与其它统计同一套刷新时机。
    *
    * `quota_tokens = 0` 是**不限**（与 users.quota_tokens 的既有口径一致），
    * 前端据此决定是否显示「额度已用尽」徽章。
@@ -711,7 +570,6 @@ export interface Stats {
     success_count: number
     error_count: number
     total_tokens: number
-    cost_total: number
     // 全局最早一条用量的毫秒时间戳；0 = 从未有过记录
     first_record_at: number
     // 明细已被剪到的水位日（YYYY-MM-DD）；空 = 未剪过
@@ -725,20 +583,6 @@ export interface UsageGroupEntry {
   count: number // 请求次数
   tokens: number // total_tokens 之和
   name?: string // by-key：密钥名称（缺失时前端回退显示 key）
-  /**
-   * 固化费用合计（元），SUM(cost_total)。
-   *
-   * 2026-10-10 新增，四个维度都有（后端 groupBy 是共用实现）。
-   * 钱包页的「消耗记录」按天列总额就靠它；此前 by-day 只给 count/tokens，
-   * 前端拿不到钱，只能显示 token 而显示不出「这一天花了多少」。
-   *
-   * 口径与 Stats.cost 逐字一致：都读落库当时固化的金额，改价不回溯历史。
-   * 所以「按天求和 == 区间合计」在构造上成立，不靠两边对齐。
-   *
-   * 未配价模型的记录 cost 恒 0 —— 与「未配置 ≠ 免费」是同一件事，
-   * 显示层要靠别的信息（调用历史里逐条的费用）解释，不能在这里猜。
-   */
-  cost: number
   /** 成功请求数（status='ok'）。canceled 既不算成功也不算失败。 */
   ok: number
   /** 失败请求数（status 不在 ok/canceled 之列）。 */
@@ -807,17 +651,14 @@ export interface UsageGroupPage {
 }
 
 /**
- * GET /admin/api/usage/by-user 的一行：**一个用户**的消费汇总。
+ * GET /admin/api/usage/by-user 的一行：**一个用户**的用量汇总。
  *
- * 存在的理由：钱包页要「消费汇总一表一行一个用户」。现有的 by-* 端点
+ * 存在的理由：用量页要「按用户一表一行一个用户」。现有的 by-* 端点
  * （by-key / by-model / by-provider / by-day）都没有用户这一维 ——
  * 它们的分组键分别是密钥、模型、供应商、日期。
  *
  * 与 UsageGroupEntry 是两个类型而不是给那个加可选字段：那一行的 name 是
- * 「密钥名」，这一行的 user_name 是「用户名」，且这一行必须带 cost。
- * 合并成一个类型的话，by-key 端点就会下发一个恒为 0 的 cost ——
- * 一个字段在某个端点上恒为 0，读代码的人无法分辨「没有这个字段」与
- * 「有但还没算完」。
+ * 「密钥名」，这一行的 user_name 是「用户名」，维度不同。
  */
 export interface UsageByUserEntry {
   /**
@@ -839,7 +680,7 @@ export interface UsageByUserEntry {
    * 用户角色（admin / user）；用户已删除时为空。
    *
    * 管理员**不该**出现在这张表里（后端已拦下管理员调用模型），但升级前
-   * 可能有他的历史用量。那一行是真实发生过的消费，不能静默过滤掉
+   * 可能有他的历史用量。那一行是真实发生过的调用，不能静默过滤掉
    * （过滤会让本表合计小于全站合计 = 对不上账），所以照实显示并**加标记**。
    */
   role: string
@@ -847,23 +688,20 @@ export interface UsageByUserEntry {
   count: number
   /** total_tokens 之和。 */
   tokens: number
-  /** 该用户固化的消费合计（**元**）。这是这张表的主角。 */
-  cost: number
 }
 
 /**
- * GET /admin/api/usage/by-user 的响应：当页行 + **有消费的用户总数**。
+ * GET /admin/api/usage/by-user 的响应：当页行 + **有调用记录的用户总数**。
  *
- * 为什么这一个 by-* 端点返回对象而它的三个兄弟返回裸数组：那些由总览页调用、
- * 固定 limit=10 画「Top 10」条形图，截断是**既定语义**；而这张表是按金额
- * 读账的，一旦用户数超过 limit，被截断的表与完整的表在界面上完全同形 ——
- * 把「前 N 名」读成「全部用户」会直接得出错误结论。所以必须能把
- * 「显示前 N / 共 M」说出来。与 CSV 导出的 X-Export-Truncated 同一个原则：
- * **截断必须可见**。
+ * 为什么这一个 by-* 端点返回对象而它的三个兄弟返回裸数组：那些由用量页调用、
+ * 固定 limit 画「Top N」条形图，截断是**既定语义**；而这张表一旦用户数超过
+ * limit，被截断的表与完整的表在界面上完全同形 —— 把「前 N 名」读成
+ * 「全部用户」会直接得出错误结论。所以必须能把「显示前 N / 共 M」说出来。
+ * 与 CSV 导出的 X-Export-Truncated 同一个原则：**截断必须可见**。
  */
 export interface UsageByUserPage {
   records: UsageByUserEntry[]
-  /** 有消费的用户总数（去重），**不受 limit 影响**。 */
+  /** 有调用记录的用户总数（去重），**不受 limit 影响**。 */
   total: number
 }
 
@@ -972,13 +810,6 @@ export interface UsageHistoryEntry {
    * 不标注，运维无法判断「首字 15 秒」是模型慢还是压根没用流式。
    */
   stream: boolean
-  /**
-   * 该条用量的固化费用（元），落库当时按当时单价算好并固化。
-   *
-   * 与账单、报表同源；改价不回溯历史。单次可能远低于一分（单价低时），
-   * 显示出来才能解释「报表在涨、余额按分扣减却不动」。
-   */
-  cost: number
   /**
    * 失败三件套（2026-10-14 新增）：成功记录三者皆空/0。
    *

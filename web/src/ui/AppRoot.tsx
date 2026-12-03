@@ -11,7 +11,6 @@ import type { RouteHandle } from '../router'
 const ROLE_TITLES: [string, (admin: boolean) => string][] = [
   ['/', (admin) => (admin ? '网关总览' : '我的总览')],
   ['/history', () => '调用日志'],
-  ['/wallet', (admin) => (admin ? '账户与充值' : '余额与账单')],
 ]
 
 function useDocumentTitle() {
