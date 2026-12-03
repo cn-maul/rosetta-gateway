@@ -43,13 +43,12 @@ func newQueueTestRecorder(t *testing.T, wait time.Duration) (*Recorder, chan str
 		DB:          db,
 		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		EnqueueWait: wait,
-		BatchInsert: func(ctx context.Context, recs []*store.UsageRecord) ([]float64, error) {
+		BatchInsert: func(ctx context.Context, recs []*store.UsageRecord) error {
 			if once.CompareAndSwap(false, true) {
 				close(entered)
 				<-release
 			}
-			costs := make([]float64, len(recs))
-			return costs, nil
+			return nil
 		},
 	})
 	t.Cleanup(func() {

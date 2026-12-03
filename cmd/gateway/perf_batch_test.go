@@ -58,7 +58,6 @@ func batchProbeDB(t *testing.T) (*store.Store, func(*store.UsageRecord)) {
 	ctx := context.Background()
 	if err := db.CreateUser(ctx, &store.User{
 		ID: "u1", Username: "u1", Role: store.RoleUser, Status: store.UserStatusActive,
-		BalanceCents: 100_000_000,
 	}); err != nil {
 		t.Fatalf("seed user: %v", err)
 	}
@@ -68,7 +67,7 @@ func batchProbeDB(t *testing.T) (*store.Store, func(*store.UsageRecord)) {
 		t.Fatalf("seed provider: %v", err)
 	}
 	if err := db.CreateUpstreamModel(ctx, &store.UpstreamModel{
-		ID: "m1", ProviderID: "p1", ModelID: "m", PriceInput: 30, PriceOutput: 30,
+		ID: "m1", ProviderID: "p1", ModelID: "m",
 	}); err != nil {
 		t.Fatalf("seed model: %v", err)
 	}
@@ -106,7 +105,7 @@ func TestBatchUpside(t *testing.T) {
 	}
 	start := time.Now()
 	for i := 0; i < totalRows; i++ {
-		if _, err := db.CreateUsageRecordWithCost(ctx, decorateRec()); err != nil {
+		if err := db.CreateUsageRecord(ctx, decorateRec()); err != nil {
 			t.Fatalf("独立事务插入 %d: %v", i, err)
 		}
 	}
@@ -201,13 +200,13 @@ func insertManyInOneTx(ctx context.Context, db *store.Store, recs []*store.Usage
 		(id, ts, access_key_id, user_id, public_model, provider_id, upstream_model,
 		 ingress_protocol, stream, input_tokens, output_tokens, total_tokens,
 		 reasoning_tokens, cached_tokens, usage_state, status, http_status,
-		 error_code, latency_ms, ttfb_ms, request_id, cost_total)
+		 error_code, latency_ms, ttfb_ms, request_id)
 		VALUES `)
 	for i, r := range recs {
 		if i > 0 {
 			sb.WriteString(",")
 		}
-		sb.WriteString("(?,?,?,?,?,?,?,?,0,?,?,?,0,0,?,?,200,NULL,0,0,?,0)")
+		sb.WriteString("(?,?,?,?,?,?,?,?,0,?,?,?,0,0,?,?,200,NULL,0,0,?)")
 		ts := r.Ts
 		if ts == 0 {
 			ts = time.Now().UnixMilli()

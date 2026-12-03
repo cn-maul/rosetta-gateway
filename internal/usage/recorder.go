@@ -1,12 +1,10 @@
 package usage
 
-// Package usage owns asynchronous usage persistence and balance charging.
-// It deliberately knows nothing about HTTP, routing, or the runtime snapshot:
-// callers inject the balance-exemption policy through Config.
+// Package usage owns asynchronous usage persistence.
+// It deliberately knows nothing about HTTP, routing, or the runtime snapshot.
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -17,14 +15,13 @@ import (
 
 // BatchInsertFunc is the batch persistence hook. Production uses the store's
 // implementation; tests can inject transient failures.
-type BatchInsertFunc func(context.Context, []*store.UsageRecord) ([]float64, error)
+type BatchInsertFunc func(context.Context, []*store.UsageRecord) error
 
 // Config contains the recorder's explicit dependencies.
 type Config struct {
-	DB              *store.Store
-	Logger          *slog.Logger
-	BatchInsert     BatchInsertFunc
-	IsBalanceExempt func(userID string) bool
+	DB          *store.Store
+	Logger      *slog.Logger
+	BatchInsert BatchInsertFunc
 
 	// EnqueueWait 覆盖「队列满时等空位」的时间窗，0 = usageEnqueueWait。
 	// 仅测试设置：生产用默认值，测试要在一个可控的短窗口里验证
@@ -38,24 +35,19 @@ func New(cfg Config) *Recorder {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	isExempt := cfg.IsBalanceExempt
-	if isExempt == nil {
-		isExempt = func(string) bool { return false }
-	}
 	wait := cfg.EnqueueWait
 	if wait <= 0 {
 		wait = usageEnqueueWait
 	}
 	u := &Recorder{
-		db:              cfg.DB,
-		logger:          logger,
-		queue:           make(chan persistJob, usageQueueSize),
-		stop:            make(chan struct{}),
-		batchInsert:     cfg.BatchInsert,
-		isBalanceExempt: isExempt,
-		enqueueWait:     wait,
-		space:           make(chan struct{}, 1),
-		done:            make(chan struct{}),
+		db:          cfg.DB,
+		logger:      logger,
+		queue:       make(chan persistJob, usageQueueSize),
+		stop:        make(chan struct{}),
+		batchInsert: cfg.BatchInsert,
+		enqueueWait: wait,
+		space:       make(chan struct{}, 1),
+		done:        make(chan struct{}),
 	}
 	for i := 0; i < usageWorkers; i++ {
 		u.wg.Add(1)
@@ -145,12 +137,9 @@ type Recorder struct {
 	// 而它恰恰是整个修复的核心。
 	//
 	// nil = 用默认实现（db.CreateUsageRecordsBatched）。仅测试设置。
-	// 单条路径不走这里：降级逐条调用 db.CreateUsageRecordWithCost，
+	// 单条路径不走这里：降级逐条调用 db.CreateUsageRecord，
 	// 测试要构造「批量失败但单条成功」的场景正是靠这个不对称。
-	batchInsert func(ctx context.Context, recs []*store.UsageRecord) ([]float64, error)
-
-	// isBalanceExempt 由调用方注入，避免 usage 包反向依赖运行时快照。
-	isBalanceExempt func(userID string) bool
+	batchInsert func(ctx context.Context, recs []*store.UsageRecord) error
 
 	// done 在全部 worker 退出后关闭，仅供生命周期测试观察。
 	done chan struct{}
@@ -254,13 +243,6 @@ func ctxBackground() context.Context { return context.Background() }
 
 // worker 消费队列并落库，直到队列关闭。
 //
-// 落库**之后**按「请求是否成功」决定要不要扣余额（Lead 与用户确认的口径）。
-// 为什么扣费挂在落库之后、而不是请求结束时按内存里的估算扣：金额必须等于
-// 那条 usage 落库时固化的 cost_total。两处各算一份必然漂移，而漂移的后果是
-// 「报表显示花了 X、余额少了 Y」且无人能发现。所以这里用
-// CreateUsageRecordWithCost —— 它返回的**就是写进 cost_total 列的那个变量**
-// （不是重算一次），换句话说「扣的 = 报表的」在结构上就不可能漂移。
-//
 // # 批量落库（2026-10-11，P1 性能修复）
 //
 // 原来是 `for rec := range u.queue` 一次一条，每条一个**独立事务**。
@@ -272,18 +254,11 @@ func ctxBackground() context.Context { return context.Background() }
 // 吞吐被钉在落库速率上（实测仅 INSERT 时 3693 req/s）。
 //
 // 现在改成：**攒够一批（或队列已排空）就一个事务写入**。
-// 计价仍**逐条**由 store 的 freezeUsageCost 算（批量只省提交开销，
-// **不改计价语义**），所以「扣的 = 报表的」这条不变量逐字不变。
 //
 // # 改后的事务边界
 //
 // 一批 N 条 = **一个事务**（一条 N 行多值 INSERT）。
-// 失败时**整批回滚**，store 返回**全 0 费用**，调用方据此**整批不扣费**。
-// 这与单条路径的「落库失败 → 不扣费」口径完全一致：账记不下来时不收钱。
-//
-// 扣费**不跟着批量**，仍是逐条一个事务 —— 理由：
-// 幂等键 (request_id, user_id) 是逐条的，聚合扣费会让「哪几笔算已扣过」
-// 变成需要额外状态才能回答的问题，错一次就是漏收或重复收费。
+// 失败时**整批回滚**，worker 据此整批重试或降级逐条。
 func (u *Recorder) worker() {
 	defer u.wg.Done()
 
@@ -488,7 +463,7 @@ func (u *Recorder) flush(ctx context.Context, batch []persistJob) bool {
 		insert = u.db.CreateUsageRecordsBatched
 	}
 
-	costs, err := insert(ctx, recs)
+	err := insert(ctx, recs)
 	for attempt := 1; err != nil && attempt < usageFlushMaxAttempts; attempt++ {
 		u.logger.Warn("usage batch flush failed, retrying",
 			"error", err, "attempt", attempt, "max", usageFlushMaxAttempts,
@@ -499,7 +474,7 @@ func (u *Recorder) flush(ctx context.Context, batch []persistJob) bool {
 			attempt = usageFlushMaxAttempts
 		case <-time.After(usageFlushRetryDelay):
 		}
-		costs, err = insert(ctx, recs)
+		err = insert(ctx, recs)
 	}
 
 	if err != nil {
@@ -510,76 +485,12 @@ func (u *Recorder) flush(ctx context.Context, batch []persistJob) bool {
 		return u.flushOneByOne(ctx, batch)
 	}
 
-	u.chargeBatch(recs, costs)
 	// 落库已提交（触发器已把用量累加进 used_tokens），现在退配额预占才是
 	// 原子的。回调幂等，降级重试重复命中同一条记录也不会重复释放。
 	for _, job := range batch {
 		job.finish()
 	}
 	return true
-}
-
-// chargeBatch coalesces the normal successful-charge path into one write
-// transaction. Per-record insufficient-balance outcomes still behave exactly
-// like ChargeBalance; infrastructure failures fall back to the original
-// per-record path so retry/idempotency behavior is preserved.
-func (u *Recorder) chargeBatch(recs []*store.UsageRecord, costs []float64) {
-	charges := make([]store.BalanceCharge, 0, len(recs))
-	index := make([]int, 0, len(recs))
-	for i, rec := range recs {
-		var cost float64
-		if i < len(costs) {
-			cost = costs[i]
-		}
-		if u.isBalanceExempt(rec.UserID) || rec.Status != store.UsageStatusOK {
-			continue
-		}
-		if rec.RequestID == "" {
-			// Keep the existing loud diagnostic; there is no idempotency key
-			// and therefore no safe way to include this record in the batch.
-			u.charge(rec, cost)
-			continue
-		}
-		if cost <= 0 {
-			continue
-		}
-		charges = append(charges, store.BalanceCharge{
-			UserID: rec.UserID, AmountYuan: cost, RequestID: rec.RequestID,
-		})
-		index = append(index, i)
-	}
-	if len(charges) == 0 {
-		return
-	}
-
-	errs, err := u.db.ChargeBalances(ctxBackground(), charges)
-	if err != nil {
-		// The batch transaction rolled back as a whole. Preserve the old
-		// per-record retry semantics rather than guessing which rows committed.
-		for i, rec := range recs {
-			var cost float64
-			if i < len(costs) {
-				cost = costs[i]
-			}
-			u.charge(rec, cost)
-		}
-		return
-	}
-	for j, chargeErr := range errs {
-		if chargeErr == nil {
-			continue
-		}
-		rec := recs[index[j]]
-		if errors.Is(chargeErr, store.ErrInsufficientBalance) {
-			u.logger.Error("charge failed: insufficient balance (precheck should have prevented this)",
-				"user_id", rec.UserID, "request_id", rec.RequestID,
-				"access_key_id", rec.AccessKeyID, "public_model", rec.PublicModel)
-			continue
-		}
-		u.logger.Error("charge failed in batch",
-			"error", chargeErr, "user_id", rec.UserID, "request_id", rec.RequestID,
-			"access_key_id", rec.AccessKeyID, "public_model", rec.PublicModel)
-	}
 }
 
 // flushOneByOne 逐条落库，作为整批失败后的降级路径（2026-10-12 修 P1-1）。
@@ -601,7 +512,7 @@ func (u *Recorder) flushOneByOne(ctx context.Context, batch []persistJob) bool {
 	allOK := true
 	for _, job := range batch {
 		rec := job.rec
-		cost, err := u.db.CreateUsageRecordWithCost(ctx, rec)
+		err := u.db.CreateUsageRecord(ctx, rec)
 		if err != nil {
 			if !store.IsUniqueViolation(err) {
 				allOK = false
@@ -614,205 +525,13 @@ func (u *Recorder) flushOneByOne(ctx context.Context, batch []persistJob) bool {
 				continue
 			}
 			// 主键冲突：这条**可能**已经落库了。
-			//
-			// 旧实现在这里无条件 continue（跳过 charge），理由是
-			// 「已落库 ⇒ 已扣费」。这个推理**不成立**（2026-10-21 修 A4-P1-5）：
-			//   - 批路径在 tx.Commit() 返回 I/O 错误时可能**已经提交**了；
-			//     flush 判失败 → 降级逐条 → 每条都撞主键冲突 → 全部跳过
-			//     → 这一批全部落库了（报表有费用）而余额一分没扣；
-			//   - 更简单的可达路径：批路径因 rec.ID 重复而失败时，
-			//     库里根本没这批记录，逐条写时每条都冲突 → 全部跳过
-			//     → 全部不扣费。
-			//
-			// 幂等责任本来就该由 balance_charges 的 (request_id, user_id)
-			// 承担 —— ChargeBalance 自己是幂等的（占位行命中即返回，
-			// 不碰余额）。所以这里**继续走 charge**：重复调用是空操作，
-			// 而漏调则是永久漏收。
-			//
-			// 费用从库里读回：这条已经落库，cost_total 是**已固化**的值，
-			// 不重算（重算会按当前价，与「固化于落库时」的口径冲突）。
-			// 读不到就按 0 处理 —— 那是「取不到」而不是「算错了」。
-			cost = u.recordedCost(ctx, rec)
-			u.logger.Warn("usage record already existed; reconciling charge",
-				"request_id", rec.RequestID, "key_id", rec.AccessKeyID,
-				"cost_yuan", cost)
+			u.logger.Warn("usage record already existed",
+				"request_id", rec.RequestID, "key_id", rec.AccessKeyID)
 		}
-		u.charge(rec, cost)
 		// 行已存在（新建成功或主键冲突）→ used 已含本次用量，退预占安全。
 		job.finish()
 	}
 	return allOK
-}
-
-// recordedCost 读回一条**已落库**用量的固化费用（元）。
-//
-// 只在「主键冲突 = 这条可能已经落库」时用：此时 CreateUsageRecordWithCost
-// 返回的 cost 是零值（写入失败了），而我们要扣的钱是**库里那个已固化的值**。
-//
-// 读不到（记录其实没落库、已被剪枝、或读池抖动）时返回 0：
-// 0 元在扣费侧是完全 no-op（见 ChargeBalance 的注释），而「取不到」与
-// 「算出 0」在账上的后果相同 —— 都不扣钱。相比之下猜一个数去扣，
-// 那是「按编出来的数收用户钱」。
-func (u *Recorder) recordedCost(ctx context.Context, rec *store.UsageRecord) float64 {
-	if rec == nil || rec.ID == "" {
-		return 0
-	}
-	var cost float64
-	err := u.db.DB().QueryRowContext(ctx,
-		`SELECT COALESCE(cost_total, 0) FROM usage_records WHERE id = ?`, rec.ID).Scan(&cost)
-	if err != nil {
-		u.logger.Error("cannot read back cost_total for an already-recorded usage row",
-			"error", err, "record_id", rec.ID, "request_id", rec.RequestID)
-		return 0
-	}
-	return cost
-}
-
-// charge 对一条**已落库**的用量记录扣余额。cost 是本次落库时固化的费用（元），
-// 由 CreateUsageRecordWithCost 给出 —— 它与 cost_total 列是同一个值。
-//
-// # 只对成功的请求扣费（Lead 与用户确认的第四条口径）
-//
-// 判据是 usage_records.status == "ok"。它是「这一次调用真的成功」的既有
-// 事实来源，attemptStream/attemptNonStream 落库时就定好了，且**与熔断计数的
-// 判据是同一个**（见 dataplane.Outcome.Success 的注释：Committed 只说明字节已
-// 写出，断流/溢出也是 committed 却是失败）。用同一个判据，余额与健康度不会
-// 各说各话。
-//
-// 明确**不扣**的形态（它们都不该收用户钱）：上游错误与不可转移错误、
-// 流式截断/溢出/中断、客户端主动断开（canceled）、以及根本没碰上游就被拒的
-// 请求（限流、配额、余额预检自身、model_not_found）。后者压根不会走到这里
-// —— 没有 usage 记录可扣。
-//
-// 与 cost_total 的差别要记牢：cost_total **无论成败都记**（那是网关的上游
-// 成本），扣费**只看成功**（那是用户的应收）。同一次调用两个数相同、触发条件
-// 不同。见 billing.go 的口径说明。
-//
-// # 与 dataplane.RateCommit 收尾的关系（两者互不干扰）
-//
-// RateCommit 管的是**预占**（TPM 窗口 + 终身 token 配额），它必须在请求
-// 结束那一刻收尾（流式是边写边收）。扣费管的是**实收**，它挂在 usage 落库
-// 之后、异步发生。两者没有共享状态：预占退回的是"还没花的额度"，扣费收的是
-// "已经花的钱"，方向相反不会互相抵消。
-//
-// usage missing（上游没报 token 数）时 cost_total 记 0 → 扣费也是 0
-// （store.ChargeBalance 对 0 元 no-op）。这与该路径"只退配额预占、保留 TPM
-// 预占"的既有决策不冲突：后者是终身累计不退就永久泄漏，前者随窗口翻转自愈，
-// 而我们收 0 元本来就是正确结果（不知道实际花了多少，就不该收钱）。
-func (u *Recorder) charge(rec *store.UsageRecord, costYuan float64) {
-	// 管理员短路（纵深防御：数据面上不可达，见 billing.go 的 balanceExempt）。
-	//
-	// 2026-10 控制面/数据面分离后，管理员在 auth.Authenticate 就被拒
-	// （ErrAdminCannotCallModel），压根不会有管理员的 usage 落到这里。保留
-	// 这道短路是纵深防御：余额是「钱」，万一某条路径绕过 auth 送来一条管理员
-	// 的 usage 记录，这里立刻 no-op，不去碰他的余额。判据不依赖任何 DB 状态、
-	// 只读快照，代价为零。
-	if u.isBalanceExempt(rec.UserID) {
-		return
-	}
-	// 非成功不扣：见本函数「只对成功的请求扣费」。
-	if rec.Status != store.UsageStatusOK {
-		return
-	}
-	// 空 request_id → 没有幂等键，扣费**不做**（宁可漏扣不可重复扣）。
-	//
-	// 生产里 request_id 由 server.Middleware 每个请求生成，必非空；为空
-	// 意味着有代码路径绕过了中间件，那属于异常而非常态。这里记 ERROR
-	// 而不是静默跳过 —— 漏扣是一次没人发现的钱（对账才看得出），而
-	// 无幂等的扣费会在重复收尾时**真的扣第二次**，用户立刻就会投诉。
-	// 两害相权取轻，但绝不无声无息。
-	if rec.RequestID == "" {
-		u.logger.Error("usage record has empty request_id, skipping charge (no idempotency key)",
-			"user_id", rec.UserID, "access_key_id", rec.AccessKeyID,
-			"public_model", rec.PublicModel, "cost_cents", store.YuanToCents(costYuan))
-		return
-	}
-	// 元 → 分走 store 的 YuanToCents（唯一实现）：预检侧估的与这里扣的
-	// 必须用同一个换算，否则「预检以为够、实际差一分钱」会成为常态。
-	//
-	// 传给 ChargeBalance 的是**元**而不是分（2026-10-10）：单价可能远低于
-	// 一分（实测 price_input=3.0 元/百万时，一次 8000 token 的调用只有
-	// 0.004 元），按分取整就是 0，而 0 分在扣费侧是 no-op —— 一次都扣不到钱。
-	// 余数的累计与折算都由 store 内部完成，这里只负责把「这一次实际花了
-	// 多少元」这个已经固化在 cost_total 里的数字送过去。
-	err := u.db.ChargeBalance(context.Background(), rec.UserID, costYuan, rec.RequestID)
-	switch {
-	case err == nil:
-		return
-	case errors.Is(err, store.ErrInsufficientBalance):
-		// 预检在前，正常路径走不到这里。走到 = 并发透支或预检漏了。
-		// 此时上游已被调用、费用已固化进 cost_total，钱收不回，
-		// 「报欠费」比「悄悄放过」诚实。响应早已写出，改不了，只能记 ERROR。
-		//
-		// 欠费**不重试**：它不是瞬时故障，重试一万次也不会成功。
-		// ChargeBalance 已经把金额记进 balance_pending 待结算账本
-		// （见该函数的欠费分支），用户充值后会被结转 —— 这条路径是通的。
-		u.logger.Error("charge failed: insufficient balance (precheck should have prevented this)",
-			"user_id", rec.UserID, "request_id", rec.RequestID,
-			"access_key_id", rec.AccessKeyID, "public_model", rec.PublicModel)
-		return
-	default:
-		// 瞬时故障（DB 抖动、磁盘忙、连接被掐）—— **必须重试**
-		// （2026-10-21 修 A4-P1-6）。
-		//
-		// 旧实现在这里只记一条 ERROR 就结束：一次 DB 抖动 = 钱款**永久漏收**，
-		// 而记录看起来完全正常（usage_state='reported'、cost_total 非 0），
-		// 事后对账都无法从数据本身发现 —— 因为「该扣多少」与「扣了没有」
-		// 分处两处，而后者没有落盘的痕迹。
-		//
-		// 重试为什么是安全的：ChargeBalance 自己幂等（balance_charges 的
-		// (request_id, user_id) 占位行），重复调用不会重复扣。
-		// 所以重试的代价只是几次 IO，收益是「漏收」变成「延迟几百毫秒收到」。
-		u.retryCharge(rec, costYuan, err)
-	}
-}
-
-// retryCharge 对一次失败的扣费做有限次重试。
-//
-// # 为什么不无限重试
-//
-// 扣费发生在 usage 落库之后的**异步**路径上，而这条路径不能拖住 worker：
-// worker 卡住 = 整条用量队列停摆 = 之后的每一次调用都不记账。
-// 所以重试必须有界，且总耗时必须短（几百毫秒量级）。
-//
-// # 为什么重试几乎必然能成功
-//
-// ChargeBalance 幂等，所以重试是安全的；而它失败的原因绝大多数是
-// 瞬时的（写锁竞争、磁盘忙、连接被掐）。有界重试足以覆盖这类。
-//
-// # 真的重试完还是失败怎么办
-//
-// 记 ERROR，并且把 request_id 记全 —— 这是「这笔钱没收回来」的唯一线索。
-// 运维据此对账。**不能**静默：静默的漏收是本次修复要消灭的东西。
-func (u *Recorder) retryCharge(rec *store.UsageRecord, costYuan float64, cause error) {
-	const attempts = 3
-	for i := 1; i <= attempts; i++ {
-		// 退避：第一次立刻重试（抖动常常是瞬时的），之后各等一小段。
-		// 用 time.Sleep 而不是 time.AfterFunc：这是 worker 路径，
-		// 阻塞几十毫秒是可接受的（批落库本身就要几毫秒）。
-		if i > 1 {
-			time.Sleep(time.Duration(i-1) * 20 * time.Millisecond)
-		}
-		err := u.db.ChargeBalance(context.Background(), rec.UserID, costYuan, rec.RequestID)
-		if err == nil {
-			if i > 1 {
-				u.logger.Warn("balance charge succeeded after retry",
-					"attempts", i, "user_id", rec.UserID, "request_id", rec.RequestID)
-			}
-			return
-		}
-		if errors.Is(err, store.ErrInsufficientBalance) {
-			// 欠费不是瞬时故障，重试无意义。已经在上面记过 ERROR 了。
-			return
-		}
-		cause = err
-	}
-	u.logger.Error("failed to charge balance after retries; this amount was NOT collected",
-		"error", cause, "attempts", attempts,
-		"user_id", rec.UserID, "request_id", rec.RequestID,
-		"access_key_id", rec.AccessKeyID, "public_model", rec.PublicModel,
-		"cost_cents", store.YuanToCents(costYuan),
-		"reconcile_hint", "该笔应收未实收；对账时按 request_id 核对 balance_charges 是否缺行")
 }
 
 // record 排队一条异步落库，立即返回。
@@ -940,12 +659,10 @@ func (u *Recorder) syncFallback(rec *store.UsageRecord, job persistJob) {
 			"fallbacks", n, "queue_size", cap(u.queue), "enqueue_wait", u.enqueueWait,
 			"key_id", rec.AccessKeyID)
 	}
-	cost, err := u.db.CreateUsageRecordWithCost(context.Background(), rec)
+	err := u.db.CreateUsageRecord(context.Background(), rec)
 	if err != nil {
 		u.logger.Error("failed to record usage (sync fallback)",
 			"error", err, "key_id", rec.AccessKeyID)
-	} else {
-		u.charge(rec, cost)
 	}
 	job.finish()
 }

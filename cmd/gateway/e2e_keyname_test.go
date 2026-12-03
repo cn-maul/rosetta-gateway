@@ -30,7 +30,6 @@ func TestE2E_KeyNameRecorded(t *testing.T) {
 		h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
 
 		priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
-		e2eSetBalance(t, db, 10_000)
 
 		body := `{"model":"flash","messages":[{"role":"user","content":"hi"}],` +
 			`"stream":` + map[bool]string{true: "true", false: "false"}[stream] + `}`

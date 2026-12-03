@@ -206,12 +206,12 @@ func TestR5_BalancePreflightUsesAttemptSet(t *testing.T) {
 	cheap := routing.Candidate{
 		TargetID:      "cheap#t0",
 		Provider:      &routing.ProviderRef{ID: "cheap", Slug: "cheap"},
-		UpstreamModel: &routing.UpstreamModel{ID: "cheap/m", PriceOutput: 1},
+		UpstreamModel: &routing.UpstreamModel{ID: "cheap/m"},
 	}
 	expensive := routing.Candidate{
 		TargetID:      "expensive#t1",
 		Provider:      &routing.ProviderRef{ID: "expensive", Slug: "expensive"},
-		UpstreamModel: &routing.UpstreamModel{ID: "expensive/m", PriceOutput: 1_000_000},
+		UpstreamModel: &routing.UpstreamModel{ID: "expensive/m"},
 	}
 
 	if got := preflightCandidates(false, 1, []routing.Candidate{cheap, expensive}); len(got) != 1 || got[0].Provider.ID != "cheap" {

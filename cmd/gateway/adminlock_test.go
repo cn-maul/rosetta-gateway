@@ -134,19 +134,15 @@ func TestAdminLockout_AllIngressProtocolsRejectAdmin(t *testing.T) {
 // 这是回归的真实风险面 —— 鉴权层一旦写得太宽（例如误判成「Role 非空即拒绝」），
 // 症状是全体用户 403，看起来像部署坏了。
 //
-// 这里不额外计上游命中数：pricedHarness 内部自带 fakeGood，200 + 余额按实收
-// 扣减已经完整证明「请求走完了鉴权→上游→落库→扣费」整条链。
+// 这里不额外计上游命中数：pricedHarness 内部自带 fakeGood，200 已经完整
+// 证明「请求走完了鉴权→上游→落库」整条链。
 func TestAdminLockout_NormalUserUnaffected(t *testing.T) {
-	h, db := pricedHarness(t, "", 1_000_000, 1_000_000) // 角色为普通用户
-	const start = 10_000_000
-	setBalance(t, db, start)
+	h, _ := pricedHarness(t, "", 1_000_000, 1_000_000) // 角色为普通用户
 
 	rec := postChatWithID(h, "flash")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("普通用户应照常调用，实际 %d body=%s", rec.Code, rec.Body.String())
 	}
-	// 顺带钉住：普通用户**照常扣费**（拦截没有误伤计费链路）。
-	waitBalanceSettled(t, db, start-800, "普通用户应照常按实收扣费")
 }
 
 // 管理员的数据面查询端点（/v1/models 系列）同样被拒 —— 口径统一。

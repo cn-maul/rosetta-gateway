@@ -73,7 +73,6 @@ type diagnosticsState struct {
 	admissionMs        int64
 	quotaMs            int64
 	routingMs          int64
-	balancePrecheckMs  int64
 	credentialSelectMs int64
 
 	responseStatus int
@@ -209,8 +208,6 @@ func (d *requestDiagnostics) add(stage string, ms int64) {
 		d.quotaMs += ms
 	case "routing":
 		d.routingMs += ms
-	case "balance_precheck":
-		d.balancePrecheckMs += ms
 	case "credential_select":
 		d.credentialSelectMs += ms
 	}
@@ -448,7 +445,6 @@ func (d *requestDiagnostics) attrs() []any {
 		"admission_ms", s.admissionMs,
 		"quota_ms", s.quotaMs,
 		"routing_ms", s.routingMs,
-		"balance_precheck_ms", s.balancePrecheckMs,
 		"credential_select_ms", s.credentialSelectMs,
 		"gateway_pre_upstream_ms", gatewayPreUpstreamMs(s),
 		"upstream_request_ms", attemptMetric(last, func(a attemptDiagnostics) int64 { return a.UpstreamCallMs }),
@@ -588,16 +584,13 @@ func performanceFlags(s requestDiagnosticsSnapshot) []string {
 	if s.quotaMs >= 1000 {
 		flags = append(flags, "slow_gateway_quota")
 	}
-	if s.balancePrecheckMs >= 1000 {
-		flags = append(flags, "slow_gateway_balance_precheck")
-	}
 	if s.credentialSelectMs >= 1000 {
 		flags = append(flags, "slow_gateway_credential_select")
 	}
 	if gatewayPreUpstreamMs(s) >= 1000 {
 		flags = append(flags, "slow_gateway_pre_upstream")
 	}
-	if s.balancePrecheckMs >= 1000 || s.quotaMs >= 1000 || s.credentialSelectMs >= 1000 {
+	if s.quotaMs >= 1000 || s.credentialSelectMs >= 1000 {
 		flags = append(flags, "slow_gateway_control_plane")
 	}
 	return flags
@@ -692,14 +685,10 @@ func diagnoseSnapshot(s requestDiagnosticsSnapshot) (string, string, string) {
 		return "caller_configuration", "high", "gateway_rate_limit"
 	case "insufficient_quota":
 		return "caller_configuration", "high", "gateway_quota"
-	case "insufficient_balance":
-		return "caller_configuration", "high", "gateway_balance"
 	case "request_too_large":
 		return "caller_configuration", "high", "inbound_body"
 	case "invalid_request_error":
 		return "caller_configuration", "high", "inbound_request"
-	case "balance_precheck_failed":
-		return "gateway_internal", "high", "gateway_balance_precheck"
 	case "internal_error":
 		return "gateway_internal", "high", "gateway_internal"
 	}

@@ -29,11 +29,11 @@ import (
 // 「重试救回来了」只是把计数骗过去，库里其实什么都没有。
 // 注意它不能在失败时也调真实写入 —— 那会让「批量失败」的场景里
 // 数据已经落库，降级/回灌的行为完全观察不到。
-func flakyInsert(db *store.Store, failTimes int32, calls *atomic.Int32) func(context.Context, []*store.UsageRecord) ([]float64, error) {
-	return func(ctx context.Context, recs []*store.UsageRecord) ([]float64, error) {
+func flakyInsert(db *store.Store, failTimes int32, calls *atomic.Int32) func(context.Context, []*store.UsageRecord) error {
+	return func(ctx context.Context, recs []*store.UsageRecord) error {
 		n := calls.Add(1)
 		if n <= failTimes {
-			return nil, errors.New("injected SQLITE_BUSY")
+			return errors.New("injected SQLITE_BUSY")
 		}
 		return db.CreateUsageRecordsBatched(ctx, recs)
 	}

@@ -44,9 +44,9 @@ func (h *Handler) selectAttemptCandidates(res *routing.Resolution, clients *upst
 }
 
 // preflightCandidates returns the exact candidate set the request lane may
-// attempt. Balance and output reservations must use this set, not the full
-// resolved route: a disabled failover or an attempt budget can make a more
-// expensive tail target unreachable.
+// attempt. Output reservations must use this set, not the full resolved route:
+// a disabled failover or an attempt budget can make a more expensive tail
+// target unreachable.
 func preflightCandidates(failoverEnabled bool, limit int, cands []routing.Candidate) []routing.Candidate {
 	if limit <= 0 || limit > len(cands) {
 		limit = len(cands)

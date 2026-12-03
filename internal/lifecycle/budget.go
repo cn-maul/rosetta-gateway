@@ -7,8 +7,6 @@ import "time"
 // after a dependency fails to join within its own deadline.
 type ShutdownBudget struct {
 	UsagePrune       time.Duration
-	CostRecompute    time.Duration
-	ChargeReconcile  time.Duration
 	HTTPDrain        time.Duration
 	UsageDrain       time.Duration
 	UsageAbortJoin   time.Duration
@@ -19,8 +17,6 @@ type ShutdownBudget struct {
 func DefaultShutdownBudget() ShutdownBudget {
 	return ShutdownBudget{
 		UsagePrune:       5 * time.Second,
-		CostRecompute:    2 * time.Second,
-		ChargeReconcile:  2 * time.Second,
 		HTTPDrain:        10 * time.Second,
 		UsageDrain:       5 * time.Second,
 		UsageAbortJoin:   2 * time.Second,
@@ -38,8 +34,7 @@ func (b ShutdownBudget) ComposeGracePeriod() time.Duration {
 
 // Nominal is the sum of waits that run on every normal shutdown.
 func (b ShutdownBudget) Nominal() time.Duration {
-	return b.UsagePrune + b.CostRecompute + b.ChargeReconcile +
-		b.HTTPDrain + b.UsageDrain
+	return b.UsagePrune + b.HTTPDrain + b.UsageDrain
 }
 
 // UpperBound includes the two join deadlines that run only after an earlier

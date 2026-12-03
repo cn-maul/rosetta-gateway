@@ -67,7 +67,6 @@ func TestE2E_EffortRecordedFromClientRequest(t *testing.T) {
 				h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
 
 				priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
-				e2eSetBalance(t, db, 10_000)
 
 				body := `{"model":"flash","messages":[{"role":"user","content":"hi"}],` +
 					fmt.Sprintf(`"stream":%t`, stream) + tc.body + `}`
@@ -110,7 +109,6 @@ func TestE2E_EffortClampedByModelCapability(t *testing.T) {
 	bindEffortLevels(t, "good", "good-model", []string{"low", "medium"})
 
 	priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
-	e2eSetBalance(t, db, 10_000)
 
 	rec := e2ePost(h, "/v1/chat/completions", testAccessKey,
 		`{"model":"flash","messages":[{"role":"user","content":"hi"}],`+

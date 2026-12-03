@@ -81,7 +81,6 @@ func Serve(deps ServeDeps) error {
 	}()
 
 	pruneDone := startPruner(db, cfg, logger, shutdown, deps.Lifecycle)
-	recomputeDone := startRecompute(db, logger, shutdown, deps.Lifecycle)
 	reconcileDone := startReconcile(db, logger, shutdown, deps.Lifecycle)
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
@@ -105,10 +104,8 @@ func Serve(deps ServeDeps) error {
 	close(shutdown)
 	allJoined := waitLoop(pruneDone, budget.UsagePrune,
 		logger, "usage prune still running at shutdown; exiting anyway")
-	allJoined = waitLoop(recomputeDone, budget.CostRecompute,
-		logger, "cost recompute still running at shutdown; exiting anyway") && allJoined
-	allJoined = waitLoop(reconcileDone, budget.ChargeReconcile,
-		logger, "charge reconciliation still running at shutdown; exiting anyway") && allJoined
+	allJoined = waitLoop(reconcileDone, budget.UsagePrune,
+		logger, "daily quota reconciliation still running at shutdown; exiting anyway") && allJoined
 	logger.Info("shutting down...")
 	ctx, cancel := context.WithTimeout(context.Background(), budget.HTTPDrain)
 	defer cancel()
@@ -243,54 +240,6 @@ func startPruner(db *store.Store, cfg *config.Config, logger *slog.Logger,
 	return done
 }
 
-func startRecompute(db *store.Store, logger *slog.Logger, shutdown <-chan struct{},
-	lifecycle *lifecycle.Manager) <-chan struct{} {
-	done := make(chan struct{})
-	if lifecycle != nil {
-		lifecycle.AddWorkers(1)
-	}
-	go func() {
-		defer close(done)
-		if lifecycle != nil {
-			defer lifecycle.WorkerExited()
-		}
-		ctx, cancel := maintenanceContext(shutdown)
-		defer cancel()
-		runRecompute := func(reason string) {
-			for round := 0; round < 10; round++ {
-				fixed, remaining, err := db.RecomputePendingCosts(ctx, 500)
-				if err != nil {
-					logger.Error("pending cost recompute failed", "error", err, "trigger", reason)
-					return
-				}
-				if fixed > 0 {
-					logger.Info("recomputed pending usage costs",
-						"trigger", reason, "fixed", fixed, "remaining", remaining)
-				}
-				if !remaining {
-					return
-				}
-			}
-			logger.Warn("pending cost recompute backlog still large after 10 rounds",
-				"trigger", reason, "batch_size", 500)
-		}
-		// Same reasoning as the pruner: give the first requests the single
-		// write connection before a background batch takes it.
-		timer := time.NewTimer(45 * time.Second)
-		defer timer.Stop()
-		for {
-			select {
-			case <-timer.C:
-				runRecompute("periodic")
-				timer.Reset(5 * time.Minute)
-			case <-shutdown:
-				return
-			}
-		}
-	}()
-	return done
-}
-
 func startReconcile(db *store.Store, logger *slog.Logger, shutdown <-chan struct{},
 	lifecycle *lifecycle.Manager) <-chan struct{} {
 	done := make(chan struct{})
@@ -304,32 +253,21 @@ func startReconcile(db *store.Store, logger *slog.Logger, shutdown <-chan struct
 		}
 		ctx, cancel := maintenanceContext(shutdown)
 		defer cancel()
-		runReconcile := func(reason string) {
+		runReconcile := func() {
 			if count, err := db.SweepExpiredDailyQuota(ctx, time.Now()); err != nil {
 				logger.Warn("expired daily quota sweep failed", "error", err)
 			} else if count > 0 {
 				logger.Warn("recovered expired daily quota reservations", "requests", count)
 			}
-			result, err := db.ReconcileUnchargedUsage(ctx, 500)
-			if err != nil {
-				logger.Error("charge reconciliation scan failed", "error", err, "trigger", reason)
-				return
-			}
-			if result.Charged == 0 && result.Deferred == 0 && result.Failed == 0 {
-				return
-			}
-			logger.Warn("reconciled uncharged usage records",
-				"trigger", reason, "charged", result.Charged,
-				"deferred", result.Deferred, "failed", result.Failed)
 		}
-		// Last of the three: reconciliation rewrites money, so let the pruner
-		// and recompute finish their first pass first.
+		// Reconciliation only sweeps expired daily-quota reservations now; it no
+		// longer rewrites money, but still runs after the pruner's first pass.
 		timer := time.NewTimer(time.Minute)
 		defer timer.Stop()
 		for {
 			select {
 			case <-timer.C:
-				runReconcile("periodic")
+				runReconcile()
 				timer.Reset(10 * time.Minute)
 			case <-shutdown:
 				return

@@ -4,14 +4,21 @@ package main
 // binary: production startup goes straight through gatewayapp.Run.
 
 import (
+	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cn-maul/rosetta-gateway/internal/api"
 	"github.com/cn-maul/rosetta-gateway/internal/config"
-	"github.com/cn-maul/rosetta-gateway/internal/gatewayapp"
 	"github.com/cn-maul/rosetta-gateway/internal/ratelimit"
 	"github.com/cn-maul/rosetta-gateway/internal/runtime"
+	"github.com/cn-maul/rosetta-gateway/internal/server"
+	"github.com/cn-maul/rosetta-gateway/internal/snapshot"
 	"github.com/cn-maul/rosetta-gateway/internal/store"
 	"github.com/cn-maul/rosetta-gateway/internal/upstream"
 	"github.com/cn-maul/rosetta-gateway/internal/usage"
@@ -29,10 +36,67 @@ const (
 
 func newUsageRecorder(db *store.Store, logger *slog.Logger) *usageRecorder {
 	return usage.New(usage.Config{
-		DB:              db,
-		Logger:          logger,
-		IsBalanceExempt: gatewayapp.BalanceExempt,
+		DB:     db,
+		Logger: logger,
 	})
+}
+
+// priceRoute is a no-op: pricing and cost accounting were removed with billing.
+// Kept so routing-fixture call sites stay unchanged.
+func priceRoute(_ *testing.T, _ *store.Store, _, _ string, _, _ float64) {}
+
+// discardLogger is a silent logger for harnesses that assert on data, not logs.
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// fakeCountingGood returns an upstream that counts hits and replies with a
+// normal chat completion.
+func fakeCountingGood(hits *int64) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(hits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"cmpl-1","object":"chat.completion","created":0,
+			"model":"good-model",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`))
+	}))
+}
+
+// postChatWithID sends a non-streaming chat request through the real
+// middleware so the request gets a production-style request_id.
+func postChatWithID(h http.HandlerFunc, model string) *httptest.ResponseRecorder {
+	return postStreamWithID(h, model, false)
+}
+
+// postStreamWithID is postChatWithID with a stream switch.
+func postStreamWithID(h http.HandlerFunc, model string, stream bool) *httptest.ResponseRecorder {
+	streamOpt := ""
+	if stream {
+		streamOpt = `,"stream_options":{"include_usage":true}`
+	}
+	body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],` +
+		`"stream":` + strconv.FormatBool(stream) + streamOpt + `}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testAccessKey)
+	rec := httptest.NewRecorder()
+	wrapped := server.Middleware(h, discardLogger())
+	wrapped.ServeHTTP(rec, req)
+	return rec
+}
+
+// pricedHarness builds the standard good-upstream harness, optionally with a
+// role override. Pricing no longer exists, so the price arguments are ignored.
+func pricedHarness(t *testing.T, role string, _, _ float64) (http.HandlerFunc, *store.Store) {
+	t.Helper()
+	h, db := goodHarness(t)
+	if role != "" {
+		users := snapshot.Get().UsersByID
+		if u := users[testUserID]; u != nil {
+			u.Role = role
+		}
+	}
+	return h, db
 }
 
 // openTestStore 开一个临时库并登记关闭。日志丢弃：这些用例断言的是数据，

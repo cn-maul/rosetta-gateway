@@ -64,71 +64,6 @@ import (
 // E2E 辅助
 // =====================================================================
 
-// e2eBalance 读测试用户的余额（分）与待结算余数（微元）。
-//
-// 余数必须一起读出来：扣费是「累进余数、满一分才动余额」的，
-// 只看 balance_cents 会把「已经计费但还没满一分」误判成「没扣钱」——
-// 那正是低价模型下最容易得出的错误结论。
-func e2eBalance(t *testing.T, db *store.Store) (cents int64, remainder int64) {
-	t.Helper()
-	err := db.DB().QueryRowContext(context.Background(),
-		`SELECT COALESCE(balance_cents, -1), COALESCE(balance_remainder, 0) FROM users WHERE id = ?`,
-		testUserID).Scan(&cents, &remainder)
-	if err != nil {
-		t.Fatalf("读余额失败: %v", err)
-	}
-	return cents, remainder
-}
-
-// e2eWaitBalanceDrop 轮询等待余额（分）相对初始值下降 want 分。
-//
-// 必须轮询：扣费发生在 usageRecorder 的 worker goroutine 里，请求返回时
-// 余额还没动。直接断言会得到一个「偶发假绿」—— 有时候刚好抢在 worker 前面
-// 通过了断言，有时候就红。
-func e2eWaitBalanceDrop(t *testing.T, db *store.Store, startCents, want int64) (int64, int64) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	var cents, rem int64
-	for {
-		cents, rem = e2eBalance(t, db)
-		if startCents-cents >= want {
-			return cents, rem
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("等待余额下降 %d 分超时：起始 %d，现在 %d，余数 %d",
-				want, startCents, cents, rem)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// e2eWaitCharged polls until the accumulated balance movement reaches the
-// persisted cost. Usage rows become visible before the recorder worker charges
-// them, and sub-cent costs accumulate in the remainder instead of changing the
-// integer balance immediately.
-func e2eWaitCharged(
-	t *testing.T,
-	db *store.Store,
-	startCents, startRem int64,
-	wantYuan float64,
-) (int64, int64) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	var cents, rem int64
-	for {
-		cents, rem = e2eBalance(t, db)
-		charged := float64(startCents-cents)*0.01 + float64(rem-startRem)/1e6
-		if charged+1e-6 >= wantYuan {
-			return cents, rem
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("等待扣费 %.6f 元超时：起始 %d分/%d微元，现在 %d分/%d微元，已扣 %.6f 元",
-				wantYuan, startCents, startRem, cents, rem, charged)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // e2eUsageRows 读某把 key 的 usage_records 行（倒序）。
 // 返回可断言的字段集合，避免测试里散落一堆 SQL。
 type e2eUsageRow struct {
@@ -136,7 +71,6 @@ type e2eUsageRow struct {
 	Status      string
 	UsageState  string
 	TotalTokens int64
-	CostTotal   float64
 	ProviderID  string
 	Upstream    string
 	Stream      bool
@@ -151,7 +85,7 @@ type e2eUsageRow struct {
 func e2eUsageRows(t *testing.T, db *store.Store, keyID string) []e2eUsageRow {
 	t.Helper()
 	rows, err := db.DB().QueryContext(context.Background(),
-		`SELECT id, status, usage_state, total_tokens, cost_total, provider_id, upstream_model, stream,
+		`SELECT id, status, usage_state, total_tokens, provider_id, upstream_model, stream,
 		        http_status, COALESCE(error_code,''), COALESCE(error_detail,''), COALESCE(request_id,'')
 		   FROM usage_records WHERE access_key_id = ? ORDER BY ts DESC, id DESC`, keyID)
 	if err != nil {
@@ -162,7 +96,7 @@ func e2eUsageRows(t *testing.T, db *store.Store, keyID string) []e2eUsageRow {
 	for rows.Next() {
 		var r e2eUsageRow
 		var stream int
-		if err := rows.Scan(&r.ID, &r.Status, &r.UsageState, &r.TotalTokens, &r.CostTotal,
+		if err := rows.Scan(&r.ID, &r.Status, &r.UsageState, &r.TotalTokens,
 			&r.ProviderID, &r.Upstream, &stream, &r.HTTPStatus, &r.ErrorCode, &r.ErrorDetail, &r.RequestID); err != nil {
 			t.Fatalf("scan usage_records: %v", err)
 		}
@@ -222,15 +156,7 @@ func e2eWaitReservedZero(t *testing.T, db *store.Store, keyID, scenario string) 
 	}
 }
 
-// e2eSetBalance 给测试用户设一个确定余额（分），并确保**不是**不限额。
-func e2eSetBalance(t *testing.T, db *store.Store, cents int64) {
-	t.Helper()
-	if err := db.SetBalance(context.Background(), testUserID, cents, false); err != nil {
-		t.Fatalf("set balance: %v", err)
-	}
-}
-
-// e2eSnapUserRole 改快照里测试用户的角色（鉴权与余额豁免都只读快照）。
+// e2eSnapUserRole 改快照里测试用户的角色（鉴权只读快照）。
 func e2eSnapUserRole(t *testing.T, role string) {
 	t.Helper()
 	u := snapshot.Get().UsersByID[testUserID]
@@ -290,9 +216,7 @@ func TestE2E_A1_NonStreamHappyPathChargesAndRecords(t *testing.T) {
 	// 定价必须**同时**写快照与库：快照供余额预检，库供固化计价。
 	// 只写一处会造成「预检以为有价、实际 cost_total=0」的假绿（见 priceRoute）。
 	priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
-	e2eSetBalance(t, db, 10_000) // 100.00 元
 
-	startCents, startRem := e2eBalance(t, db)
 	rec := e2ePost(h, "/v1/chat/completions", testAccessKey, e2eChatBody("flash", false))
 
 	t.Logf("A1 响应: status=%d content-type=%q body=%s",
@@ -358,31 +282,11 @@ func TestE2E_A1_NonStreamHappyPathChargesAndRecords(t *testing.T) {
 	if row.TotalTokens != 8 {
 		t.Errorf("A1 usage.total_tokens=%d，期望 8", row.TotalTokens)
 	}
-	if row.CostTotal <= 0 {
-		t.Errorf("A1 usage.cost_total=%v，必须 > 0（否则「报表在涨余额不动」那条老毛病会复发）", row.CostTotal)
-	}
 	if row.ProviderID != "good" || row.Upstream != "good-model" {
 		t.Errorf("A1 usage 归因错: provider=%q upstream=%q", row.ProviderID, row.Upstream)
 	}
 	if row.Stream {
 		t.Errorf("A1 非流式请求的 usage.stream 应为 false")
-	}
-
-	// --- 证据 3：余额真的被扣了，且扣的**就是** cost_total ---
-	//
-	// 扣费是「累进余数、满一分才动余额」，所以断言写成「余额减少 + 余数补足」
-	// 的合计等于 cost_total，而不是直接比某个整数分。
-	endCents, endRem := e2eWaitCharged(t, db, startCents, startRem, row.CostTotal)
-	chargedYuan := float64(startCents-endCents)*0.01 +
-		float64(endRem-startRem)/1e6
-	t.Logf("A1 余额: %d分/%d微元 → %d分/%d微元，合计扣费≈%.6f 元；cost_total=%.6f 元",
-		startCents, startRem, endCents, endRem, chargedYuan, row.CostTotal)
-	if chargedYuan <= 0 {
-		t.Fatalf("A1 余额与余数都没变 —— 成功请求没被扣费")
-	}
-	if diff := chargedYuan - row.CostTotal; diff > 1e-6 || diff < -1e-6 {
-		t.Errorf("A1 扣费金额 %.6f 与 cost_total %.6f 不一致（差 %.6f）—— 「扣的=报表的」被破坏",
-			chargedYuan, row.CostTotal, diff)
 	}
 }
 
@@ -396,9 +300,7 @@ func TestE2E_A2_StreamHappyPathRecordsAndCharges(t *testing.T) {
 	h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
 
 	priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
-	e2eSetBalance(t, db, 10_000)
 
-	startCents, startRem := e2eBalance(t, db)
 	rec := e2ePost(h, "/v1/chat/completions", testAccessKey, e2eChatBody("flash", true))
 
 	body := rec.Body.String()
@@ -454,17 +356,6 @@ func TestE2E_A2_StreamHappyPathRecordsAndCharges(t *testing.T) {
 	}
 	if row.TotalTokens != 8 {
 		t.Errorf("A2 usage.total_tokens=%d，期望 8", row.TotalTokens)
-	}
-	if row.CostTotal <= 0 {
-		t.Errorf("A2 cost_total=%v，必须 > 0", row.CostTotal)
-	}
-
-	endCents, endRem := e2eWaitCharged(t, db, startCents, startRem, row.CostTotal)
-	charged := float64(startCents-endCents)*0.01 + float64(endRem-startRem)/1e6
-	t.Logf("A2 余额: %d分/%d微元 → %d分/%d微元，合计扣费≈%.6f 元；cost_total=%.6f",
-		startCents, startRem, endCents, endRem, charged, row.CostTotal)
-	if charged <= 0 {
-		t.Fatalf("A2 成功流式请求没被扣费")
 	}
 }
 
@@ -585,7 +476,6 @@ func TestE2E_B_AuthRejectionsNeverReachUpstream(t *testing.T) {
 			up := newFakeUpstream(t, replyOK("pong"))
 			h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
 			priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
-			e2eSetBalance(t, db, 10_000)
 
 			key := tc.setup(t, db)
 			rec := e2ePost(h, "/v1/chat/completions", key, e2eChatBody("flash", false))
@@ -610,34 +500,6 @@ func TestE2E_B_AuthRejectionsNeverReachUpstream(t *testing.T) {
 			}
 		})
 	}
-}
-
-// B 补充：被拒请求不得扣费（余额纹丝不动）。
-//
-// 「上游没被碰」与「没扣钱」是两件事：一个在鉴权之后、转发之前错误扣费的
-// 实现，前一条断言照样绿。
-func TestE2E_B2_RejectedRequestDoesNotCharge(t *testing.T) {
-	up := newFakeUpstream(t, replyOK("pong"))
-	h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
-	priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
-	e2eSetBalance(t, db, 10_000)
-
-	before, beforeRem := e2eBalance(t, db)
-	rec := e2ePost(h, "/v1/chat/completions", "sk-gw-bogus", e2eChatBody("flash", false))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("期望 401，实际 %d", rec.Code)
-	}
-
-	// 等足够久再断言「没变」：扣费是异步的，早断言会因「还没来得及扣」而假绿。
-	deadline := time.Now().Add(400 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		cents, rem := e2eBalance(t, db)
-		if cents != before || rem != beforeRem {
-			t.Fatalf("被拒请求动了账：%d分/%d微元 → %d分/%d微元", before, beforeRem, cents, rem)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Logf("B2 被拒后账目未变：%d 分 / %d 微元（等待 400ms）", before, beforeRem)
 }
 
 // =====================================================================
@@ -1473,7 +1335,6 @@ func e2eDBHarness(t *testing.T, endpoint string) (http.Handler, *store.Store, *r
 	if err := db.CreateUser(ctx, &store.User{
 		ID: testUserID, Username: "tester", PasswordHash: "x",
 		Role: store.RoleUser, Status: store.UserStatusActive, AuthVersion: 1,
-		BalanceCents: 10_000, // 有限余额（非 NULL = 受余额约束）
 	}); err != nil {
 		t.Fatalf("seed user: %v", err)
 	}
@@ -1499,7 +1360,7 @@ func e2eDBHarness(t *testing.T, endpoint string) (http.Handler, *store.Store, *r
 		t.Fatalf("seed credential: %v", err)
 	}
 	if err := db.CreateUpstreamModel(ctx, &store.UpstreamModel{
-		ID: "good/m", ProviderID: "good", ModelID: "good-model", PriceInput: 1_000_000, PriceOutput: 1_000_000,
+		ID: "good/m", ProviderID: "good", ModelID: "good-model",
 	}); err != nil {
 		t.Fatalf("seed upstream model: %v", err)
 	}
@@ -1770,101 +1631,6 @@ func TestE2E_Adv1_AdminKeyRejectedOnListModels(t *testing.T) {
 	_ = db
 }
 
-// Adv2：**同一 request_id 重放**不得扣两次费。
-//
-// 扣费拿 request_id 当幂等键（balance_charges 以 (request_id,user_id) 为主键）。
-// 这条路径的触发是真实的：客户端超时重发、SDK 传输层重试、上游重放。
-// 若幂等失效，用户被重复扣钱且不会有任何报错。
-//
-// 怎么构造重放：直接调 usageRecorder.record 两次、传同一个 request_id ——
-// 这正是"同一次调用的收尾走了两遍"的等价形态，且绕过了 HTTP 层的
-// 随机 request_id 生成。
-func TestE2E_Adv2_DuplicateRequestIDChargesOnce(t *testing.T) {
-	up := newFakeUpstream(t, replyOK("pong"))
-	_, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
-	// 定价必须与余额相称：单价 1000 元/百万 token，1000 输入 + 1000 输出
-	// → 单条 2.00 元（200 分）。余额 100.00 元（10000 分）足够付**两次**，
-	// 这样「扣了一次」与「扣了两次」在余额上是可区分的两个数。
-	//
-	// 最初写这条用例时单价设成 1e6（= 每 token 1 元），单条费用 2000 元
-	// 远超余额，ChargeBalance 按余额守卫正确地拒绝了扣费 —— 于是用例报
-	// 「费用被少扣了」。那是个**测试素材错误**（把余额不足当成了幂等 bug），
-	// 记在这里以免后人重犯：余额用例的定价与余额必须一起设计。
-	priceRoute(t, db, "good", "good-model", 1000, 1000)
-	e2eSetBalance(t, db, 10_000) // 100.00 元
-
-	before, _ := e2eBalance(t, db)
-	rec := newUsageRecorder(db, discardLogger())
-
-	// 同一条用量记录（同 request_id）记两次。
-	//
-	// token 数必须**非零**：cost_total 由 freezeUsageCost 按
-	// (provider_id, model_id) 查单价 × token 数算出，token 全 0 时
-	// cost_total 恒 0 → ChargeBalance 直接 no-op → 幂等断言会**空转通过**
-	// （本轮实测踩过：第一次写这个用例时两条记录 cost_total 都是 0，
-	// 于是「没扣两次」是因为「压根没扣」，测不到幂等）。
-	for i := range 2 {
-		rec.Record(&store.UsageRecord{
-			ID:          fmt.Sprintf("dup-%d", i),
-			AccessKeyID: "k1", UserID: testUserID,
-			PublicModel: "flash", ProviderID: "good", UpstreamModel: "good-model",
-			IngressProtocol: "chat", Status: "ok", HTTPStatus: 200,
-			InputTokens: 1000, OutputTokens: 1000, TotalTokens: 2000,
-			UsageState: "reported",
-			RequestID:  "replay-same-id",
-		})
-	}
-	// 等 worker 把两条都写完。
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(e2eUsageRows(t, db, "k1")) >= 2 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	time.Sleep(300 * time.Millisecond) // 给扣费留时间（异步）
-
-	after, rem := e2eBalance(t, db)
-	charged := float64(before-after)*0.01 + float64(rem)/1e6
-	t.Logf("Adv2 两条同 request_id 记录：余额 %d → %d，余数 %d，合计扣费≈%.6f 元",
-		before, after, rem, charged)
-
-	rows := e2eUsageRows(t, db, "k1")
-	var totalCost float64
-	for _, r := range rows {
-		totalCost += r.CostTotal
-	}
-	t.Logf("Adv2 共 %d 条记录，cost_total 合计=%.6f 元（单条 %.6f）",
-		len(rows), totalCost, costOf(rows))
-
-	// 前置：必须真的产生了费用，否则「只扣一次」是因为「压根没扣」——
-	// 一个空转通过的假绿（本轮第一次写这条用例时正是如此）。
-	if len(rows) < 2 || totalCost <= 0 {
-		t.Fatalf("Adv2 前置不成立：%d 条记录、cost_total 合计 %.6f —— "+
-			"没有可扣的费用，本用例测不到幂等", len(rows), totalCost)
-	}
-
-	// 核心断言：实扣 == **单条** cost，而不是两条之和。
-	// 允许 1 分钱的取整误差（余数机制按分扣）。
-	single := rows[0].CostTotal
-	if charged > single+0.02 {
-		t.Errorf("Adv2 幂等失效：实扣 ≈%.6f 元，单条 cost_total=%.6f 元，两条合计=%.6f 元 —— "+
-			"同一次调用被扣了两次费", charged, single, totalCost)
-	}
-	if charged < single-0.02 {
-		t.Errorf("Adv2 实扣 ≈%.6f 元 少于单条 cost_total %.6f 元 —— 费用被少扣了",
-			charged, single)
-	}
-}
-
-// costOf 返回第一条记录的 cost_total（0 条时返回 0），供日志与断言复用。
-func costOf(rows []e2eUsageRow) float64 {
-	if len(rows) == 0 {
-		return 0
-	}
-	return rows[0].CostTotal
-}
-
 // Adv3：**非流式**请求中途断开 → 预占必须归还、不记成上游故障。
 //
 // F1 覆盖的是流式路径（attemptStream）。非流式是**另一条**独立路径
@@ -2046,8 +1812,8 @@ func TestE2E_Adv5_FirstTokenTimeoutCutsHangingUpstream(t *testing.T) {
 	// 这类时序误判是本轮最值得记的教训：断言异步副作用必须等差，
 	// 不能假定「请求返回 == 副作用已落地」。
 	rows := e2eWaitUsageCount(t, db, "k1", 1)
-	t.Logf("Adv5 usage 行: status=%q usage_state=%q tokens=%d cost=%v prov=%q",
-		rows[0].Status, rows[0].UsageState, rows[0].TotalTokens, rows[0].CostTotal, rows[0].ProviderID)
+	t.Logf("Adv5 usage 行: status=%q usage_state=%q tokens=%d prov=%q",
+		rows[0].Status, rows[0].UsageState, rows[0].TotalTokens, rows[0].ProviderID)
 	if rows[0].Status == "ok" {
 		t.Errorf("Adv5 挂死/超时的请求被记成 status=ok —— 目标永远不会累计失败、永不熔断")
 	}
@@ -2140,9 +1906,7 @@ func TestE2E_Adv8_TruncatedStreamRecordsExactlyOnce(t *testing.T) {
 		{slug: "p2", url: healthy.URL()},
 	}, true)
 	priceRoute(t, db, "p1", "p1-model", 1_000_000, 1_000_000)
-	e2eSetBalance(t, db, 10_000)
 
-	before, beforeRem := e2eBalance(t, db)
 	rec := e2ePost(h, "/v1/chat/completions", testAccessKey, e2eChatBody("flash", true))
 	t.Logf("Adv8 status=%d body=%s", rec.Code, strings.TrimSpace(rec.Body.String()))
 
@@ -2159,16 +1923,6 @@ func TestE2E_Adv8_TruncatedStreamRecordsExactlyOnce(t *testing.T) {
 	}
 	if up := healthy.Count(); up != 0 {
 		t.Errorf("Adv8 健康次目标被调用 %d 次 —— 已提交的流被重试了", up)
-	}
-
-	// 账目后果：截断（未报 usage）不该扣费（cost_total=0 → 扣费 0）。
-	after, afterRem := e2eBalance(t, db)
-	charged := float64(before-after)*0.01 + float64(afterRem-beforeRem)/1e6
-	t.Logf("Adv8 截断流的扣费≈%.6f 元（usage_state=%q，cost_total=%v）",
-		charged, rows[0].UsageState, rows[0].CostTotal)
-	if rows[0].UsageState == "missing" && charged > 0.01 {
-		t.Errorf("Adv8 上游没报 usage（missing）却扣了 %.6f 元 —— 用户为一次拿不到结果的调用付了钱",
-			charged)
 	}
 }
 
@@ -2210,75 +1964,6 @@ func TestE2E_Adv9_RateLimitSharedAcrossIngressPaths(t *testing.T) {
 	if rec2.Code != http.StatusTooManyRequests {
 		t.Errorf("Adv9 跨入口限速未共享：chat 用掉额度后 messages 仍返回 %d —— "+
 			"换一个 ingress 路径就能绕过 RPM 限速", rec2.Code)
-	}
-}
-
-// Adv10：**并发**同 requestID 的 usage 记录不得双重扣费（幂等的并发版）。
-//
-// Adv2 是串行重放，覆盖的是「第二次命中主键」的快路径。并发版覆盖的是
-// 更窄的窗口：两个 goroutine 同时进入 ChargeBalance、同时 INSERT OR IGNORE
-// —— 若事务隔离或占位时机有偏差，两个都会占位成功并各扣一次。
-func TestE2E_Adv10_ConcurrentSameRequestIDChargesOnce(t *testing.T) {
-	up := newFakeUpstream(t, replyOK("pong"))
-	_, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
-	priceRoute(t, db, "good", "good-model", 1000, 1000)
-	e2eSetBalance(t, db, 10_000)
-
-	before, _ := e2eBalance(t, db)
-	rec := newUsageRecorder(db, discardLogger())
-
-	// 8 个并发都写同一个 request_id：只有一次应该真正扣到钱。
-	const n = 8
-	var wg sync.WaitGroup
-	for i := range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			rec.Record(&store.UsageRecord{
-				ID:          fmt.Sprintf("conc-%d", i),
-				AccessKeyID: "k1", UserID: testUserID,
-				PublicModel: "flash", ProviderID: "good", UpstreamModel: "good-model",
-				IngressProtocol: "chat", Status: "ok", HTTPStatus: 200,
-				InputTokens: 1000, OutputTokens: 1000, TotalTokens: 2000,
-				UsageState: "reported",
-				RequestID:  "concurrent-same-id",
-			})
-		}()
-	}
-	wg.Wait()
-
-	// 等 n 行都落库 + 扣费跑完。
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(e2eUsageRows(t, db, "k1")) >= n {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	time.Sleep(500 * time.Millisecond)
-
-	rows := e2eUsageRows(t, db, "k1")
-	after, rem := e2eBalance(t, db)
-	charged := float64(before-after)*0.01 + float64(rem)/1e6
-
-	var totalCost float64
-	for _, r := range rows {
-		totalCost += r.CostTotal
-	}
-	t.Logf("Adv10 并发 %d 条同 request_id：落库 %d 行，cost_total 合计=%.4f 元；余额 %d → %d，实扣≈%.4f 元",
-		n, len(rows), totalCost, before, after, charged)
-
-	if len(rows) < n {
-		t.Fatalf("Adv10 只落了 %d/%d 行 —— 落库丢了记录", len(rows), n)
-	}
-	if totalCost <= 0 {
-		t.Fatalf("Adv10 前置不成立：cost_total 合计 0，没有可扣的费用")
-	}
-	single := rows[0].CostTotal
-	// 幂等生效：实扣 = 单条（约 single），绝不接近 n×single。
-	if charged > single*2 {
-		t.Errorf("Adv10 并发幂等失效：实扣 ≈%.4f 元，单条 cost=%.4f 元，%d 条合计=%.4f 元 —— "+
-			"同一次调用被并发扣了多次", charged, single, n, totalCost)
 	}
 }
 

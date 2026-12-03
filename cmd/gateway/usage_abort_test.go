@@ -28,8 +28,8 @@ func TestUsageShutdown_AbortStopsRetryLoopAndLogsPending_X0(t *testing.T) {
 	rec := usage.New(usage.Config{
 		DB:     db,
 		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
-		BatchInsert: func(context.Context, []*store.UsageRecord) ([]float64, error) {
-			return nil, errors.New("injected persistent write failure")
+		BatchInsert: func(context.Context, []*store.UsageRecord) error {
+			return errors.New("injected persistent write failure")
 		},
 	})
 	if err := db.Close(); err != nil {

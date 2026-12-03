@@ -273,7 +273,7 @@ func TestDiagBottleneck(t *testing.T) {
 				IngressProtocol: "chat", Status: usageStatusOK,
 				InputTokens: 5, OutputTokens: 3, TotalTokens: 8,
 			}
-			if _, err := db.CreateUsageRecordWithCost(context.Background(), rec); err != nil {
+			if err := db.CreateUsageRecord(context.Background(), rec); err != nil {
 				t.Fatalf("insert usage: %v", err)
 			}
 		}
@@ -509,7 +509,6 @@ func TestDiagUsageWriteCeiling(t *testing.T) {
 	// 量出来的不是生产口径。
 	if err := db.CreateUpstreamModel(context.Background(), &store.UpstreamModel{
 		ID: "um-diag", ProviderID: "good", ModelID: "good-model",
-		PriceInput: 1, PriceOutput: 2,
 	}); err != nil {
 		t.Logf("Diag-usage 插入价格行失败（%v）：完整路径将走「查不到价」分支", err)
 	}
@@ -518,7 +517,7 @@ func TestDiagUsageWriteCeiling(t *testing.T) {
 	measureFull := func(label string, ops int) float64 {
 		start := time.Now()
 		for i := 0; i < ops; i++ {
-			if _, err := db.CreateUsageRecordWithCost(context.Background(), mkRec()); err != nil {
+			if err := db.CreateUsageRecord(context.Background(), mkRec()); err != nil {
 				t.Fatalf("insert: %v", err)
 			}
 		}
@@ -532,7 +531,7 @@ func TestDiagUsageWriteCeiling(t *testing.T) {
 
 	// 3. 灌到 2 万行，再量一次 —— 验证是否随表增长恶化
 	for i := 0; i < 18000; i++ {
-		if _, err := db.CreateUsageRecordWithCost(context.Background(), mkRec()); err != nil {
+		if err := db.CreateUsageRecord(context.Background(), mkRec()); err != nil {
 			t.Fatalf("bulk insert: %v", err)
 		}
 	}
@@ -562,7 +561,7 @@ func TestDiagUsageWriteCeiling(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for i := 0; i < opsEach; i++ {
-					if _, err := db.CreateUsageRecordWithCost(context.Background(), mkRec()); err != nil {
+					if err := db.CreateUsageRecord(context.Background(), mkRec()); err != nil {
 						return
 					}
 				}

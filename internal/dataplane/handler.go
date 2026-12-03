@@ -585,36 +585,8 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 			"model", ing.Model,
 			"request_id", httpx.RequestIDFromContext(r.Context()))
 
-		// 余额预检（Lead 与用户确认的口径：预检拒绝，不做预占/退款）。
-		//
-		// 位置：白名单之后、触碰上游之前。理由与上面的白名单同级 —— 白名单
-		// 判定只是一次内存线性扫描（零 IO），而余额预检要**查库**；把便宜的
-		// 判定放前面，403 的语义就不会被 402 掩盖（一个无权用的模型，不该先
-		// 让调用方看到"你没钱"）。
-		//
-		// 位置与 token 配额预检（ReserveQuota，在 Resolve 之前）**不同**是有
-		// 意的：配额预检只要一个 est（估 token），不需要知道价格；而余额预检
-		// 必须知道单价，单价挂在**上游模型**上 → 必须先 Resolve 才知道这条链
-		// 上有哪些模型、各自多贵。两者都不打上游，顺序只影响错误码优先级。
-		//
-		// 与配额预检的另一处不同：**不做预占**。余额是浮点量，估算与真实值
-		// 必然不等，预占了就得退款（等于把 ReserveQuota/ReleaseQuota 那套再
-		// 实现一遍，而那正是 2026-10-07 的 P0-2 教训）。所以这里是纯查询。
-		balanceStart := diag.begin("balance_precheck")
-		bal := h.precheckBalance(w, r, authCtx, estInput, active, codec, snap)
-		diag.end("balance_precheck", balanceStart)
-		if !bal {
-			// 余额预检已写回 402/500。rate.Commit(0) 不能省：走到这里说明
-			// TPM/配额预占可能已经立起来了（needEstimate 为真时），不退的话
-			// 它们会一直占着窗口/终身额度直到过期。与上面 model_not_allowed
-			// 的收尾同口径。
-			rate.Commit(0)
-			diag.setResult("error", "balance_precheck_failed", "")
-			return
-		}
-
 		// 每日额度（2026-11-17）：放在所有**纯本地拒绝**（配额、TPM、模型
-		// 白名单、余额预检、可服务性筛选）之后，真正打上游之前。
+		// 白名单、可服务性筛选）之后，真正打上游之前。
 		//
 		// 顺序的理由有两条，方向相反但都指向同一个位置：
 		//   - 太早：后面任何一次拒绝都会走 `rate.Commit(0)`，而那时 token

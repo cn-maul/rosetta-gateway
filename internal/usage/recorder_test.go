@@ -24,8 +24,8 @@ func TestR3_M09_01AbandonedBatchReleasesEveryQuotaCallback(t *testing.T) {
 	rec := New(Config{
 		DB:     db,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		BatchInsert: func(context.Context, []*store.UsageRecord) ([]float64, error) {
-			return nil, errors.New("injected persistent write failure")
+		BatchInsert: func(context.Context, []*store.UsageRecord) error {
+			return errors.New("injected persistent write failure")
 		},
 	})
 	if err := db.Close(); err != nil {

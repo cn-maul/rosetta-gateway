@@ -136,13 +136,13 @@ func TestR1_SlowUsageWriterKeepsJoinBarrierClosed(t *testing.T) {
 	recorder := usage.New(usage.Config{
 		DB:     db,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		BatchInsert: func(ctx context.Context, recs []*store.UsageRecord) ([]float64, error) {
+		BatchInsert: func(ctx context.Context, recs []*store.UsageRecord) error {
 			startedOnce.Do(func() { close(started) })
 			select {
 			case <-release:
 			case <-ctx.Done():
 			}
-			return nil, errors.New("slow writer released")
+			return errors.New("slow writer released")
 		},
 	})
 	recorder.Record(&store.UsageRecord{
