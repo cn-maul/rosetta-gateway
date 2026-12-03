@@ -120,6 +120,11 @@ func TestUsageFlush_整批持久失败降级为逐条(t *testing.T) {
 // 这是本次修复的最后一环：原来 wait 永远返回「排空了」，
 // 日志上一片祥和、实际最多 50 条计费记录凭空消失。
 func TestUsageFlush_关停未落干净必须报告(t *testing.T) {
+	// 这条要等满 recorder 的关停超时（8s）才能确认「未排空」被报告，
+	// 属于失败路径的全量覆盖；-short 下跳过，避免拖慢日常循环。
+	if testing.Short() {
+		t.Skip("固定等待 8s 的关停失败路径，全量门禁覆盖")
+	}
 	// 批量永久失败，且让**单条也失败** —— 构造真正无法落库的场景。
 	// 做法：关掉 store，让所有写入都报错。
 	rec, dbClosed, _ := newFlakyRecorder(t, 1<<30)

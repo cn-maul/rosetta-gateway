@@ -10,8 +10,11 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const SRC = new URL('../src/', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
+// fileURLToPath 而不是 URL.pathname：pathname 保留百分号编码，
+// 仓库路径含中文（如「项目」）时会得到 %E9%A1%B9… 这种目录名。
+const SRC = fileURLToPath(new URL('../src/', import.meta.url))
 
 function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {

@@ -118,6 +118,18 @@ TypeScript 7 是 Go 原生重写版（tsgo），行为与 6.x 有差异，本项
 > 历史注记：Vue 时代这里写的是「`vue-tsc` 依赖 `typescript/lib/tsc` 子路径」，
 > 2026-10 前端重写为 React 后已无 `vue-tsc`，该理由作废；现在钉版本只是因为未验证。
 
+### 浏览器基线：Chrome 150+ / ES2025
+
+管理后台只面向部署方自控的现代 Chromium，当前最低基线是 **Chrome 150**。
+两处配置必须同步，改一处会被另一处悄悄盖回去：
+
+- `web/vite.config.ts` 的 `build.target: 'chrome150'`；
+- `web/tsconfig.json` 的 `target` / `lib: ES2025`。
+
+在这个基线下可以直接使用 `toSorted()`、`Object.groupBy()` 等新 API，
+**不要再为旧基线补 `[...arr].sort()` 之类的降级写法**。若将来要放宽到
+Firefox / Safari，先查目标版本是否支持这些 API，再同时下调两处配置。
+
 ### Node 至少 22.12（Vite 8 的 engines 下限）
 
 `vite` 已升到 8.x，它的 `engines` 是 `^20.19.0 || >=22.12.0` ——
@@ -161,7 +173,10 @@ CI 因此把 `node-version` 写成**具体的 `22.12`** 而不是 `'22'`
 gofmt -l cmd/ internal/          # 必须无输出
 go build ./cmd/... ./internal/...
 go vet ./cmd/... ./internal/...
-go test ./cmd/... ./internal/... -count=1
+# 后端（日常循环：跳过固定等待型慢测；首次约 10s，未改代码时直接用缓存）
+go test -short ./cmd/... ./internal/...
+# 后端（提交前 / 发布前全量，约 1 分钟；-count=1 会禁用缓存，只在这里带）
+go test -count=1 ./cmd/... ./internal/...
 $env:CC="C:/mingw64/bin/gcc.exe"; go test -race ./cmd/... ./internal/... -count=1   # 本机需带 CC
 
 # 前端
@@ -172,6 +187,10 @@ cd web && npm ci && npm run typecheck && npm run build && node sync-embed.mjs
 改动完成、准备提交或切换任务时再跑上述门禁。门禁本身仍要跑完整包，而不是只跑
 相关的 `-run TestXxx`：历史上出过两次「只跑子集，cmd/gateway 整包红一轮」的事故，
 契约改动必须全量跑来兜底。CI 里也是这么配的。
+
+`-short` 只跳过 4 个固定等待 / 大数据量用例（关停超时、两轮归档积压、首片时延采样、
+断开窗口 E2E），计费、鉴权、契约与并发断言照常执行；这 4 条仍由提交前全量与
+nightly 覆盖。日常循环不要带 `-count=1`，否则 Go 的测试结果缓存会被一并关掉。
 
 这里的 `./cmd/... ./internal/...` 刻意不包含 `work/`：仓库里的审计/实验目录可能
 有独立的 `main` 代码，但它不属于产品构建与测试门禁。

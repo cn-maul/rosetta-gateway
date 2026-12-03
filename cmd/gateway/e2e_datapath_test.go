@@ -1870,6 +1870,11 @@ func costOf(rows []e2eUsageRow) float64 {
 // F1 覆盖的是流式路径（attemptStream）。非流式是**另一条**独立路径
 // （attemptNonStream），它的 ctx 绑定与收尾在不同分支上，所以必须单独测。
 func TestE2E_Adv3_NonStreamClientDisconnectReleasesReservation(t *testing.T) {
+	// 这条要等客户端断开后的 3–5s 超时窗口，属于慢 E2E；
+	// -short 下跳过，全量门禁覆盖「断开后预留被释放」的断言。
+	if testing.Short() {
+		t.Skip("固定 3–5s 断开窗口的 E2E，全量门禁覆盖")
+	}
 	hit := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {

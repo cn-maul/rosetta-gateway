@@ -1479,6 +1479,11 @@ func fakeStreamRoleOnlyFirst(contentEvents int, gap time.Duration) *httptest.Ser
 // 判据用「响应头到达时刻」而不是 TTFT，因为两者在零延迟上游下无法区分：
 // 这里上游两个事件之间停 300ms，若头被压住，头到达时刻会 ≥300ms。
 func TestStreamHeadersNotHeldByRoleOnlyFirstChunk(t *testing.T) {
+	// 采样 10 次首片时刻，每次都等固定 300ms 的上游间隔，约 4s；
+	// -short 下跳过，性能判据留给全量/nightly。
+	if testing.Short() {
+		t.Skip("固定 300ms 间隔的首片时延采样，全量门禁覆盖")
+	}
 	const gap = 300 * time.Millisecond
 
 	up := fakeStreamRoleOnlyFirst(2, gap)

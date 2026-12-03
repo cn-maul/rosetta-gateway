@@ -414,7 +414,9 @@ export function UsageDetail({
             autoComplete="off"
             onBlur={onModelBlur}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') onModelBlur()
+              // isComposing：中文/日文输入法组词时按 Enter 是「选字」，
+              // 不该当成提交，否则会把还没上屏的模型名直接 blur 掉。
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) onModelBlur()
             }}
           />
         </TextField>

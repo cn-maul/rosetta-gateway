@@ -53,6 +53,9 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
+    // 管理后台只在自控的现代 Chromium 上使用（部署方当前最低为 Chrome 150），
+    // 不再为 Baseline 旧版本降级语法；保持与 tsconfig 的 ES2025 一致。
+    target: 'chrome150',
     // 分包策略：入口只留应用外壳（Shell / 路由 / 主题 / 版本号），页面按路由懒加载，
     // 第三方按「一起升级、一起失效」的边界切两块 —— 改业务代码时 vendor 缓存仍然有效。
     // Vite 8 用 Rolldown 构建器，manualChunks 已废弃，对应写法是 codeSplitting.groups。

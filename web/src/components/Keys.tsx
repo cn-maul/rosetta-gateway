@@ -145,7 +145,7 @@ export function Keys() {
     let list = keys
     if (fUser === ORPHAN_FILTER) list = keys.filter((k) => !k.user_id)
     else if (fUser) list = keys.filter((k) => k.user_id === fUser)
-    return list.slice().sort((a, b) => {
+    return list.toSorted((a, b) => {
       if (b.used_tokens !== a.used_tokens) return b.used_tokens - a.used_tokens
       if (a.created_at !== b.created_at) return a.created_at - b.created_at
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0

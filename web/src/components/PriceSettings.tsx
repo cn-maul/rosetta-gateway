@@ -30,7 +30,9 @@ import {
  */
 export function PriceSettings({ refreshSignal }: { refreshSignal: number }) {
   const [providers, setProviders] = useState<Provider[]>([])
-  const [modelsMap, setModelsMap] = useState<Record<string, UpstreamModel[]>>({})
+  // 分组结果只保证「出现过的 provider_id」有键，没有模型的供应商读不到，
+  // 因此是 Partial；下游本来就一律用 `?? []` 兜底。
+  const [modelsMap, setModelsMap] = useState<Partial<Record<string, UpstreamModel[]>>>({})
   const [loading, setLoading] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const [err, setErr] = useState('')
@@ -62,8 +64,7 @@ export function PriceSettings({ refreshSignal }: { refreshSignal: number }) {
       // 一次取回全部模型再本地按 provider_id 分组，替代逐 provider 取模型的 1+N 请求
       const all = await api.allModels()
       if (loadSeq.current !== seq) return
-      const grouped: Record<string, UpstreamModel[]> = {}
-      for (const m of all) (grouped[m.provider_id] ??= []).push(m)
+      const grouped = Object.groupBy(all, (m) => m.provider_id)
       setProviders(ps)
       setModelsMap(grouped)
       setLoaded(true)

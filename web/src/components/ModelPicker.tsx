@@ -30,7 +30,7 @@ export function ModelPicker({ value, onChange, options, restricted = false, onVa
   // 选项的确定性顺序。与后端同源（模型名由后端按字典序给出），但这里再排一次
   // 是有意的：组件的语义是「集合」，而界面是「列表」—— 同一份集合每次渲染若
   // 顺序不同，用户勾选一项后整列会跳位，下一次点击就点到了别的模型上。
-  const sortedOptions = useMemo(() => [...options].sort(), [options])
+  const sortedOptions = useMemo(() => options.toSorted(), [options])
   const [query, setQuery] = useState('')
   const [limited, setLimited] = useState(value.length > 0)
   const valid = !limited || value.length > 0

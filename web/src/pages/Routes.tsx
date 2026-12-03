@@ -539,8 +539,8 @@ function RouteEditor({
           if (seq !== chainSeqRef.current) return // 期间又打开了别的路由，本响应已过时，丢弃
           setTargets(
             ts.length
-              ? [...ts]
-                  .sort((a, b) => a.position - b.position)
+              ? ts
+                  .toSorted((a, b) => a.position - b.position)
                   .map((t) => ({ provider_id: t.provider_id, upstream_model_id: t.upstream_model_id, enabled: t.enabled }))
               : [{ provider_id: route.provider_id, upstream_model_id: route.upstream_model_id, enabled: true }],
           )

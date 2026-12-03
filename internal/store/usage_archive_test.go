@@ -433,6 +433,11 @@ func TestPrune_Idempotent(t *testing.T) {
 // 30000 —— 这条断言同时堵住另一种「修法」（把 ON CONFLICT 改成覆盖）：
 // 覆盖会让第二轮把第一轮的量抹掉，同样在这里失败。
 func TestPrune_LargeBacklogAggregatesOnce(t *testing.T) {
+	// 要造 30000 行积压并强迫两轮归档，单次约 4s；-short 下跳过，
+	// 全量门禁仍会覆盖这条「两轮之后归档总数恒等」的断言。
+	if testing.Short() {
+		t.Skip("大数据量归档用例，全量门禁覆盖")
+	}
 	ctx := context.Background()
 	st := testStore(t, t.TempDir()+"/gw.db")
 	base := time.Now()

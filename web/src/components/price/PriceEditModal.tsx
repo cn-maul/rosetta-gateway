@@ -21,7 +21,7 @@ export function PriceEditModal({
   onPatch: (patch: Partial<PriceFormState>) => void
   onClose: () => void
   providers: Provider[]
-  modelsMap: Record<string, UpstreamModel[]>
+  modelsMap: Partial<Record<string, UpstreamModel[]>>
   onSave: () => void
   onDelete: () => void
 }) {

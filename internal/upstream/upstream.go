@@ -49,6 +49,16 @@ type Pool struct {
 	probeToken  ProbeToken
 	cooldownSto CooldownStore
 	logger      *slog.Logger
+	// view 是最近一次 Install 时构造的客户端视图，与 providers 同生共死。
+	//
+	// 为什么要缓存：dataplane 在每次请求里都要拿一个 *ClientView（快照没带
+	// clients 时兜底），而 ClientView() 每次调用都会分配一个结构体。
+	// 实测这是 2.2.0 → 2.3.x 里唯一稳定新增的每请求分配。
+	//
+	// 只有在 p.mu 写锁下随 providers 一起替换，所以视图里的 providers 指针
+	// 永远与当前池一致；Installer 之外的路径（BuildFromConfig / BuildFromStore）
+	// 都走 Install，不存在漏更新的入口。
+	view *ClientView
 }
 
 // CooldownStore 是凭据冷却状态的持久化出口。由 store.Store 实现；
@@ -503,6 +513,7 @@ func (p *Pool) Install(providers map[string]*ProviderEntry, live LiveTargets) *C
 	p.providers = providers
 	p.reindexLocked()
 	view := &ClientView{pool: p, providers: providers}
+	p.view = view
 
 	// 集合未知（读库失败）→ 保留**全部**既有熔断状态。
 	//
@@ -537,6 +548,9 @@ func (p *Pool) ClientView() *ClientView {
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.view != nil {
+		return p.view
+	}
 	return &ClientView{pool: p, providers: p.providers}
 }
 

@@ -190,7 +190,7 @@ export function UsageByUser({ days }: { days: number }) {
  * 把十几行百分比加起来做心算。
  */
 function UserMix({ rows, total }: { rows: UsageByUserEntry[]; total: number }) {
-  const sorted = [...rows].sort((a, b) => b.cost - a.cost)
+  const sorted = rows.toSorted((a, b) => b.cost - a.cost)
   const top = sorted.slice(0, 8)
   const rest = sorted.slice(8)
   const restCost = rest.reduce((a, r) => a + r.cost, 0)

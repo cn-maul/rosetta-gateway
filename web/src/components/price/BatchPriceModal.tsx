@@ -36,7 +36,7 @@ export function BatchPriceModal({
   /** 保存成功后回调（父级负责重拉数据、清列表勾选）。 */
   onSaved: () => void
   providers: Provider[]
-  modelsMap: Record<string, UpstreamModel[]>
+  modelsMap: Partial<Record<string, UpstreamModel[]>>
   seed: PriceRow | null
   clearSelection: boolean
   initialSelected: Set<string>

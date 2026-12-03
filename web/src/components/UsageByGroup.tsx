@@ -398,7 +398,7 @@ function ContributionBar({
   labelOf: (r: UsageGroupEntry) => string;
   color: string;
 }) {
-  const top = [...rows].sort((a, b) => valueOf(b) - valueOf(a)).slice(0, 8);
+  const top = rows.toSorted((a, b) => valueOf(b) - valueOf(a)).slice(0, 8);
   if (max <= 0) {
     return (
       <div className="border-separator bg-default-soft rounded-lg border px-3 py-2.5">
@@ -459,7 +459,7 @@ function SharePie({
   rows: UsageGroupEntry[];
   kind: UsageByGroupProps["kind"];
 }) {
-  const sorted = [...rows].sort((a, b) => b.cost - a.cost);
+  const sorted = rows.toSorted((a, b) => b.cost - a.cost);
   const top = sorted.slice(0, 8);
   const rest = sorted.slice(8);
   const restCost = rest.reduce((a, r) => a + r.cost, 0);
