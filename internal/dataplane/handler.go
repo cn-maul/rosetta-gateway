@@ -1476,7 +1476,7 @@ func (h *Handler) attemptStream(p attemptParams) Outcome {
 	//
 	// `lastUsage` 只在 EventMessageEnd 上赋值，而客户端断开时上游**不会**
 	// 发出该事件 —— 于是 usage 恒为零值：
-	//   - usage_state="missing" → cost_total=0 → 网关的上游成本被完全漏记；
+	//   - usage_state="missing" → 上游 token 成本被漏记；
 	//   - trg_update_used_tokens 累加 0 → key 的终身 token 配额不涨；
 	//   - rate.ReleaseQuota() 把 est 预占全额退回 → 预占也不涨。
 	//
@@ -1486,9 +1486,8 @@ func (h *Handler) attemptStream(p attemptParams) Outcome {
 	//
 	// # 为什么不能只靠「不退预占」解决
 	//
-	// 只不退预占能堵住配额绕过，但 cost_total 仍是 0：报表上的「上游成本」
-	// 依旧被系统性低估（每条 canceled 记录都是 0），而 cost_total 无论
-	// 成败都记是既有口径（那是网关的成本，不是用户的应收）。
+	// 只不退预占能堵住配额绕过，但用量数值仍是 0：报表上的上游成本
+	// 依旧被系统性低估（每条 canceled 记录都是 0）。
 	//
 	// # 这里的处置
 	//

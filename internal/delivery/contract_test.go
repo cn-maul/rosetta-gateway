@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/cn-maul/rosetta-gateway/internal/lifecycle"
 )
 
 const (
@@ -201,8 +204,9 @@ func TestR12M2004DesignPointsAtLocalRaceSetup(t *testing.T) {
 
 func TestR12M2001BudgetContractStillPassesR12(t *testing.T) {
 	docker := readRepoFile(t, "docs/DOCKER.md")
+	budget := lifecycle.DefaultShutdownBudget()
 	requireContains(t, "docs/DOCKER.md", docker,
-		"正常关停的名义预算是 24s",
-		"上界为 28s",
-		"stop_grace_period: 29s")
+		fmt.Sprintf("正常关停的名义预算是 %ds", int64(budget.Nominal().Seconds())),
+		fmt.Sprintf("上界为 %ds", int64(budget.UpperBound().Seconds())),
+		fmt.Sprintf("stop_grace_period: %ds", int64(budget.ComposeGracePeriod().Seconds())))
 }

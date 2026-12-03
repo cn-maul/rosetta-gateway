@@ -473,7 +473,7 @@ func TestDiagUsageWriteCeiling(t *testing.T) {
 		}
 	}
 
-	// 1. 读池查价单独计时。
+	// 1. 读池按模型查行单独计时。
 	//
 	// 直接跑 freezeUsageCost 用的那条 SQL（unexported，跨包调不到），
 	// 口径一致：同样的 SELECT、同样的参数、同样走读池。
@@ -486,11 +486,10 @@ func TestDiagUsageWriteCeiling(t *testing.T) {
 		noRow := 0
 		start := time.Now()
 		for i := 0; i < ops; i++ {
-			var pin, phit, pout float64
+			var id string
 			err := db.Reader().QueryRow(
-				`SELECT COALESCE(price_input, 0), COALESCE(price_cache_hit, 0), COALESCE(price_output, 0)
-				   FROM upstream_models WHERE provider_id = ? AND model_id = ?`,
-				"good", "good-model").Scan(&pin, &phit, &pout)
+				`SELECT id FROM upstream_models WHERE provider_id = ? AND model_id = ?`,
+				"good", "good-model").Scan(&id)
 			switch {
 			case err == sql.ErrNoRows:
 				noRow++

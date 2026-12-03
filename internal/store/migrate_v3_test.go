@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -131,6 +132,25 @@ func csvContains(rows [][]string, needle string) bool {
 	return false
 }
 
+// csvCell returns the value in the named column of data row idx (excluding the
+// header row), failing the test if the column is absent or the row too short.
+func csvCell(t *testing.T, name string, rows [][]string, idx int, column string) string {
+	t.Helper()
+	if len(rows) < 2 {
+		t.Fatalf("%s has no data rows", name)
+	}
+	for i, col := range rows[0] {
+		if col == column {
+			if i >= len(rows[idx+1]) {
+				t.Fatalf("%s row %d shorter than header", name, idx+1)
+			}
+			return rows[idx+1][i]
+		}
+	}
+	t.Fatalf("%s header %v missing column %q", name, rows[0], column)
+	return ""
+}
+
 func TestMigrateV2ToV3_ExportsThenDropsBilling(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gateway.db")
 	buildV2BillingDatabase(t, path)
@@ -160,24 +180,58 @@ func TestMigrateV2ToV3_ExportsThenDropsBilling(t *testing.T) {
 		t.Fatalf("export dirs = %v, want exactly one", dirs)
 	}
 	dir := dirs[0]
-	expect := map[string]string{
-		"balance_topups.csv":           "t1",
-		"balance_charges.csv":          "req1",
-		"balance_pending.csv":          "req1",
-		"users_balance.csv":            "12345",
-		"upstream_model_prices.csv":    "0.8",
-		"usage_costs.csv":              "rec1",
-		"usage_totals_cost.csv":        "1.5",
-		"usage_daily_rollups_cost.csv": "2026-12-01",
+	// Export headers must match the definitions in exportPreV3Billing.
+	expect := map[string][]string{
+		"balance_topups.csv":           {"id", "user_id", "delta_cents", "balance_after", "was_unlimited", "operator_id", "operator_username", "ts", "remark"},
+		"balance_charges.csv":          {"request_id", "user_id", "amount_cents", "ts"},
+		"balance_pending.csv":          {"request_id", "user_id", "amount_micros", "ts"},
+		"users_balance.csv":            {"id", "balance_cents", "balance_remainder"},
+		"upstream_model_prices.csv":    {"id", "provider_id", "model_id", "price_input", "price_cache_hit", "price_cache_creation", "price_output"},
+		"usage_costs.csv":              {"id", "request_id", "user_id", "cost_total", "charge_attempts", "charge_next_at", "charge_last_error"},
+		"usage_totals_cost.csv":        {"cost_total"},
+		"usage_daily_rollups_cost.csv": {"day", "provider_id", "public_model", "upstream_model", "access_key_id", "user_id", "cost_total", "cost_pending_count"},
 	}
-	for name, needle := range expect {
+	exported := make(map[string][][]string, len(expect))
+	for name, wantHeader := range expect {
 		rows := readCSVFile(t, filepath.Join(dir, name))
 		if len(rows) == 0 {
 			t.Errorf("%s has no header", name)
 			continue
 		}
-		if !csvContains(rows, needle) {
-			t.Errorf("%s does not contain %q: %v", name, needle, rows)
+		if !reflect.DeepEqual(rows[0], wantHeader) {
+			t.Errorf("%s header = %v, want %v", name, rows[0], wantHeader)
+		}
+		exported[name] = rows
+	}
+
+	// Billing datasets must carry the seeded data, not just a header.
+	for _, name := range []string{"balance_topups.csv", "balance_charges.csv", "balance_pending.csv"} {
+		rows, ok := exported[name]
+		if !ok {
+			continue
+		}
+		if len(rows) < 2 {
+			t.Errorf("%s has no data rows: %v", name, rows)
+		}
+	}
+
+	// Both seeded balance columns survive the export.
+	if rows, ok := exported["users_balance.csv"]; ok {
+		if got := csvCell(t, "users_balance.csv", rows, 0, "balance_cents"); got != "12345" {
+			t.Errorf("users_balance.csv balance_cents = %q, want 12345", got)
+		}
+		if got := csvCell(t, "users_balance.csv", rows, 0, "balance_remainder"); got != "7" {
+			t.Errorf("users_balance.csv balance_remainder = %q, want 7", got)
+		}
+	}
+
+	// Both seeded usage-cost columns survive the export.
+	if rows, ok := exported["usage_costs.csv"]; ok {
+		if got := csvCell(t, "usage_costs.csv", rows, 0, "cost_total"); got != "0.5" {
+			t.Errorf("usage_costs.csv cost_total = %q, want 0.5", got)
+		}
+		if got := csvCell(t, "usage_costs.csv", rows, 0, "charge_attempts"); got != "2" {
+			t.Errorf("usage_costs.csv charge_attempts = %q, want 2", got)
 		}
 	}
 
