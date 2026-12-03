@@ -32,7 +32,7 @@ export const ADMIN_NAV: NavGroup[] = [
     items: [
       { to: '/', label: '总览', icon: LayoutDashboard },
       { to: '/history', label: '调用日志', icon: FileText },
-      { to: '/usage', label: '用量与费用', icon: ChartColumn },
+      { to: '/usage', label: '用量统计', icon: ChartColumn },
     ],
   },
   {
@@ -45,7 +45,7 @@ export const ADMIN_NAV: NavGroup[] = [
     ],
   },
   {
-    label: '访问与计费',
+    label: '访问与权限',
     items: [
       { to: '/users', label: '用户与权限', icon: Users },
       { to: '/keys', label: 'API 密钥', icon: KeyRound },
@@ -67,7 +67,7 @@ export const USER_NAV: NavGroup[] = [
       { to: '/models', label: '可用模型', icon: Box },
       { to: '/keys', label: 'API 密钥', icon: KeyRound },
       { to: '/history', label: '调用日志', icon: FileText },
-      { to: '/usage', label: '用量与费用', icon: ChartColumn },
+      { to: '/usage', label: '用量统计', icon: ChartColumn },
     ],
   },
 ]

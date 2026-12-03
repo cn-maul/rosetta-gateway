@@ -9,7 +9,7 @@ import { UsageDetail } from './UsageDetail'
 import { oneOfInt, readPref, writePref } from '../ui/usePersistedState'
 
 /**
- * 用量与费用页（语义对齐旧 UsageStats.vue）：一个页面挂「按上游 / 按模型 /
+ * 用量统计页（语义对齐旧 UsageStats.vue）：一个页面挂「按上游 / 按模型 /
  * 按用户 / 按密钥」页签，tab 与 days 都在 URL query 上 ——
  * 分享/刷新/回退时统计口径不丢。/history（请求日志）也由本组件承载：
  * 全宽布局 + UsageDetail 表格，不渲染页签。
@@ -55,7 +55,7 @@ export function UsageStats() {
       ? { from: fromRaw, to: toRaw }
       : undefined
 
-  const title = logs ? '调用日志' : '用量与费用'
+  const title = logs ? '调用日志' : '用量统计'
 
   const setTab = (key: string) => {
     const next = new URLSearchParams(searchParams)

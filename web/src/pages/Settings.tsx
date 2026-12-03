@@ -148,7 +148,7 @@ function fmtDur(ms: number): string {
 export function Settings() {
   const [searchParams, setSearchParams] = useSearchParams()
   const rawTab = searchParams.get('tab')
-  // 没带 ?tab= 时落在第一个页签（站点）。其它页（用量与费用、钱包、用户与权限）
+  // 没带 ?tab= 时落在第一个页签（站点）。其它页（用量统计、用户与权限）
   // 的默认值也都是各自列表的第一项；这里原来写死 'model'，于是点「设置」永远先
   // 看到模型默认值，用户在地址栏里也看不出「站点」这一页存在。
   const tab: TabKey = TABS.some((t) => t.key === rawTab) ? (rawTab as TabKey) : TABS[0].key

@@ -11,9 +11,9 @@ import { StatusChip } from '../ui/StatusChip'
 import { userInitial, userRowName, userRowTag } from '../userDisplay'
 
 /**
- * 用量与费用的「按用户」面板（管理员）：按用户统计请求数与 Token。
+ * 用量统计的「按用户」面板（管理员）：按用户统计请求数与 Token。
  *
- * 与钱包页的「消费汇总」共用同一份显示名/标记规则（src/userDisplay.ts），
+ * 显示名/标记规则集中在 src/userDisplay.ts，
  * 但时间口径不同：这里跟着页面上的近 1/7/30 天走。
  * total 是后端给的有调用记录用户数，截断时必须显式说明 —— 否则「前 N 名」
  * 会被读成「全部用户」。

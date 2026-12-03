@@ -95,7 +95,7 @@ export const router = createHashRouter([
       {
         path: '/usage',
         element: <UsageStats />,
-        handle: { title: '用量与费用' },
+        handle: { title: '用量统计' },
         loader: authedLoader(false),
       },
       {
