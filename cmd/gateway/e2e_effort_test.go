@@ -66,8 +66,6 @@ func TestE2E_EffortRecordedFromClientRequest(t *testing.T) {
 				up := newFakeUpstream(t, pickReply(stream, "pong"))
 				h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
 
-				priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
-
 				body := `{"model":"flash","messages":[{"role":"user","content":"hi"}],` +
 					fmt.Sprintf(`"stream":%t`, stream) + tc.body + `}`
 				rec := e2ePost(h, "/v1/chat/completions", testAccessKey, body)
@@ -107,8 +105,6 @@ func TestE2E_EffortClampedByModelCapability(t *testing.T) {
 	// 那个模型的支持集改成 [low, medium]。改快照而不是库：数据面热路径只读
 	// 快照（见 internal/routing/routing.go 的 UpstreamModel.EffortLevels 注释）。
 	bindEffortLevels(t, "good", "good-model", []string{"low", "medium"})
-
-	priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
 
 	rec := e2ePost(h, "/v1/chat/completions", testAccessKey,
 		`{"model":"flash","messages":[{"role":"user","content":"hi"}],`+

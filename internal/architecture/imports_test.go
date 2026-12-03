@@ -139,7 +139,7 @@ func checkRules(packages map[string]packageImports) []string {
 				modulePath + "/internal/snapshot",
 				modulePath + "/cmd/gateway",
 			},
-			message: "usage 只负责落库/扣费，不得依赖管理面、HTTP 装配、全局快照或进程入口",
+			message: "usage 只负责落库/用量，不得依赖管理面、HTTP 装配、全局快照或进程入口",
 		},
 		{
 			from: modulePath + "/internal/ingress",

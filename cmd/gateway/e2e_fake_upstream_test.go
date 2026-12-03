@@ -287,10 +287,11 @@ func sseDataLines(body string) []string {
 //
 // # 为什么每个 E2E 请求都必须走它
 //
-// 生产里 request_id 由 Middleware 生成，而**扣费拿它当幂等键**
-// （usageRecorder.charge 对空 request_id 记 ERROR 并跳过扣费）。
+// 生产里 request_id 由 Middleware 生成，而**用量落库拿它做去重与关联**
+// （空 request_id 会让记录无法与请求对应，日志与对账都无从追查）。
 // 直接调 handleIngress 会绕过中间件，于是 context 里没有 request_id，
-// 扣费的断言会「因为没扣」而假绿 —— 一个不报错的假绿，比失败更危险。
+// 用量落库/配额释放的断言会「因为没有记录」而假绿 —— 一个不报错的假绿，
+// 比失败更危险。
 //
 // 走真 Middleware 而不是手工往 context 塞 key：requestIDKey 是 server 包的
 // 私有类型，测试无法构造，复制字面量等于在测试里重述实现（server 一改

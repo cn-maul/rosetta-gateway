@@ -52,8 +52,7 @@ func TestAdminLockout_AdminCannotCallV1(t *testing.T) {
 
 	// 自己搭 harness，让「被计数的上游」真的挂在链上 —— 否则 hits 恒为 0，
 	// 断言会因**错误的原因**通过（那个计数服务器压根没被调用过）。
-	h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL}}, false)
-	priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
+	h, _ := buildHarness(t, []harnessChain{{slug: "good", url: up.URL}}, false)
 	adminSnapRole(t, store.RoleAdmin)
 
 	rec := postChatWithID(h, "flash")
@@ -74,7 +73,7 @@ func TestAdminLockout_AdminCannotCallV1(t *testing.T) {
 // 重试」：authentication_error 的标准处置是换 key，而管理员的 key 换多少把
 // 都没用，只会无限重试刷日志。
 func TestAdminLockout_ErrorTypeIsTerminalNotAuth(t *testing.T) {
-	h, _ := pricedHarness(t, store.RoleAdmin, 1_000_000, 1_000_000)
+	h, _ := harnessWithRole(t, store.RoleAdmin)
 
 	rec := postChatWithID(h, "flash")
 	var body struct {
@@ -134,10 +133,10 @@ func TestAdminLockout_AllIngressProtocolsRejectAdmin(t *testing.T) {
 // 这是回归的真实风险面 —— 鉴权层一旦写得太宽（例如误判成「Role 非空即拒绝」），
 // 症状是全体用户 403，看起来像部署坏了。
 //
-// 这里不额外计上游命中数：pricedHarness 内部自带 fakeGood，200 已经完整
+// 这里不额外计上游命中数：harnessWithRole 内部自带 fakeGood，200 已经完整
 // 证明「请求走完了鉴权→上游→落库」整条链。
 func TestAdminLockout_NormalUserUnaffected(t *testing.T) {
-	h, _ := pricedHarness(t, "", 1_000_000, 1_000_000) // 角色为普通用户
+	h, _ := harnessWithRole(t, "") // 角色为普通用户
 
 	rec := postChatWithID(h, "flash")
 	if rec.Code != http.StatusOK {

@@ -539,12 +539,11 @@ func (u *Recorder) flushOneByOne(ctx context.Context, batch []persistJob) bool {
 // 队列满时退化为同步写：宁可让当前请求多等一次 SQLite 写，也不丢用量记录。
 // 同步写失败同样记日志，与异步路径口径一致。
 //
-// 扣费在两条路径上**都必须发生**，所以同步回退里那行 CreateUsageRecord 后面
-// 紧跟着 u.charge(rec)，与 worker 里完全一致。漏掉的后果是「队列一满，
-// 从此之后所有请求都不扣费」—— 一个只在高压时才出现、且不会有任何报错的
-// 漏收，正是 CreateUsageRecord 注释里说的「把'别忘了算'变成可以各自忘记的
-// 地方」。这里刻意不抽公共函数：两条路径的收尾已经足够短，抽出去反而让
-// 「它们是同一件事」这件事看不出来。
+// 落库在两条路径上**都必须发生**，所以同步回退里那行 CreateUsageRecord 与
+// worker 里完全一致。漏掉的后果是「队列一满，从此之后所有请求的用量都不落库」
+// —— 一个只在高压时才出现、且不会有任何报错的漏记，正是 CreateUsageRecord
+// 注释里说的「把'别忘了写'变成可以各自忘记的地方」。这里刻意不抽公共函数：
+// 两条路径的收尾已经足够短，抽出去反而让「它们是同一件事」这件事看不出来。
 func (u *Recorder) Record(rec *store.UsageRecord) {
 	u.RecordWithCallback(rec, nil)
 }

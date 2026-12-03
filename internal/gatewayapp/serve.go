@@ -104,7 +104,7 @@ func Serve(deps ServeDeps) error {
 	close(shutdown)
 	allJoined := waitLoop(pruneDone, budget.UsagePrune,
 		logger, "usage prune still running at shutdown; exiting anyway")
-	allJoined = waitLoop(reconcileDone, budget.UsagePrune,
+	allJoined = waitLoop(reconcileDone, budget.DailyQuotaSweep,
 		logger, "daily quota reconciliation still running at shutdown; exiting anyway") && allJoined
 	logger.Info("shutting down...")
 	ctx, cancel := context.WithTimeout(context.Background(), budget.HTTPDrain)

@@ -52,7 +52,7 @@ var (
 	// # 存量管理员 key 的处置：升级后**立即失效**（fail-fast）
 	//
 	// 若保留管理员旧 key 可用，等于「要求」被架空 —— 存量 key 会继续消耗上游
-	// 额度且不受余额约束（balanceExempt），同时管理员绕过控制面直接吃数据面。
+	// 额度且不受用户配额约束，同时管理员绕过控制面直接吃数据面。
 	// 立刻失效 + 清晰错误消息，让管理员明确知道「要去建普通用户」，而不是看到
 	// 一个含糊的 403 去反复重试。
 	ErrAdminCannotCallModel = errors.New("administrator accounts cannot call models; create a regular user account and use its API key")

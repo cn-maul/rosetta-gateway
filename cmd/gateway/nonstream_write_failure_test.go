@@ -42,7 +42,6 @@ func TestR0AC13_NonStreamEncodeFailureIsFinalizedOnce(t *testing.T) {
 	snap := *snapshot.Get()
 	snap.Runtime.FailoverFailureThreshold = 1
 	snapshot.Init(&snap)
-	priceRoute(t, db, "up", "up-model", 1_000_000, 1_000_000)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"flash","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
@@ -118,7 +117,6 @@ func TestR0AC13_NonStreamDownstreamWriteFailureIsTerminalAndNotCharged(t *testin
 			defer up.Close()
 
 			h, db, _ := buildHarnessFull(t, []harnessChain{{slug: "up", url: up.URL}}, false, tc.codec)
-			priceRoute(t, db, "up", "up-model", 1_000_000, 1_000_000)
 
 			w := newFailingWriterAfter(0, errors.New("write: broken pipe"))
 			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))

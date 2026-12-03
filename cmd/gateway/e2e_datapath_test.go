@@ -7,9 +7,8 @@ package main
 // 本仓库已有大量「读代码 + 断言函数」的单元/回归测试。本文件补的是另一种
 // 价值：**把真实的 HTTP 链跑起来**，用假上游 + 真 SQLite 观察端到端事实。
 // 因此每个用例的断言都落到「可观测的证据」上，而不是状态码：
-//   - usage_records 真的有一行、cost_total 是多少；
-//   - users.balance_cents 真的减少了多少；
-//   - access_keys.reserved_tokens 是否归零；
+//   - usage_records 真的有一行、用量字段是否正确；
+//   - access_keys.used_tokens / reserved_tokens 是否按配额口径更新；
 //   - 假上游真的被调了几次、**按什么顺序**、收到的是什么模型名。
 //
 // 只看状态码会漏掉一整类缺陷：一个 402/403 完全可能在**打完上游之后**才写出，
@@ -17,8 +16,8 @@ package main
 //
 // # 为什么用真 store 而不是 mock
 //
-// mock DB 测不到落库：触发器累加 used_tokens、cost_total 的固化计价、
-// balance_charges 的幂等占位、reserved_tokens 的预占释放 —— 这些全都是
+// mock DB 测不到落库：触发器累加 used_tokens、配额校验与预占、
+// reserved_tokens 的预占释放 —— 这些全都是
 // **SQL 层的行为**，mock 掉等于把被测对象换成自己的假设。
 //
 // # 复用既有脚手架
@@ -205,17 +204,13 @@ func e2eChatBodyMaxTokens(model string, maxTokens int) string {
 // A. 全链路正例
 // =====================================================================
 
-// A1：非流式全链路 —— 合法 key → 命中路由 → 转发假上游 → 200 → 落库 → 扣费。
+// A1：非流式全链路 —— 合法 key → 命中路由 → 转发假上游 → 200 → 落库 → 配额。
 //
 // 这是整套 E2E 的地基：它不通，后面所有场景的结论都不可信。
-// 所以断言刻意做全：状态码 + 响应体形状 + 上游收到的模型名 + DB 行 + 余额。
-func TestE2E_A1_NonStreamHappyPathChargesAndRecords(t *testing.T) {
+// 所以断言刻意做全：状态码 + 响应体形状 + 上游收到的模型名 + DB 行 + 配额。
+func TestE2E_A1_NonStreamHappyPathRecordsUsage(t *testing.T) {
 	up := newFakeUpstream(t, replyOK("pong"))
 	h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
-
-	// 定价必须**同时**写快照与库：快照供余额预检，库供固化计价。
-	// 只写一处会造成「预检以为有价、实际 cost_total=0」的假绿（见 priceRoute）。
-	priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
 
 	rec := e2ePost(h, "/v1/chat/completions", testAccessKey, e2eChatBody("flash", false))
 
@@ -272,7 +267,7 @@ func TestE2E_A1_NonStreamHappyPathChargesAndRecords(t *testing.T) {
 		t.Errorf("A1 上游收到的凭据=%q，期望 Bearer sk-good（provider 自己的 key）", auth)
 	}
 
-	// --- 证据 2：usage_records 真的落了一行，且 cost_total > 0 ---
+	// --- 证据 2：usage_records 真的落了一行，且 total_tokens 已记录 ---
 	rows := e2eWaitUsageCount(t, db, "k1", 1)
 	row := rows[0]
 	t.Logf("A1 usage 行: %+v", row)
@@ -290,16 +285,14 @@ func TestE2E_A1_NonStreamHappyPathChargesAndRecords(t *testing.T) {
 	}
 }
 
-// A2：流式全链路 —— SSE 分片形状 + [DONE] + 落库 + 扣费。
+// A2：流式全链路 —— SSE 分片形状 + [DONE] + 落库 + 配额。
 //
 // 流式与非流式是两条**独立**的收尾路径（attemptStream vs attemptNonStream），
 // 非流式通过不代表流式通过：usage 的采集、rate.commit 的时机、落库的
 // usage_state 判定全都是分开写的。
-func TestE2E_A2_StreamHappyPathRecordsAndCharges(t *testing.T) {
+func TestE2E_A2_StreamHappyPathRecordsUsage(t *testing.T) {
 	up := newFakeUpstream(t, replySSE("pong"))
 	h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
-
-	priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
 
 	rec := e2ePost(h, "/v1/chat/completions", testAccessKey, e2eChatBody("flash", true))
 
@@ -475,7 +468,6 @@ func TestE2E_B_AuthRejectionsNeverReachUpstream(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			up := newFakeUpstream(t, replyOK("pong"))
 			h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
-			priceRoute(t, db, "good", "good-model", 1_000_000, 1_000_000)
 
 			key := tc.setup(t, db)
 			rec := e2ePost(h, "/v1/chat/completions", key, e2eChatBody("flash", false))
@@ -1005,7 +997,7 @@ func TestE2E_F1_ClientDisconnectReleasesUpstreamAndMarksCanceled(t *testing.T) {
 //
 // 客户端发一个请求，收到第一个 token 后立刻断开：
 //  1. 上游已经生成了 N 个 token 并计费；
-//  2. 网关记 status="canceled"、usage_state="missing"、cost_total=0；
+//  2. 网关记 status="canceled"、usage_state="missing"；
 //  3. trg_update_used_tokens 触发器累加 NEW.total_tokens = 0
 //     → access_keys.used_tokens 不涨；
 //  4. rate.releaseQuota() 把 est 预占全额退回 → 预占也不涨。
@@ -1905,7 +1897,6 @@ func TestE2E_Adv8_TruncatedStreamRecordsExactlyOnce(t *testing.T) {
 		{slug: "p1", url: broken.URL()},
 		{slug: "p2", url: healthy.URL()},
 	}, true)
-	priceRoute(t, db, "p1", "p1-model", 1_000_000, 1_000_000)
 
 	rec := e2ePost(h, "/v1/chat/completions", testAccessKey, e2eChatBody("flash", true))
 	t.Logf("Adv8 status=%d body=%s", rec.Code, strings.TrimSpace(rec.Body.String()))

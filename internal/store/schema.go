@@ -81,11 +81,9 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 // databases already stamped with currentSchemaVersion. Keep this limited to
 // additive objects: destructive changes still require a schema-version bump.
 func (s *Store) ensureCompatibleSchema(ctx context.Context) error {
-	// R3 adds durable quota-lease and charge-retry state. Both objects are
-	// additive, so a database already stamped with currentSchemaVersion can
-	// acquire them in place. Keep this in compatibility setup rather than the
-	// canonical-only path: otherwise an upgraded database succeeds at startup
-	// and then fails on the first request that touches the new state.
+	// v3 的配额租约表是纯新增对象，已标记 currentSchemaVersion 的库可以
+	// 原地补上。放在兼容路径而不是只放在 canonical DDL 里，否则升级后的库
+	// 能启动成功，却在第一次涉及配额租约的请求上失败。
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS quota_reservation_leases (
 		request_id    TEXT NOT NULL,
 		scope         TEXT NOT NULL,
@@ -122,12 +120,12 @@ func (s *Store) ensureCompatibleSchema(ctx context.Context) error {
 			return fmt.Errorf("ensure daily quota reservation schema: %w", err)
 		}
 	}
-	// 2026-10-22 修 F2：cache creation 的独立单价与归档列。
+	// cache creation 的 token 归档列。
 	//
 	// 这些是**带默认值的纯新增列**，旧库可以原地升级，不需要提升
-	// currentSchemaVersion（破坏性变更才需要）。默认值 0 与「未配置」同义：
-	// 未配置 price_cache_creation 时按 price_input 计费，与修复前的行为
-	// 逐字一致，因此升级不会改变任何历史或当次金额。
+	// currentSchemaVersion（破坏性变更才需要）。v3 只记录 token 用量，
+	// 不再有任何单价/金额语义：cached_creation_tokens 与 cached_tokens
+	// 一样只是用量明细，0 表示旧记录未报告该字段。
 	for _, col := range []struct {
 		table  string
 		column string
@@ -380,6 +378,24 @@ func (s *Store) migrateV2toV3(ctx context.Context) error {
 	if err := s.normalizeCostPendingUsage(ctx); err != nil {
 		return err
 	}
+
+	// 兜底重建路径会 DROP 并重建整张表。在 _foreign_keys=ON 时，DROP TABLE
+	// users 会隐式 DELETE 并级联清空 access_keys；DROP TABLE upstream_models
+	// 还会被 routes 的 ON DELETE RESTRICT 卡死。迁移期间必须关闭外键约束，
+	// 改由提交前的 foreign_key_check 显式校验结果。
+	//
+	// PRAGMA foreign_keys 在事务内是 no-op，所以必须在 dropV2BillingObjects
+	// 开启事务之前执行。写池是单连接（SetMaxOpenConns(1)），该设置对后续
+	// 所有语句都生效；defer 保证无论成功失败都恢复约束。
+	if _, err := s.db.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		return fmt.Errorf("disable foreign keys for v3 migration: %w", err)
+	}
+	defer func() {
+		if _, err := s.db.ExecContext(context.Background(), `PRAGMA foreign_keys=ON`); err != nil {
+			s.logger.Error("schema v2 -> v3: cannot re-enable foreign keys", "error", err)
+		}
+	}()
+
 	if err := s.dropV2BillingObjects(ctx); err != nil {
 		return err
 	}
@@ -388,69 +404,102 @@ func (s *Store) migrateV2toV3(ctx context.Context) error {
 }
 
 // exportPreV3Billing writes the billing datasets to dir before they are
-// dropped. Missing tables/columns produce an empty file plus a log line
-// rather than an error: such a database simply has nothing to export.
+// dropped.
+//
+// A missing table/column is the only degradable case (an older database may
+// simply not have that object). Every other failure — SQLITE_BUSY, I/O,
+// disk full — must abort the migration before anything is dropped.
 func (s *Store) exportPreV3Billing(ctx context.Context, dir string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create export dir: %w", err)
 	}
-	datasets := []struct {
-		name   string
-		header []string
-		query  string
-	}{
-		{"balance_topups.csv", nil, `SELECT * FROM balance_topups`},
-		{"balance_charges.csv", nil, `SELECT * FROM balance_charges`},
-		{"balance_pending.csv", nil, `SELECT * FROM balance_pending`},
-		{"users_balance.csv",
+	datasets := []exportDataset{
+		{"balance_topups.csv", "balance_topups", nil, `SELECT * FROM balance_topups`},
+		{"balance_charges.csv", "balance_charges", nil, `SELECT * FROM balance_charges`},
+		{"balance_pending.csv", "balance_pending", nil, `SELECT * FROM balance_pending`},
+		{"users_balance.csv", "users",
 			[]string{"id", "balance_cents", "balance_remainder"},
 			`SELECT id, balance_cents, balance_remainder FROM users`},
-		{"upstream_model_prices.csv",
+		{"upstream_model_prices.csv", "upstream_models",
 			[]string{"id", "provider_id", "model_id", "price_input", "price_cache_hit", "price_cache_creation", "price_output"},
 			`SELECT id, provider_id, model_id, price_input, price_cache_hit, price_cache_creation, price_output FROM upstream_models`},
-		{"usage_costs.csv",
+		{"usage_costs.csv", "usage_records",
 			[]string{"id", "request_id", "user_id", "cost_total", "charge_attempts", "charge_next_at", "charge_last_error"},
 			`SELECT id, request_id, user_id, cost_total, charge_attempts, charge_next_at, charge_last_error FROM usage_records`},
-		{"usage_totals_cost.csv",
+		{"usage_totals_cost.csv", "usage_totals",
 			[]string{"cost_total"},
 			`SELECT cost_total FROM usage_totals`},
-		{"usage_daily_rollups_cost.csv",
+		{"usage_daily_rollups_cost.csv", "usage_daily_rollups",
 			[]string{"day", "provider_id", "public_model", "upstream_model", "access_key_id", "user_id", "cost_total", "cost_pending_count"},
 			`SELECT day, provider_id, public_model, upstream_model, access_key_id, user_id, cost_total, cost_pending_count FROM usage_daily_rollups`},
 	}
 	for _, ds := range datasets {
-		if err := s.exportPreV3Dataset(ctx, dir, ds.name, ds.header, ds.query); err != nil {
+		if err := s.exportPreV3Dataset(ctx, dir, ds); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Store) exportPreV3Dataset(ctx context.Context, dir, name string, header []string, query string) error {
+type exportDataset struct {
+	name   string
+	table  string
+	header []string
+	query  string
+}
+
+// isMissingExportObject reports whether err means the dataset's table or one
+// of its columns does not exist in this (older) database.
+func isMissingExportObject(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "no such table") || strings.Contains(msg, "no such column")
+}
+
+func (s *Store) exportPreV3Dataset(ctx context.Context, dir string, ds exportDataset) error {
+	name := ds.name
 	path := filepath.Join(dir, name)
 	f, err := os.Create(path)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", name, err)
 	}
-	defer f.Close()
 
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.db.QueryContext(ctx, ds.query)
 	if err != nil {
-		s.logger.Warn("pre-v3 export: dataset unavailable, wrote empty file",
-			"file", name, "error", err)
-		return nil
+		switch {
+		case strings.Contains(err.Error(), "no such column") && ds.table != "":
+			// 旧 v2 库缺少某个钱列：退回 SELECT *，用实际列名做表头，
+			// 尽量把仍然存在的数据导出。
+			rows, err = s.db.QueryContext(ctx, `SELECT * FROM "`+ds.table+`"`)
+			if err != nil {
+				if isMissingExportObject(err) {
+					return finishExportFile(f, nil, name)
+				}
+				_ = f.Close()
+				return fmt.Errorf("query %s: %w", name, err)
+			}
+			ds.header = nil
+		case isMissingExportObject(err):
+			// 整个对象都不存在：写空文件，等同于「没有可导出的内容」。
+			return finishExportFile(f, nil, name)
+		default:
+			_ = f.Close()
+			return fmt.Errorf("query %s: %w", name, err)
+		}
 	}
 	defer rows.Close()
 
 	cols, err := rows.Columns()
 	if err != nil {
+		_ = f.Close()
 		return fmt.Errorf("columns of %s: %w", name, err)
 	}
+	header := ds.header
 	if len(header) == 0 {
 		header = cols
 	}
 	w := csv.NewWriter(f)
 	if err := w.Write(header); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("write header of %s: %w", name, err)
 	}
 
@@ -461,6 +510,7 @@ func (s *Store) exportPreV3Dataset(ctx context.Context, dir, name string, header
 	}
 	for rows.Next() {
 		if err := rows.Scan(ptrs...); err != nil {
+			_ = f.Close()
 			return fmt.Errorf("scan %s: %w", name, err)
 		}
 		record := make([]string, len(values))
@@ -483,17 +533,40 @@ func (s *Store) exportPreV3Dataset(ctx context.Context, dir, name string, header
 			}
 		}
 		if err := w.Write(record); err != nil {
+			_ = f.Close()
 			return fmt.Errorf("write %s: %w", name, err)
 		}
 	}
 	if err := rows.Err(); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("iterate %s: %w", name, err)
 	}
-	w.Flush()
-	return w.Error()
+	return finishExportFile(f, w, name)
 }
 
-// normalizeCostPendingUsage folds the retired cost_pending state back into ok.
+// finishExportFile flushes the CSV writer, fsyncs and closes the file. Every
+// step is checked: an export that silently lost its tail is not an export.
+func finishExportFile(f *os.File, w *csv.Writer, name string) error {
+	if w != nil {
+		w.Flush()
+		if err := w.Error(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("flush %s: %w", name, err)
+		}
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync %s: %w", name, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", name, err)
+	}
+	return nil
+}
+
+// normalizeCostPendingUsage folds the retired cost_pending usage state into
+// reported. usage_state 的词表是 none|missing|reported（见 usage_contract.go），
+// cost_pending 不在其中；status 与 usage_state 是不同的维度，不能混用。
 func (s *Store) normalizeCostPendingUsage(ctx context.Context) error {
 	exists, err := storeHasColumn(ctx, s.db, "usage_records", "usage_state")
 	if err != nil {
@@ -503,8 +576,8 @@ func (s *Store) normalizeCostPendingUsage(ctx context.Context) error {
 		return nil
 	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE usage_records SET usage_state = 'ok'
-		  WHERE usage_state = 'cost_pending' AND status = 'ok'`)
+		`UPDATE usage_records SET usage_state = 'reported'
+		  WHERE usage_state = 'cost_pending'`)
 	if err != nil {
 		return fmt.Errorf("normalize cost_pending usage: %w", err)
 	}
@@ -572,12 +645,46 @@ func (s *Store) dropV2BillingObjects(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, usageTotalsInsertTriggerDDL); err != nil {
 		return fmt.Errorf("recreate usage totals trigger: %w", err)
 	}
+	// 外键迁移期间是关闭的，所以提交前必须显式检查：否则带悬空引用的库
+	// 会被提交，问题留到下一次启动才暴露。
+	if err := checkForeignKeyViolations(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx,
 		fmt.Sprintf(`PRAGMA user_version = %d`, currentSchemaVersion)); err != nil {
 		return fmt.Errorf("write schema version: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit v3 migration: %w", err)
+	}
+	return nil
+}
+
+// checkForeignKeyViolations fails when PRAGMA foreign_key_check reports any
+// dangling reference. It works inside a transaction and regardless of whether
+// enforcement is currently enabled.
+func checkForeignKeyViolations(ctx context.Context, ex execer) error {
+	rows, err := ex.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		return fmt.Errorf("check foreign keys: %w", err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		var (
+			table  string
+			rowid  sql.NullInt64
+			parent string
+			fkid   int
+		)
+		if err := rows.Scan(&table, &rowid, &parent, &fkid); err != nil {
+			return fmt.Errorf("scan foreign key violation: %w", err)
+		}
+		return fmt.Errorf(
+			"foreign key violation after v3 migration: table %s rowid %d references %s",
+			table, rowid.Int64, parent)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("check foreign keys: %w", err)
 	}
 	return nil
 }
@@ -693,6 +800,8 @@ func v3TableDDL(name, original string) (string, error) {
 			max_output_tokens INTEGER,
 			supports_thinking INTEGER,
 			effort_levels     TEXT,
+			thinking_dialect  TEXT,
+			can_disable_thinking INTEGER,
 			UNIQUE (provider_id, model_id)
 		)`, name), nil
 	case "users":

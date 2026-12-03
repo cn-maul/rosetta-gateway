@@ -177,13 +177,13 @@ services:
     image: ghcr.io/cn-maul/rosetta-gateway:2.3.2
     container_name: rosetta-gateway
     restart: unless-stopped
-    # 正常关停的名义预算是 20s（剪枝 5s + HTTP 10s + 用量落库 5s）；
-    # 仅在前置 join 超时后，才会再追加用量 abort join 2s 与运行时重试
-    # join 2s，故上界为 24s。
-    # docker compose 的默认宽限期只有 **10s**，这里显式留到 25s。
+    # 正常关停的名义预算是 22s（剪枝 5s + 每日额度清扫 2s + HTTP 排空 10s
+    # + 用量落库 5s）；仅在前置 join 超时后，才会再追加用量 abort join 2s
+    # 与运行时重试 join 2s，故上界为 26s。
+    # docker compose 的默认宽限期只有 **10s**，这里显式留到 27s。
     # 不调大的话 `docker compose down` 会在用量队列还在落库时 SIGKILL，
     # 表现为「最后几次调用的用量查不到」（这些请求因此免单且配额被放宽）。
-    stop_grace_period: 25s
+    stop_grace_period: 27s
     ports:
       # 绑回环：网关自身不做 TLS，对外访问请走宿主机上的 TLS 反代
       # （反代回连 127.0.0.1:8666）。详见「快速开始」的说明。

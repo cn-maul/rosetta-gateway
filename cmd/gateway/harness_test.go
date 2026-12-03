@@ -41,10 +41,6 @@ func newUsageRecorder(db *store.Store, logger *slog.Logger) *usageRecorder {
 	})
 }
 
-// priceRoute is a no-op: pricing and cost accounting were removed with billing.
-// Kept so routing-fixture call sites stay unchanged.
-func priceRoute(_ *testing.T, _ *store.Store, _, _ string, _, _ float64) {}
-
 // discardLogger is a silent logger for harnesses that assert on data, not logs.
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -85,9 +81,9 @@ func postStreamWithID(h http.HandlerFunc, model string, stream bool) *httptest.R
 	return rec
 }
 
-// pricedHarness builds the standard good-upstream harness, optionally with a
-// role override. Pricing no longer exists, so the price arguments are ignored.
-func pricedHarness(t *testing.T, role string, _, _ float64) (http.HandlerFunc, *store.Store) {
+// harnessWithRole builds the standard good-upstream harness, optionally with a
+// role override. (Named pricedHarness historically; pricing was removed.)
+func harnessWithRole(t *testing.T, role string) (http.HandlerFunc, *store.Store) {
 	t.Helper()
 	h, db := goodHarness(t)
 	if role != "" {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -26,7 +27,7 @@ func buildV2BillingDatabase(t *testing.T, path string) {
 		t.Fatalf("close canonical database: %v", err)
 	}
 
-	raw, err := sql.Open("sqlite", path)
+	raw, err := sql.Open("sqlite", path+"?_foreign_keys=ON")
 	if err != nil {
 		t.Fatalf("open raw database: %v", err)
 	}
@@ -46,6 +47,11 @@ func buildV2BillingDatabase(t *testing.T, path string) {
 		`ALTER TABLE usage_totals ADD COLUMN cost_total REAL NOT NULL DEFAULT 0`,
 		`ALTER TABLE usage_daily_rollups ADD COLUMN cost_total REAL NOT NULL DEFAULT 0`,
 		`ALTER TABLE usage_daily_rollups ADD COLUMN cost_pending_count INTEGER NOT NULL DEFAULT 0`,
+		// 索引让 ALTER TABLE DROP COLUMN 失败，强制走 rebuildTableWithoutColumns：
+		// users.balance_cents 验证 DROP TABLE users 不会级联清空 access_keys；
+		// upstream_models.price_input 验证重建不会被 routes 的 RESTRICT 卡死。
+		`CREATE INDEX idx_test_users_balance ON users(balance_cents)`,
+		`CREATE INDEX idx_test_models_price ON upstream_models(price_input)`,
 		`CREATE TABLE balance_charges (
 			request_id   TEXT NOT NULL,
 			user_id      TEXT NOT NULL,
@@ -80,11 +86,33 @@ func buildV2BillingDatabase(t *testing.T, path string) {
 		     cost_total = cost_total + (NEW.cost_total - OLD.cost_total)
 		   WHERE id = 1;
 		 END`,
-		// Seed one row in every exported dataset.
+		// 真实 v2 的累计触发器含 cost_total（canonical 定义没有），替换掉。
+		`DROP TRIGGER IF EXISTS trg_update_usage_totals`,
+		`CREATE TRIGGER trg_update_usage_totals
+		 AFTER INSERT ON usage_records
+		 BEGIN
+		   UPDATE usage_totals SET
+		     request_count   = request_count + 1,
+		     success_count   = success_count + CASE WHEN NEW.status = 'ok' THEN 1 ELSE 0 END,
+		     error_count     = error_count + CASE WHEN NEW.status NOT IN ('ok', 'canceled') THEN 1 ELSE 0 END,
+		     total_tokens    = total_tokens + NEW.total_tokens,
+		     cost_total      = cost_total + NEW.cost_total,
+		     first_record_at = CASE WHEN first_record_at = 0 THEN NEW.ts
+		                            ELSE MIN(first_record_at, NEW.ts) END
+		   WHERE id = 1;
+		 END`,
+		// Seed one row in every exported dataset. Providers/upstream models come
+		// first: the fixture now opens with _foreign_keys=ON, like production.
+		`INSERT INTO providers (id, slug, name, protocol, endpoint, created_at, updated_at)
+		 VALUES ('p1', 'p1', 'P1', 'chat', 'http://upstream.invalid', 1, 1)`,
 		`INSERT INTO upstream_models (id, provider_id, model_id, price_input, price_cache_hit, price_cache_creation, price_output)
 		 VALUES ('m1', 'p1', 'up', 0.2, 0.02, 0.03, 0.8)`,
 		`INSERT INTO users (id, username, password_hash, created_at, updated_at, balance_cents, balance_remainder)
 		 VALUES ('u1', 'u1', 'x', 1, 1, 12345, 7)`,
+		`INSERT INTO access_keys (id, key_hash, key_prefix, name, user_id, created_at)
+		 VALUES ('k1', 'hash-k1', 'pre', 'key-one', 'u1', 1)`,
+		`INSERT INTO routes (id, public_name, provider_id, upstream_model_id, created_at)
+		 VALUES ('r1', 'pub-route', 'p1', 'm1', 1)`,
 		`INSERT INTO usage_records (
 			id, ts, access_key_id, user_id, public_model, provider_id, upstream_model,
 			ingress_protocol, stream, usage_state, status, http_status, latency_ms,
@@ -171,6 +199,43 @@ func TestMigrateV2ToV3_ExportsThenDropsBilling(t *testing.T) {
 		t.Fatalf("user_version = %d, want 3", version)
 	}
 
+	// 强制重建路径覆盖了 users / upstream_models：外键关闭 + 显式
+	// foreign_key_check 必须保证子表既没被级联删除，也没被 RESTRICT 阻断。
+	var keyID, keyName, keyHash, keyUser string
+	if err := st.DB().QueryRowContext(ctx,
+		`SELECT id, name, key_hash, user_id FROM access_keys`).
+		Scan(&keyID, &keyName, &keyHash, &keyUser); err != nil {
+		t.Fatalf("read access_keys after migration: %v", err)
+	}
+	if keyID != "k1" || keyName != "key-one" || keyHash != "hash-k1" || keyUser != "u1" {
+		t.Errorf("access_keys row changed: id=%q name=%q hash=%q user=%q",
+			keyID, keyName, keyHash, keyUser)
+	}
+	var accessKeyCount int
+	if err := st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM access_keys`).Scan(&accessKeyCount); err != nil {
+		t.Fatalf("count access_keys: %v", err)
+	}
+	if accessKeyCount != 1 {
+		t.Errorf("access_keys count = %d, want 1", accessKeyCount)
+	}
+	var routeID, routeName, routeProvider, routeModel string
+	if err := st.DB().QueryRowContext(ctx,
+		`SELECT id, public_name, provider_id, upstream_model_id FROM routes`).
+		Scan(&routeID, &routeName, &routeProvider, &routeModel); err != nil {
+		t.Fatalf("read routes after migration: %v", err)
+	}
+	if routeID != "r1" || routeName != "pub-route" || routeProvider != "p1" || routeModel != "m1" {
+		t.Errorf("routes row changed: id=%q name=%q provider=%q model=%q",
+			routeID, routeName, routeProvider, routeModel)
+	}
+	var routeCount int
+	if err := st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM routes`).Scan(&routeCount); err != nil {
+		t.Fatalf("count routes: %v", err)
+	}
+	if routeCount != 1 {
+		t.Errorf("routes count = %d, want 1", routeCount)
+	}
+
 	// Export directory and datasets.
 	dirs, err := filepath.Glob(path + ".pre-v3-export-*")
 	if err != nil {
@@ -200,6 +265,10 @@ func TestMigrateV2ToV3_ExportsThenDropsBilling(t *testing.T) {
 		}
 		if !reflect.DeepEqual(rows[0], wantHeader) {
 			t.Errorf("%s header = %v, want %v", name, rows[0], wantHeader)
+		}
+		// 每个数据集都播种了一行：表头 + 1 行数据。
+		if len(rows) != 2 {
+			t.Errorf("%s row count = %d, want 2 (header + 1 seed row)", name, len(rows))
 		}
 		exported[name] = rows
 	}
@@ -298,13 +367,125 @@ func TestMigrateV2ToV3_ExportsThenDropsBilling(t *testing.T) {
 		}
 	}
 
-	// cost_pending was normalized to ok.
+	// cost_pending 折叠为 usage_state 词表里的 reported（不是 status 的 ok）。
 	var state string
 	if err := st.DB().QueryRowContext(ctx,
 		`SELECT usage_state FROM usage_records WHERE id = 'rec1'`).Scan(&state); err != nil {
 		t.Fatalf("read usage_state: %v", err)
 	}
-	if state != "ok" {
-		t.Errorf("usage_state = %q, want ok", state)
+	if state != "reported" {
+		t.Errorf("usage_state = %q, want reported", state)
 	}
+}
+
+// TestMigrateV2ToV3_ExportFailureLeavesBillingIntact makes the export dir
+// unwritable. Startup must fail and the money tables/columns must still be
+// there: "export failed" means "migration aborted", never "dropped anyway".
+func TestMigrateV2ToV3_ExportFailureLeavesBillingIntact(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 0500 directory semantics differ on Windows")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "gateway.db")
+	buildV2BillingDatabase(t, path)
+
+	// Keep a connection open so the WAL/-shm files already exist. With the
+	// directory at 0500 SQLite can still open the database (it only needs to
+	// access existing files); the failure then comes from creating the export
+	// directory, which is exactly the abort path we want to exercise.
+	holder, err := sql.Open("sqlite", path+"?_foreign_keys=ON")
+	if err != nil {
+		t.Fatalf("open holder connection: %v", err)
+	}
+	defer holder.Close()
+	var seeded int
+	if err := holder.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&seeded); err != nil {
+		t.Fatalf("prime WAL with holder connection: %v", err)
+	}
+
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("make db dir read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	st, err := Open(path, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil {
+		_ = st.Close()
+		t.Fatal("Open succeeded despite unwritable export dir; want error")
+	}
+	t.Logf("Open error: %v", err)
+	if !strings.Contains(err.Error(), "export pre-v3 billing data") {
+		t.Fatalf("Open error = %v, want export failure", err)
+	}
+
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("restore db dir: %v", err)
+	}
+
+	ro, err := sql.Open("sqlite", path+"?mode=ro")
+	if err != nil {
+		t.Fatalf("open read-only database: %v", err)
+	}
+	defer ro.Close()
+
+	for _, table := range []string{"balance_charges", "balance_pending", "balance_topups"} {
+		var n int
+		if err := ro.QueryRow(
+			`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?`, table).
+			Scan(&n); err != nil {
+			t.Fatalf("inspect %s: %v", table, err)
+		}
+		if n != 1 {
+			t.Errorf("billing table %s was dropped despite export failure", table)
+		}
+	}
+
+	columns := map[string][]string{
+		"upstream_models":     {"price_input", "price_cache_hit", "price_cache_creation", "price_output"},
+		"users":               {"balance_cents", "balance_remainder"},
+		"usage_records":       {"cost_total", "charge_attempts", "charge_next_at", "charge_last_error"},
+		"usage_totals":        {"cost_total"},
+		"usage_daily_rollups": {"cost_total", "cost_pending_count"},
+	}
+	for table, want := range columns {
+		got := rawTableColumns(t, ro, table)
+		for _, col := range want {
+			if !got[col] {
+				t.Errorf("%s.%s was dropped despite export failure", table, col)
+			}
+		}
+	}
+
+	var version int
+	if err := ro.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if version != 2 {
+		t.Errorf("user_version = %d, want 2 (migration must not commit)", version)
+	}
+}
+
+func rawTableColumns(t *testing.T, db *sql.DB, table string) map[string]bool {
+	t.Helper()
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		t.Fatalf("table_info(%s): %v", table, err)
+	}
+	defer rows.Close()
+	got := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid, notNull, pk int
+			name, typ        string
+			dflt             any
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			t.Fatalf("scan table_info(%s): %v", table, err)
+		}
+		got[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read table_info(%s): %v", table, err)
+	}
+	return got
 }

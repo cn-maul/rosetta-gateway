@@ -79,7 +79,7 @@ func (s *Store) UsageByUser(ctx context.Context, from, to int64, limit int) ([]U
 	// ⚠️ UsageSumExpr 只返回 `COALESCE(SUM(...), 0)`，**不带 AS 别名** ——
 	// 别名的拼接是调用方的责任（对比 usage_handler.groupBy 里的
 	// `COALESCE(SUM(u.n), 0) AS count` 与 `UsageSumExpr(...) + " AS tokens"`）。
-	// 漏掉别名时 ORDER BY cost 会报 "no such column: cost"，
+	// 漏掉别名时 ORDER BY tokens 会报 "no such column: tokens"，
 	// 而这个报错在编译期看不出来，只有真跑一次查询才会暴露。
 	query := `SELECT u.user_id,
 		       COALESCE(usr.username, '') AS username,

@@ -564,9 +564,11 @@ func (h *UsageHandler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 	// 新增列一律追加在末尾，原有前 14 列的下标保持不变，避免既有脚本与
 	// Excel 模板按下标取值时静默错位。前 14 列分别是：
 	// ts/public_model/upstream_model/key_name/key_id/total_tokens/ttfb_ms/
-	// latency_ms/status/stream/output_tokens/tps/route_trace。
+	// latency_ms/status/stream/cost/output_tokens/tps/route_trace。
+	// 计费已移除，但 cost 列仍保留在原位置（数据行写空串），这样
+	// output_tokens 及之后各列的下标对旧模板保持不变。
 	_ = cw.Write([]string{"ts", "public_model", "upstream_model", "key_name", "key_id",
-		"total_tokens", "ttfb_ms", "latency_ms", "status", "stream",
+		"total_tokens", "ttfb_ms", "latency_ms", "status", "stream", "cost",
 		"output_tokens", "tps", "route_trace", "provider_id", "ingress_protocol",
 		"input_tokens", "cached_tokens", "reasoning_tokens", "request_id",
 		"http_status", "error_code", "error_detail", "cached_creation_tokens",
@@ -595,6 +597,7 @@ func (h *UsageHandler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			csvCell(e.KeyName), csvCell(e.KeyID),
 			strconv.FormatInt(e.TotalTokens, 10), strconv.FormatInt(e.TTFBMs, 10),
 			strconv.FormatInt(e.LatencyMs, 10), e.Status, stream,
+			"", // cost 占位：计费已移除，保留空列以兼容按列下标取值的旧模板
 			strconv.FormatInt(e.OutputTokens, 10), tps,
 			csvCell(e.RouteTrace),
 			csvCell(e.ProviderID), csvCell(e.IngressProtocol),

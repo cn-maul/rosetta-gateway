@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -101,5 +102,45 @@ func TestUsage_ExportCSV_IncludesStream(t *testing.T) {
 	// 数据行也要有流式标记。
 	if !strings.Contains(body, "true") || !strings.Contains(body, "false") {
 		t.Errorf("CSV 数据行缺流式标记：%s", body)
+	}
+}
+
+// TestUsage_ExportCSV_KeepsCostPlaceholder 钉住已移除的 cost 列仍占着原位置：
+// 表头顺序不能变，数据行该列为空串，否则按列下标消费的旧模板会静默错位。
+func TestUsage_ExportCSV_KeepsCostPlaceholder(t *testing.T) {
+	st := newScopeStore(t)
+	ts := seedHistoryRows(t, st)
+	h := NewUsageHandler(st)
+
+	rec := httptest.NewRecorder()
+	req := asAdmin(httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/admin/api/usage/history.csv?from=0&to=%d", ts+1), nil))
+	h.ExportCSV(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rows, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("解析 CSV: %v", err)
+	}
+	if len(rows) < 2 {
+		t.Fatalf("CSV 只有 %d 行（至少要表头 + 数据）", len(rows))
+	}
+	header := rows[0]
+	wantPrefix := []string{"ts", "public_model", "upstream_model", "key_name", "key_id",
+		"total_tokens", "ttfb_ms", "latency_ms", "status", "stream", "cost",
+		"output_tokens", "tps", "route_trace"}
+	for i, want := range wantPrefix {
+		if header[i] != want {
+			t.Fatalf("CSV 第 %d 列 = %q, want %q（前 14 列下标不得变动）", i, header[i], want)
+		}
+	}
+	for n, row := range rows[1:] {
+		if len(row) != len(header) {
+			t.Fatalf("数据行 %d 列数 = %d, want %d", n+1, len(row), len(header))
+		}
+		if row[10] != "" {
+			t.Errorf("数据行 %d 的 cost 列 = %q, want 空串（该列保留占位）", n+1, row[10])
+		}
 	}
 }

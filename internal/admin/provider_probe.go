@@ -109,7 +109,7 @@ var protocolProbePaths = []struct {
 //
 // # 为什么恒回 200
 //
-// 与 provider Test / balance 同一口径（见 provider_handler.go 的 Balance 注释）：
+// 与 provider Test 同一口径（见 provider_handler.go 的 Test 注释）：
 // 「这条路径不存在」是**探测的结论**，不是管理接口调用失败。用 4xx/5xx 表达它
 // 会让前端只拿到一句统一文案，把「不支持该协议」「key 不对」「网络不通」三种
 // 完全不同的后续动作压成同一个错误。
