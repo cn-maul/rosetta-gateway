@@ -148,63 +148,6 @@ func TestSchema_AddsUsageHistoryColumnsToExistingCurrentDatabase(t *testing.T) {
 	}
 }
 
-func TestSchema_AddsR3AccountingObjectsToExistingV168Database(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v168-upgrade.db")
-	st := openSchemaTestStore(t, path)
-	if err := st.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-
-	raw, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatalf("open raw database: %v", err)
-	}
-	if _, err := raw.Exec(`DROP TABLE quota_reservation_leases`); err != nil {
-		_ = raw.Close()
-		t.Fatalf("drop lease table: %v", err)
-	}
-	if _, err := raw.Exec(`DROP INDEX idx_usage_charge_retry`); err != nil {
-		_ = raw.Close()
-		t.Fatalf("drop retry index: %v", err)
-	}
-	// v1.6.8 has the current schema version and usage-history attribution,
-	// but none of the R3 accountable-charge columns or objects.
-	for _, column := range []string{"charge_attempts", "charge_next_at", "charge_last_error"} {
-		if _, err := raw.Exec(`ALTER TABLE usage_records DROP COLUMN ` + column); err != nil {
-			_ = raw.Close()
-			t.Fatalf("drop %s: %v", column, err)
-		}
-	}
-	if err := raw.Close(); err != nil {
-		t.Fatalf("close raw database: %v", err)
-	}
-
-	reopened := openSchemaTestStore(t, path)
-	var n int
-	if err := reopened.DB().QueryRow(
-		`SELECT COUNT(*) FROM sqlite_master
-		  WHERE type = 'table' AND name = 'quota_reservation_leases'`).Scan(&n); err != nil {
-		t.Fatalf("inspect lease table: %v", err)
-	}
-	if n != 1 {
-		t.Fatal("existing current-version database did not gain quota_reservation_leases")
-	}
-	if err := reopened.DB().QueryRow(
-		`SELECT COUNT(*) FROM sqlite_master
-		  WHERE type = 'index' AND name = 'idx_usage_charge_retry'`).Scan(&n); err != nil {
-		t.Fatalf("inspect retry index: %v", err)
-	}
-	if n != 1 {
-		t.Fatal("existing current-version database did not gain idx_usage_charge_retry")
-	}
-	columns := tableColumns(t, reopened, "usage_records")
-	for _, column := range []string{"charge_attempts", "charge_next_at", "charge_last_error"} {
-		if !columns[column] {
-			t.Errorf("v1.6.8 database did not gain usage_records.%s", column)
-		}
-	}
-}
-
 func TestSchema_NormalizesLegacyProtocolValues(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-protocols.db")
 	st := openSchemaTestStore(t, path)
@@ -281,7 +224,6 @@ func TestSchema_CanonicalObjectsAndColumns(t *testing.T) {
 		"trg_update_used_tokens",
 		"trg_update_user_usage_totals",
 		"trg_update_usage_totals",
-		"trg_update_usage_totals_cost",
 	}
 	for _, name := range requiredTriggers {
 		var typ string
@@ -322,15 +264,14 @@ func TestSchema_CanonicalObjectsAndColumns(t *testing.T) {
 			"expires_at", "allowed_ips", "group_id", "key_enc",
 		},
 		"usage_records": {
-			"user_id", "error_detail", "route_trace", "cost_total",
+			"user_id", "error_detail", "route_trace",
 			"provider_name", "upstream_protocol", "request_ip", "effort",
 			"key_name",
-			"charge_attempts", "charge_next_at", "charge_last_error",
 		},
-		"users": {"balance_cents", "balance_remainder", "group_id", "reserved_tokens"},
+		"users": {"group_id", "reserved_tokens"},
 		"usage_daily_rollups": {
 			"upstream_model", "ok_ttfb_sum_ms", "ok_ttfb_count",
-			"ok_sample_count", "cost_pending_count",
+			"ok_sample_count",
 		},
 		"quota_reservation_leases": {
 			"request_id", "scope", "target_id", "reserved", "released",

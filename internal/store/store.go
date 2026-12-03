@@ -16,6 +16,7 @@ type Store struct {
 	db     *sql.DB // 写池（单连接）
 	read   *sql.DB // 读池（WAL 并发读者）
 	logger *slog.Logger
+	dbPath string // 打开时的库路径，v2→v3 迁移用它定位导出目录
 }
 
 func Open(dbPath string, logger *slog.Logger) (*Store, error) {
@@ -71,7 +72,7 @@ func Open(dbPath string, logger *slog.Logger) (*Store, error) {
 	read.SetMaxIdleConns(4)
 	read.SetConnMaxLifetime(0)
 
-	s := &Store{db: db, read: read, logger: logger}
+	s := &Store{db: db, read: read, logger: logger, dbPath: dbPath}
 	if err := s.ensureSchema(context.Background()); err != nil {
 		db.Close()
 		read.Close()

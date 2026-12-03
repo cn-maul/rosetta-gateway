@@ -147,7 +147,6 @@ func TestUpsertModel_不覆盖已有挡位但空时回填(t *testing.T) {
 
 	orig := &UpstreamModel{
 		ID: "m1", ProviderID: pid, ModelID: "gpt-5", EffortLevels: []effort.Level{effort.High, effort.XHigh},
-		PriceInput: 3.0,
 	}
 	if err := st.UpsertUpstreamModel(ctx, orig); err != nil {
 		t.Fatalf("upsert 1: %v", err)
@@ -165,9 +164,6 @@ func TestUpsertModel_不覆盖已有挡位但空时回填(t *testing.T) {
 	}
 	if got.EffortLevels[0] != effort.High || got.EffortLevels[1] != effort.XHigh {
 		t.Errorf("手工挡位内容变了：%v", got.EffortLevels)
-	}
-	if got.PriceInput != 3.0 {
-		t.Fatalf("重新导入把价格抹掉了：%v", got.PriceInput)
 	}
 
 	// 未配置过的模型：上游报了就应该被回填 —— 这正是本次要修的能力。

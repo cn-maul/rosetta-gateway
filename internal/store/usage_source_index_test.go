@@ -132,19 +132,17 @@ func TestUsageSource_RollupDayRangeMatchesIntersectionRule(t *testing.T) {
 			n, nOK, nErr                             int64
 			in, out, cached, cachedCreation          int64
 			reasoning, total                         int64
-			cost                                     float64
 			ttfbSum, nTTFB                           int64
 			ttfbOKSum, nTTFBOK                       int64
 			outOK, latOK, nOKSpeed                   int64
 			genOKSum, nGenOK                         int64
-			nCostPending                             int64
 			day                                      string
 			bucketTS                                 int64
 			userID, keyID, pubModel, upModel, provID string
 		)
 		if err := rows.Scan(&n, &nOK, &nErr, &in, &out, &cached, &cachedCreation, &reasoning, &total,
-			&cost, &ttfbSum, &nTTFB, &ttfbOKSum, &nTTFBOK, &outOK, &latOK,
-			&nOKSpeed, &genOKSum, &nGenOK, &nCostPending, &day, &bucketTS,
+			&ttfbSum, &nTTFB, &ttfbOKSum, &nTTFBOK, &outOK, &latOK,
+			&nOKSpeed, &genOKSum, &nGenOK, &day, &bucketTS,
 			&userID, &keyID, &pubModel, &upModel, &provID); err != nil {
 			t.Fatalf("scan: %v", err)
 		}

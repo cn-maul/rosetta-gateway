@@ -24,6 +24,22 @@ import (
 	"time"
 )
 
+// runConcurrent 启动 n 个 goroutine 执行 fn，用门闩让它们尽量同时开跑。
+func runConcurrent(n int, fn func(i int)) {
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			fn(i)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+}
+
 // ---------------------------------------------------------------------------
 // D. 配额预占
 // ---------------------------------------------------------------------------
@@ -450,10 +466,6 @@ func TestStress_Prune_LifetimeTotalsSurvivePrune(t *testing.T) {
 			t.Errorf("剪枝改动了表 B 的 %s: %d → %d —— 终身累计被剪枝污染",
 				p.name, p.before, p.after)
 		}
-	}
-	// 费用是 REAL，单独比（但仍要求精确相等：同一批行求和，没有理由变）。
-	if before.CostTotal != after.CostTotal {
-		t.Errorf("剪枝改动了表 B 的 cost_total: %v → %v", before.CostTotal, after.CostTotal)
 	}
 	// 水位**必须**推进 —— 否则上面的「不变」只是因为压根没剪。
 	if after.PrunedThrough == "" {

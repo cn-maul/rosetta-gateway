@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 
 	"github.com/cn-maul/rosetta-gateway/internal/dialect"
 	"github.com/cn-maul/rosetta-gateway/internal/effort"
@@ -42,33 +41,15 @@ type UpstreamModel struct {
 	// true/false = 以实测为准。中转站会归一化各家的写法，实测与文档不一致
 	// 时这张表就是错的 —— 见 dialect.CanDisable。
 	CanDisableThinking *bool
-
-	// 价格：单位为「元 / 百万 tokens」，0 = 未配置（费用统计按 0 计）。
-	// PriceInput 对应缓存未命中的输入，PriceCacheHit 对应缓存命中的输入，
-	// PriceCacheCreation 对应写入缓存的输入（Anthropic cache creation），
-	// PriceOutput 对应输出。未配置 PriceCacheCreation 时按 PriceInput 计费。
-	PriceInput         float64
-	PriceCacheHit      float64
-	PriceCacheCreation float64
-	PriceOutput        float64
 }
 
 // modelColumns 是 upstream_models 读路径共用的列清单。
-const modelColumns = `um.id, um.provider_id, um.model_id, um.display_name, um.context_window, um.max_output_tokens, um.supports_thinking, um.effort_levels, um.thinking_dialect, um.can_disable_thinking, um.price_input, um.price_cache_hit, um.price_cache_creation, um.price_output`
+const modelColumns = `um.id, um.provider_id, um.model_id, um.display_name, um.context_window, um.max_output_tokens, um.supports_thinking, um.effort_levels, um.thinking_dialect, um.can_disable_thinking`
 
 // nullIfZeroInt 把 0 写回 NULL。
 // context_window / max_output_tokens 是可空列，0 与"未知"语义不同，
 // 且可空整数列在 SQLite 中若被写入 NULL 后仍需能被读回，故统一走 NULL。
 func nullIfZeroInt(v int) any {
-	if v == 0 {
-		return nil
-	}
-	return v
-}
-
-// nullIfZeroFloat 同上，用于价格列：0 与 NULL 同义（未配置价格），
-// 落 NULL 让「没设过价」和「设了 0 元」在库里可区分地表达为同一件事。
-func nullIfZeroFloat(v float64) any {
 	if v == 0 {
 		return nil
 	}
@@ -115,11 +96,9 @@ func scanModel(sc scanner) (UpstreamModel, error) {
 	var effortCSV sql.NullString
 	var dialectCSV sql.NullString
 	var canDisable sql.NullBool
-	var priceIn, priceHit, priceCreate, priceOut sql.NullFloat64
 
 	err := sc.Scan(&m.ID, &m.ProviderID, &m.ModelID, &displayName,
-		&ctxWindow, &maxOut, &thinking, &effortCSV, &dialectCSV, &canDisable,
-		&priceIn, &priceHit, &priceCreate, &priceOut)
+		&ctxWindow, &maxOut, &thinking, &effortCSV, &dialectCSV, &canDisable)
 	if err != nil {
 		return m, err
 	}
@@ -127,10 +106,6 @@ func scanModel(sc scanner) (UpstreamModel, error) {
 	m.DisplayName = displayName.String
 	m.ContextWindow = int(ctxWindow.Int64)
 	m.MaxOutputTokens = int(maxOut.Int64)
-	m.PriceInput = priceIn.Float64
-	m.PriceCacheHit = priceHit.Float64
-	m.PriceCacheCreation = priceCreate.Float64
-	m.PriceOutput = priceOut.Float64
 	if thinking.Valid {
 		v := thinking.Bool
 		m.SupportsThinking = &v
@@ -224,11 +199,10 @@ func (s *Store) CreateUpstreamModelTx(ctx context.Context, tx Tx, m *UpstreamMod
 // createUpstreamModel 接受 execer，供事务内复用（见 ImportUpstreamModels）。
 func createUpstreamModel(ctx context.Context, ex execer, m *UpstreamModel) error {
 	_, err := ex.ExecContext(ctx,
-		`INSERT INTO upstream_models (id, provider_id, model_id, display_name, context_window, max_output_tokens, supports_thinking, effort_levels, thinking_dialect, can_disable_thinking, price_input, price_cache_hit, price_cache_creation, price_output) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO upstream_models (id, provider_id, model_id, display_name, context_window, max_output_tokens, supports_thinking, effort_levels, thinking_dialect, can_disable_thinking) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.ID, m.ProviderID, m.ModelID, nullIfEmpty(m.DisplayName),
 		nullIfZeroInt(m.ContextWindow), nullIfZeroInt(m.MaxOutputTokens), m.SupportsThinking,
-		effortColumnValue(m), dialectColumnValue(m), m.CanDisableThinking,
-		nullIfZeroFloat(m.PriceInput), nullIfZeroFloat(m.PriceCacheHit), nullIfZeroFloat(m.PriceCacheCreation), nullIfZeroFloat(m.PriceOutput))
+		effortColumnValue(m), dialectColumnValue(m), m.CanDisableThinking)
 	return err
 }
 
@@ -247,11 +221,10 @@ func (s *Store) UpdateUpstreamModel(ctx context.Context, id string, m *UpstreamM
 		return ErrNotFound
 	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE upstream_models SET model_id = ?, display_name = ?, context_window = ?, max_output_tokens = ?, supports_thinking = ?, effort_levels = ?, thinking_dialect = ?, can_disable_thinking = ?, price_input = ?, price_cache_hit = ?, price_cache_creation = ?, price_output = ? WHERE id = ?`,
+		`UPDATE upstream_models SET model_id = ?, display_name = ?, context_window = ?, max_output_tokens = ?, supports_thinking = ?, effort_levels = ?, thinking_dialect = ?, can_disable_thinking = ? WHERE id = ?`,
 		m.ModelID, nullIfEmpty(m.DisplayName),
 		nullIfZeroInt(m.ContextWindow), nullIfZeroInt(m.MaxOutputTokens), m.SupportsThinking,
 		effortColumnValue(m), dialectColumnValue(m), m.CanDisableThinking,
-		nullIfZeroFloat(m.PriceInput), nullIfZeroFloat(m.PriceCacheHit), nullIfZeroFloat(m.PriceCacheCreation), nullIfZeroFloat(m.PriceOutput),
 		id); err != nil {
 		return err
 	}
@@ -470,58 +443,6 @@ func compactTargetPositions(ctx context.Context, ex execer, routeID string) erro
 	return nil
 }
 
-// BatchUpdateModelPrices 把同一组价格批量写到多个模型。
-//
-// 为什么单独一个方法而不是循环调 UpdateUpstreamModel：批量改价是「要么全进、
-// 要么全不进」的语义（与 ImportUpstreamModels 同理由），循环逐条自动提交会在
-// 第 N 条失败时把前 N-1 条永久落下，运维以为全改好了、实则改了一半。
-//
-// 价格必须复用 nullIfZeroFloat：0 与 NULL 同义（未配置价格），批量场景下
-// 传 0 等于「批量清除价格」，与单条 PATCH 的既有约定保持一致 —— 否则
-// 批量写 0 会落成字面 0 元，与单条路径语义分裂。
-//
-// cacheCreation 传 nil 表示「批量改价不动缓存写入价」。
-//
-// 为什么这一档单独是指针：界面上已经不再暴露「缓存写入」价格（2026-10-31，
-// 由运维拍板），批量改价只改输入/命中/输出三档。若沿用「漏传=0」的整体替换
-// 语义，每次批量改价都会把别人手工配过的缓存写入价静默清空 —— 那是数据丢失，
-// 不是「整体替换」。nil = 保持原值，与单条 PATCH 的约定一致。
-//
-// 返回实际更新的行数。调用方（admin handler）用它核对「ids 里有多少真的
-// 存在」—— 传了 10 个 id 只更新 8 个，说明有 2 个 id 写错了，必须报错
-// 而不是静默跳过（沿用凭据「坏值必须让操作失败而不是部分生效」的立场）。
-func (s *Store) BatchUpdateModelPrices(ctx context.Context, ids []string, priceInput, priceCacheHit float64, cacheCreation *float64, priceOutput float64) (int64, error) {
-	if len(ids) == 0 {
-		return 0, nil
-	}
-	placeholders := strings.Repeat("?,", len(ids))
-	placeholders = placeholders[:len(placeholders)-1]
-	args := make([]any, 0, len(ids)+4)
-	args = append(args, nullIfZeroFloat(priceInput), nullIfZeroFloat(priceCacheHit))
-	// 缓存写入价单独拼 SET 片段：nil = 整段不出现（保持原值）；非 nil 时按传值
-	// 走 nullIfZeroFloat，所以显式传 0 仍然是「清除这一档」——两种意图都表达得出来。
-	setCreation := ""
-	if cacheCreation != nil {
-		setCreation = ", price_cache_creation = ?"
-		args = append(args, nullIfZeroFloat(*cacheCreation))
-	}
-	args = append(args, nullIfZeroFloat(priceOutput))
-	for _, id := range ids {
-		args = append(args, id)
-	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE upstream_models SET price_input = ?, price_cache_hit = ?`+setCreation+`, price_output = ? WHERE id IN (`+placeholders+`)`,
-		args...)
-	if err != nil {
-		return 0, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	return n, nil
-}
-
 // UpsertUpstreamModel 按 (provider_id, model_id) 幂等写入。
 //
 // 冲突时**不覆盖价格列**：价格是运维手工填的配置，而本方法的调用方是
@@ -575,12 +496,9 @@ func (s *Store) UpsertUpstreamModel(ctx context.Context, m *UpstreamModel) error
 }
 
 func upsertUpstreamModel(ctx context.Context, ex execer, m *UpstreamModel) error {
-	// price_cache_creation 也要进 INSERT 列表（2026-10-31）：手动添加模型这条
-	// 路径允许直接带价格进来，漏了这一列会让「填了缓存写入价」静默丢失。
-	// ON CONFLICT 仍然完全不碰价格列（理由见函数注释），所以对已有模型无影响。
 	_, err := ex.ExecContext(ctx,
-		`INSERT INTO upstream_models (id, provider_id, model_id, display_name, context_window, max_output_tokens, supports_thinking, effort_levels, price_input, price_cache_hit, price_cache_creation, price_output)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO upstream_models (id, provider_id, model_id, display_name, context_window, max_output_tokens, supports_thinking, effort_levels)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(provider_id, model_id) DO UPDATE SET
 		   display_name = excluded.display_name,
 		   context_window = excluded.context_window,
@@ -589,9 +507,7 @@ func upsertUpstreamModel(ctx context.Context, ex execer, m *UpstreamModel) error
 		   effort_levels = COALESCE(upstream_models.effort_levels, excluded.effort_levels)`,
 		m.ID, m.ProviderID, m.ModelID, nullIfEmpty(m.DisplayName),
 		nullIfZeroInt(m.ContextWindow), nullIfZeroInt(m.MaxOutputTokens), m.SupportsThinking,
-		effortColumnValue(m),
-		nullIfZeroFloat(m.PriceInput), nullIfZeroFloat(m.PriceCacheHit),
-		nullIfZeroFloat(m.PriceCacheCreation), nullIfZeroFloat(m.PriceOutput))
+		effortColumnValue(m))
 	return err
 }
 

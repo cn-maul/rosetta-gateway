@@ -36,17 +36,9 @@ type UserUsageStat struct {
 	// COUNT(*) 会把它当成 1 次请求，直接少算。
 	Requests int64
 	Tokens   int64
-	// Cost 是该用户固化的**上游成本**合计（元），即 SUM(cost_total)。
-	//
-	// 读固化值而不是按当前单价重算：改价不回溯历史（见 freezeUsageCost）。
-	//
-	// 审计 A8-P1-6：这里包含 status != 'ok' 的失败/取消请求 —— 那是网关的
-	// 上游成本，不代表向用户收取的金额。用户应收见 balance_charges。两者
-	// 结构上可以不同，界面必须分别标注，不能把这一列当成「用户账单」。
-	Cost float64
 }
 
-// UsageByUser 按用户汇总 [from,to]（毫秒）内的用量，**按费用降序**返回，
+// UsageByUser 按用户汇总 [from,to]（毫秒）内的用量，**按 token 降序**返回，
 // 并同时返回有消费的用户总数（供调用方判断结果是否被 limit 截断）。
 //
 // # 数据源是 UsageSource（明细 ∪ 日归档）
@@ -66,9 +58,8 @@ type UserUsageStat struct {
 //
 // # 排序
 //
-// cost DESC：管理员看这张表是为了找「谁花得多」，金额降序才是它的用途。
-// 相等时以 user_id 兜底 —— 没有 tiebreaker 时同额行的相对顺序由查询计划决定，
-// 两次刷新之间会跳，读起来像数据在自己变。
+// tokens DESC：用量越多越靠前。相等时以 user_id 兜底 —— 没有 tiebreaker 时
+// 同额行的相对顺序由查询计划决定，两次刷新之间会跳，读起来像数据在自己变。
 //
 // limit <= 0 时不加 LIMIT。**调用方必须自己钳制上限**（handler 走 clampLimit）：
 // 这个查询要扫归一化来源的全部行，不设限等于把整表物化进内存。
@@ -82,7 +73,7 @@ func (s *Store) UsageByUser(ctx context.Context, from, to int64, limit int) ([]U
 	// 这里用窗口函数把总数并进同一条查询；内层先 GROUP BY，外层 COUNT(*)
 	// 才是「有消费的用户数」，LIMIT 不影响这个窗口值。
 	//
-	// 聚合别名（requests / tokens / cost）在 ORDER BY 里可直接引用，
+	// 聚合别名（requests / tokens）在 ORDER BY 里可直接引用，
 	// SQLite 允许；GROUP BY 里不行，那里必须写原列名。
 	//
 	// ⚠️ UsageSumExpr 只返回 `COALESCE(SUM(...), 0)`，**不带 AS 别名** ——
@@ -95,12 +86,11 @@ func (s *Store) UsageByUser(ctx context.Context, from, to int64, limit int) ([]U
 		       COALESCE(usr.role, '')     AS role,
 		       COALESCE(SUM(u.n), 0)      AS requests,
 		       ` + UsageSumExpr("total_tokens", "u") + ` AS tokens,
-		       ` + UsageSumExpr("cost_total", "u") + `   AS cost,
 		       COUNT(*) OVER ()           AS total_users
 		    FROM ` + src + `
 		    LEFT JOIN users usr ON usr.id = u.user_id
 		   GROUP BY u.user_id
-		   ORDER BY cost DESC, u.user_id ASC`
+		   ORDER BY tokens DESC, u.user_id ASC`
 	rowArgs := args
 	if limit > 0 {
 		query += ` LIMIT ?`
@@ -122,7 +112,7 @@ func (s *Store) UsageByUser(ctx context.Context, from, to int64, limit int) ([]U
 	for rows.Next() {
 		var st UserUsageStat
 		if err := rows.Scan(&st.UserID, &st.Username, &st.Role,
-			&st.Requests, &st.Tokens, &st.Cost, &total); err != nil {
+			&st.Requests, &st.Tokens, &total); err != nil {
 			return nil, 0, err
 		}
 		out = append(out, st)

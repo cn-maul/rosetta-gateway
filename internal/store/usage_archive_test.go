@@ -30,12 +30,12 @@ func archiveFixture(t *testing.T, st *Store, base time.Time, keepDays int) (old,
 		ID: "p1", Slug: "p1", Name: "P1", Endpoint: "http://x", Protocol: "chat", Enabled: true}))
 	must(st.CreateProvider(ctx, &Provider{
 		ID: "p2", Slug: "p2", Name: "P2", Endpoint: "http://y", Protocol: "anthropic", Enabled: true}))
-	// 两个模型分别定价，才能让 cost_total 在归档后仍可复算。
+	// 两个上游模型覆盖不同的 (provider, upstream_model) 维度。
 	must(st.CreateUpstreamModel(ctx, &UpstreamModel{
-		ID: "m1", ProviderID: "p1", ModelID: "sonnet", PriceInput: 0.2, PriceCacheHit: 0.02, PriceOutput: 0.8,
+		ID: "m1", ProviderID: "p1", ModelID: "sonnet",
 	}))
 	must(st.CreateUpstreamModel(ctx, &UpstreamModel{
-		ID: "m2", ProviderID: "p2", ModelID: "haiku", PriceInput: 0.5, PriceOutput: 2,
+		ID: "m2", ProviderID: "p2", ModelID: "haiku",
 	}))
 
 	// 保留窗口的切分点与 PruneOldUsage 内部一致：本地午夜往前 keepDays 天。
@@ -320,9 +320,6 @@ func assertStatsEqual(t *testing.T, before, after *UsageStats) {
 	if before.CanceledCount != after.CanceledCount {
 		t.Errorf("canceled_count: %d -> %d", before.CanceledCount, after.CanceledCount)
 	}
-	if before.CostPendingCount != after.CostPendingCount {
-		t.Errorf("cost_pending_count: %d -> %d", before.CostPendingCount, after.CostPendingCount)
-	}
 	if before.CacheHitRate != after.CacheHitRate {
 		t.Errorf("cache_hit_rate: %v -> %v", before.CacheHitRate, after.CacheHitRate)
 	}
@@ -332,9 +329,6 @@ func assertStatsEqual(t *testing.T, before, after *UsageStats) {
 	if before.ThroughputSamples != after.ThroughputSamples || math.Abs(before.TokensPerSec-after.TokensPerSec) > 1e-9 {
 		t.Errorf("throughput: %v/%d -> %v/%d",
 			before.TokensPerSec, before.ThroughputSamples, after.TokensPerSec, after.ThroughputSamples)
-	}
-	if diff := before.Cost - after.Cost; diff > 1e-9 || diff < -1e-9 {
-		t.Errorf("cost: %v -> %v", before.Cost, after.Cost)
 	}
 }
 
@@ -566,8 +560,7 @@ func TestPrune_RejectsInvalidRetention(t *testing.T) {
 // 三个易错点都在这里：
 //   - first_record_at 取 min，且初始 0 必须能被第一次写入置进去
 //     （写 MIN(first_record_at, NEW.ts) 的话，初始 0 会让它永远停在 0）；
-//   - error_count 排除 canceled；
-//   - cost_total 累加的是落库时固化的金额。
+//   - error_count 排除 canceled。
 func TestUsageTotals_TriggerAccumulates(t *testing.T) {
 	ctx := context.Background()
 	st := testStore(t, t.TempDir()+"/gw.db")
@@ -594,9 +587,6 @@ func TestUsageTotals_TriggerAccumulates(t *testing.T) {
 	}
 	if lt.ErrorCount != stats.ErrorCount {
 		t.Errorf("lifetime error_count %d != detail %d", lt.ErrorCount, stats.ErrorCount)
-	}
-	if diff := lt.CostTotal - stats.Cost; diff > 1e-9 || diff < -1e-9 {
-		t.Errorf("lifetime cost %v != detail %v", lt.CostTotal, stats.Cost)
 	}
 	if lt.FirstRecordAt == 0 {
 		t.Error("first_record_at must be set (initial 0 must be replaced, not MIN-ed away)")

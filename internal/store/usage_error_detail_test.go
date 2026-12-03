@@ -67,7 +67,7 @@ func TestUsageErrorDetail_RoundTripBatched(t *testing.T) {
 			UpstreamModel: "m", IngressProtocol: "chat", Status: "ok", HTTPStatus: 200,
 			UsageState: "none"},
 	}
-	if _, err := st.CreateUsageRecordsBatched(ctx, recs); err != nil {
+	if err := st.CreateUsageRecordsBatched(ctx, recs); err != nil {
 		t.Fatalf("batched: %v", err)
 	}
 

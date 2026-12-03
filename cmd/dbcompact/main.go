@@ -408,8 +408,7 @@ func copyOrder(tables []string, srcCols map[string][]string) []string {
 	priority := []string{
 		"networks", "providers", "provider_credentials", "upstream_models",
 		"groups", "users", "access_keys", "user_group_models",
-		"routes", "route_targets", "balance_topups", "balance_pending",
-		"balance_charges", "usage_daily_rollups", "usage_totals",
+		"routes", "route_targets", "usage_daily_rollups", "usage_totals",
 		"user_usage_totals", "usage_records", "audit_log", "app_settings",
 		"quota_reservation_leases",
 	}

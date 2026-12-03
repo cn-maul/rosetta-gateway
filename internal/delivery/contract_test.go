@@ -164,7 +164,6 @@ func composeBlock(t *testing.T, docker string) string {
 
 func TestR12M1901SlowTestsHonorShortMode(t *testing.T) {
 	perf := readRepoFile(t, "cmd/gateway/perf_test.go")
-	stress := readRepoFile(t, "internal/store/stress_billing_test.go")
 
 	for _, name := range []string{
 		"TestPerfDataPlaneNotLimitedByAuthConcurrencyCap",
@@ -177,13 +176,6 @@ func TestR12M1901SlowTestsHonorShortMode(t *testing.T) {
 		"TestPerfUsageQueueSaturation",
 	} {
 		requireShortGuard(t, "cmd/gateway/perf_test.go", perf, name)
-	}
-	for _, name := range []string{
-		"TestStress_RemainderAccumulationIsExact",
-		"TestStress_TinyAmountsAreNotLost",
-		"TestStress_FullLifecycle_ChargeMatchesFrozenCostExactly",
-	} {
-		requireShortGuard(t, "internal/store/stress_billing_test.go", stress, name)
 	}
 }
 

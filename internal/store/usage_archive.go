@@ -45,8 +45,6 @@ const usageDailyRollupsDDL = `CREATE TABLE IF NOT EXISTS usage_daily_rollups (
 	cached_creation_tokens INTEGER NOT NULL DEFAULT 0,
 	reasoning_tokens INTEGER NOT NULL DEFAULT 0,
 	total_tokens     INTEGER NOT NULL DEFAULT 0,
-	-- 固化计价：不固化的话改价后历史费用永久算错。
-	cost_total       REAL NOT NULL DEFAULT 0,
 	-- 首字延迟按请求数加权平均所需。注意这里**没有**总的 latency 累计列：
 	-- 统计侧只消费成功请求的 ok_latency_sum_ms（速度、生成耗时都以它为准），
 	-- 全量延迟累计从来没有读取方，留着只是每条明细多写一次。
@@ -70,21 +68,6 @@ const usageDailyRollupsDDL = `CREATE TABLE IF NOT EXISTS usage_daily_rollups (
 	-- 同时满足「成功、正输出、正延迟」的请求数。速度样本数必须来自这里；
 	-- 用 success_count 代替会把非流式/零输出的请求也算进分母。
 	ok_sample_count INTEGER NOT NULL DEFAULT 0,
-	-- 待重算记录数（2026-10-21 修 A6-P1-4 / 汇总 M5）。
-	--
-	-- 为什么归档表需要这一列：usage_records.usage_state 有 'cost_pending'
-	-- 这个值（查价失败 → 费用记 0 → 等后台重算）。剪枝把明细搬进表 A 时，
-	-- **待重算的标记跟着明细一起消失了** —— 而那些记录的费用是 0，
-	-- 重算队列再也捞不到它们（它只扫 usage_records）。于是它们永久停留在
-	-- 「0 元」：用户免单，且没有任何痕迹说明它该被纠正。
-	--
-	-- 这一列是那个标记在归档层的**替身**：剪枝时把待重算的条数累加进来，
-	-- 报表据此能显示「有 N 条待重算」，运维也知道去查。费用本身仍归零
-	-- （重算需要明细里的 token 数，聚合后的表 A 已经没有逐条信息）。
-	--
-	-- 为什么不把「待重算的金额」也算进来：cost_total 对这些行恒为 0，
-	-- 没有可累加的金额 —— 要恢复它就得保留逐条 token，那是明细表的工作。
-	cost_pending_count INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (day, user_id, access_key_id, public_model, upstream_model,
 	             provider_id, ingress_protocol, stream)
 )`
@@ -104,28 +87,6 @@ var nowLocal = time.Now
 // 抄一份到别处就会出现「定时任务剪 30 天、界面显示保留 7 天」这种对不上的
 // 状态 —— 而这类不一致没有任何报错。
 const DefaultRetentionDays = 30
-
-// pruneSettledFilter excludes successful positive-cost usage whose charge has
-// not yet been recorded. Such a row is the only durable copy of the request
-// data needed by reconciliation; archiving it would turn a recoverable debt
-// into a permanent zero-cost aggregate. A pending ledger row is sufficient
-// evidence that the debt has already been handed to the settlement path.
-const pruneSettledFilter = `
-	AND NOT (
-		status = 'ok'
-		AND cost_total > 0
-		AND COALESCE(request_id, '') <> ''
-		AND NOT EXISTS (
-			SELECT 1 FROM balance_charges c
-			 WHERE c.request_id = usage_records.request_id
-			   AND c.user_id = COALESCE(usage_records.user_id, '')
-		)
-		AND NOT EXISTS (
-			SELECT 1 FROM balance_pending p
-			 WHERE p.request_id = usage_records.request_id
-			   AND p.user_id = COALESCE(usage_records.user_id, '')
-		)
-	)`
 
 // PruneResult 是一次剪枝的影响面，回给管理端点。
 // @ts-type PruneResult
@@ -261,19 +222,13 @@ func (s *Store) PruneOldUsage(ctx context.Context, keepDays int) (*PruneResult, 
 	//
 	// 圈批到删除之间没有写入竞争：rowid 只会因本事务自己的 DELETE 而消失，
 	// 而那发生在圈批的用途全部完成之后。
-	// Only terminal, settled usage is retention-eligible. A cost_pending row
-	// still carries the only copy of the tokens and pricing identity needed to
-	// repair its charge, so archiving it would turn recoverable work into a
-	// permanent zero-cost aggregate.
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO prune_batch (rid)
 		     SELECT rowid FROM usage_records
 		      WHERE ts < ?
-		        AND usage_state <> ?
-		        `+pruneSettledFilter+`
 		      ORDER BY ts
 		      LIMIT ?`,
-		cutoffTs, UsageStateCostPending, maxPruneDelete); err != nil {
+		cutoffTs, maxPruneDelete); err != nil {
 		return nil, fmt.Errorf("select prune batch: %w", err)
 	}
 
@@ -293,9 +248,9 @@ func (s *Store) PruneOldUsage(ctx context.Context, keepDays int) (*PruneResult, 
 			     ingress_protocol, stream,
 			     request_count, success_count, error_count,
 			     input_tokens, output_tokens, cached_tokens, cached_creation_tokens, reasoning_tokens, total_tokens,
-			     cost_total, ttfb_sum_ms, ttfb_count,
+			     ttfb_sum_ms, ttfb_count,
 			     ok_ttfb_sum_ms, ok_ttfb_count,
-			     ok_output_tokens, ok_latency_sum_ms, ok_sample_count, cost_pending_count)
+			     ok_output_tokens, ok_latency_sum_ms, ok_sample_count)
 			 SELECT `+dayExpr+` AS day,
 			       COALESCE(user_id, ''), access_key_id, public_model, upstream_model, provider_id, ingress_protocol, stream,
 			       COUNT(*),
@@ -304,7 +259,7 @@ func (s *Store) PruneOldUsage(ctx context.Context, keepDays int) (*PruneResult, 
 			       COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
 			       COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(cached_creation_tokens), 0),
 			       COALESCE(SUM(reasoning_tokens), 0),
-			       COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_total), 0),
+			       COALESCE(SUM(total_tokens), 0),
 			       -- 只累计**真正测到过首字**的请求（ttfb_ms > 0）。非流式请求的
 			       -- ttfb_ms 是 0，算进 sum 无害但算进 count 会把分母撑大，
 			       -- 平均首字被一路稀释。两列必须同口径。
@@ -315,11 +270,7 @@ func (s *Store) PruneOldUsage(ctx context.Context, keepDays int) (*PruneResult, 
 			       COUNT(CASE WHEN status = 'ok' AND ttfb_ms > 0 THEN 1 END),
 			       COALESCE(SUM(CASE WHEN status = 'ok' THEN output_tokens ELSE 0 END), 0),
 			       COALESCE(SUM(CASE WHEN status = 'ok' THEN latency_ms ELSE 0 END), 0),
-			       COUNT(CASE WHEN status = 'ok' AND output_tokens > 0 AND latency_ms > 0 THEN 1 END),
-			       -- 待重算的条数（usage_state='cost_pending'）。它是
-			   -- 「这笔费用还是 0、等着被纠正」的标记，归档时不能丢 ——
-			   -- 丢了就再也没人知道它该收钱（2026-10-21 修 M5）。
-			   COUNT(CASE WHEN usage_state = 'cost_pending' THEN 1 END)
+			       COUNT(CASE WHEN status = 'ok' AND output_tokens > 0 AND latency_ms > 0 THEN 1 END)
 			  FROM usage_records
 			 WHERE rowid IN (SELECT rid FROM prune_batch)
 			 GROUP BY day, COALESCE(user_id, ''), access_key_id, public_model, upstream_model, provider_id, ingress_protocol, stream
@@ -333,15 +284,13 @@ func (s *Store) PruneOldUsage(ctx context.Context, keepDays int) (*PruneResult, 
 			       cached_creation_tokens = cached_creation_tokens + excluded.cached_creation_tokens,
 			       reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
 			       total_tokens     = total_tokens + excluded.total_tokens,
-			       cost_total       = cost_total + excluded.cost_total,
 			       ttfb_sum_ms      = ttfb_sum_ms + excluded.ttfb_sum_ms,
 			       ttfb_count       = ttfb_count + excluded.ttfb_count,
 			       ok_ttfb_sum_ms   = ok_ttfb_sum_ms + excluded.ok_ttfb_sum_ms,
 			       ok_ttfb_count    = ok_ttfb_count + excluded.ok_ttfb_count,
 			       ok_output_tokens = ok_output_tokens + excluded.ok_output_tokens,
 			       ok_latency_sum_ms = ok_latency_sum_ms + excluded.ok_latency_sum_ms,
-			       ok_sample_count = ok_sample_count + excluded.ok_sample_count,
-			       cost_pending_count = cost_pending_count + excluded.cost_pending_count`); err != nil {
+			       ok_sample_count = ok_sample_count + excluded.ok_sample_count`); err != nil {
 		return nil, fmt.Errorf("aggregate rollups: %w", err)
 	} else if n, aerr := rollupRes.RowsAffected(); aerr == nil {
 		res.RollupRows = n
@@ -397,9 +346,8 @@ func (s *Store) PruneOldUsage(ctx context.Context, keepDays int) (*PruneResult, 
 	var remaining int64
 	if err := tx.QueryRowContext(ctx,
 		`SELECT EXISTS(SELECT 1 FROM usage_records
-		                WHERE ts < ? AND usage_state <> ?
-		                `+pruneSettledFilter+` LIMIT 1)`,
-		cutoffTs, UsageStateCostPending).Scan(&remaining); err != nil {
+		                WHERE ts < ? LIMIT 1)`,
+		cutoffTs).Scan(&remaining); err != nil {
 		return nil, fmt.Errorf("check prune remainder: %w", err)
 	}
 	if remaining == 0 {
@@ -422,7 +370,7 @@ func (s *Store) PruneOldUsage(ctx context.Context, keepDays int) (*PruneResult, 
 // usageLifetime 是表 B 的一行（总览「全部」档的大数字）。
 //
 // 只保留**真正有消费方**的列：request/success/error 用于计数，total_tokens
-// 与 cost_total 用于金额与体量，first_record_at 是「全部」档的图起点，
+// 用于体量，first_record_at 是「全部」档的图起点，
 // pruned_through_day 是剪枝水位。表里另有 input/output/cached/reasoning/
 // latency 等冗余累计列（旧库仍存在），但没有任何接口读取它们 —— 触发器
 // 与这里都不再维护，免得每写一条明细就多做几次无效 UPDATE。
@@ -431,7 +379,6 @@ type usageLifetime struct {
 	SuccessCount  int64
 	ErrorCount    int64
 	TotalTokens   int64
-	CostTotal     float64
 	FirstRecordAt int64
 	PrunedThrough string
 }
@@ -445,11 +392,11 @@ func (s *Store) GetUsageLifetime(ctx context.Context) (*usageLifetime, error) {
 	var t usageLifetime
 	err := s.read.QueryRowContext(ctx,
 		`SELECT request_count, success_count, error_count,
-		        total_tokens, cost_total,
+		        total_tokens,
 		        first_record_at, pruned_through_day
 		   FROM usage_totals WHERE id = 1`).
 		Scan(&t.RequestCount, &t.SuccessCount, &t.ErrorCount,
-			&t.TotalTokens, &t.CostTotal,
+			&t.TotalTokens,
 			&t.FirstRecordAt, &t.PrunedThrough)
 	if err == sql.ErrNoRows {
 		return nil, nil

@@ -19,7 +19,6 @@ package store
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 )
@@ -134,66 +133,5 @@ func TestPrune_非午夜窗口剪枝前后数字不变(t *testing.T) {
 	// 归档必须真的进了统计路径，否则本例会退化成「全在明细里」的平凡通过。
 	if rows, _ := rollupTotals(t, st); rows == 0 {
 		t.Error("archive table is empty after pruning; nothing was archived")
-	}
-}
-
-// 剪枝**不得**让「待重算」的标记凭空消失（2026-10-21 修 A6-P1-4 / 汇总 M5）。
-//
-// 回归风险：usage_records.usage_state 有 'cost_pending' 这个值（查价失败
-// → 费用记 0 → 等后台重算）。剪枝把明细搬进归档表时，那个标记跟着明细
-// 一起消失 —— 而这些记录的费用是 0，重算队列（只扫 usage_records）再也
-// 捞不到它们。于是它们永久停留在「0 元」：用户免单，且没有任何痕迹。
-//
-// 现在归档层也累加 cost_pending_count，所以剪枝前后这个数都能查到。
-func TestPrune_CostPendingMarkerSurvivesArchiving(t *testing.T) {
-	ctx := context.Background()
-	st := testStore(t, t.TempDir()+"/gw.db")
-	base := time.Now()
-	freezeNow(t, base)
-
-	// 一条待重算、一条正常，都在剪枝窗口之外（会被剪掉）。
-	local := base.In(time.Local)
-	cutoff := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.Local).
-		AddDate(0, 0, -DefaultRetentionDays)
-	old := cutoff.AddDate(0, 0, -3).Add(9 * time.Hour).UnixMilli()
-
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatalf("fixture: %v", err)
-		}
-	}
-	must(st.CreateProvider(ctx, &Provider{
-		ID: "p1", Slug: "p1", Name: "P1", Endpoint: "http://x", Protocol: "chat", Enabled: true}))
-
-	for i, state := range []string{"cost_pending", "reported"} {
-		must(st.CreateUsageRecord(ctx, &UsageRecord{
-			ID: fmt.Sprintf("rec-%d", i), Ts: old + int64(i),
-			UserID: "u1", AccessKeyID: "k1", PublicModel: "m",
-			ProviderID: "p1", UpstreamModel: "m", IngressProtocol: "chat",
-			InputTokens: 100, OutputTokens: 50, TotalTokens: 150,
-			UsageState: state, Status: "ok", HTTPStatus: 200,
-		}))
-	}
-
-	before, err := st.GetUsageStats(ctx, 0, 0, "")
-	if err != nil {
-		t.Fatalf("stats before prune: %v", err)
-	}
-	if before.CostPendingCount != 1 {
-		t.Fatalf("剪枝前 CostPendingCount = %d, want 1", before.CostPendingCount)
-	}
-
-	if _, err := st.PruneOldUsage(ctx, DefaultRetentionDays); err != nil {
-		t.Fatalf("prune: %v", err)
-	}
-
-	after, err := st.GetUsageStats(ctx, 0, 0, "")
-	if err != nil {
-		t.Fatalf("stats after prune: %v", err)
-	}
-	if after.CostPendingCount != 1 {
-		t.Fatalf("剪枝后 CostPendingCount = %d, want 1 —— 待重算的标记随明细一起消失了（M5 未修）",
-			after.CostPendingCount)
 	}
 }

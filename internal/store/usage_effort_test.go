@@ -71,7 +71,7 @@ func TestUsageRecord_EffortRoundTripsBatched(t *testing.T) {
 		effortRec("b2", ""), // 空串必须落成 NULL/空，不能借用上一行的值
 		effortRec("b3", "budget:8192"),
 	}
-	if _, err := st.CreateUsageRecordsBatched(context.Background(), recs); err != nil {
+	if err := st.CreateUsageRecordsBatched(context.Background(), recs); err != nil {
 		t.Fatalf("batched insert: %v", err)
 	}
 	want := map[string]string{"b1": "low", "b2": "", "b3": "budget:8192"}
@@ -92,7 +92,7 @@ func TestUsageRecord_EffortAgreesBetweenInsertPaths(t *testing.T) {
 	if err := st.CreateUsageRecord(ctx, effortRec("one", "medium")); err != nil {
 		t.Fatalf("single: %v", err)
 	}
-	if _, err := st.CreateUsageRecordsBatched(ctx, []*UsageRecord{effortRec("many", "medium")}); err != nil {
+	if err := st.CreateUsageRecordsBatched(ctx, []*UsageRecord{effortRec("many", "medium")}); err != nil {
 		t.Fatalf("batched: %v", err)
 	}
 	if a, b := effortOf(t, st, "one"), effortOf(t, st, "many"); a != b {

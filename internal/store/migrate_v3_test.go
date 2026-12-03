@@ -1,0 +1,256 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/csv"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// buildV2BillingDatabase creates a schema-v3 database and then manually adds
+// the retired v2 billing objects, stamps it as version 2, and returns its path.
+// Reopening it must run migrateV2toV3.
+func buildV2BillingDatabase(t *testing.T, path string) {
+	t.Helper()
+	st, err := Open(path, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("create canonical database: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close canonical database: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open raw database: %v", err)
+	}
+	defer raw.Close()
+
+	statements := []string{
+		`ALTER TABLE upstream_models ADD COLUMN price_input REAL`,
+		`ALTER TABLE upstream_models ADD COLUMN price_cache_hit REAL`,
+		`ALTER TABLE upstream_models ADD COLUMN price_cache_creation REAL`,
+		`ALTER TABLE upstream_models ADD COLUMN price_output REAL`,
+		`ALTER TABLE users ADD COLUMN balance_cents INTEGER`,
+		`ALTER TABLE users ADD COLUMN balance_remainder INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE usage_records ADD COLUMN cost_total REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE usage_records ADD COLUMN charge_attempts INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE usage_records ADD COLUMN charge_next_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE usage_records ADD COLUMN charge_last_error TEXT`,
+		`ALTER TABLE usage_totals ADD COLUMN cost_total REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE usage_daily_rollups ADD COLUMN cost_total REAL NOT NULL DEFAULT 0`,
+		`ALTER TABLE usage_daily_rollups ADD COLUMN cost_pending_count INTEGER NOT NULL DEFAULT 0`,
+		`CREATE TABLE balance_charges (
+			request_id   TEXT NOT NULL,
+			user_id      TEXT NOT NULL,
+			amount_cents INTEGER NOT NULL,
+			ts           INTEGER NOT NULL,
+			PRIMARY KEY (request_id, user_id)
+		)`,
+		`CREATE TABLE balance_pending (
+			request_id    TEXT NOT NULL,
+			user_id       TEXT NOT NULL,
+			amount_micros INTEGER NOT NULL,
+			ts            INTEGER NOT NULL,
+			PRIMARY KEY (request_id, user_id)
+		)`,
+		`CREATE TABLE balance_topups (
+			id                TEXT PRIMARY KEY,
+			user_id           TEXT NOT NULL,
+			delta_cents       INTEGER NOT NULL,
+			balance_after     INTEGER NOT NULL,
+			was_unlimited     INTEGER NOT NULL DEFAULT 0,
+			operator_id       TEXT NOT NULL,
+			operator_username TEXT,
+			ts                INTEGER NOT NULL,
+			remark            TEXT
+		)`,
+		`CREATE INDEX idx_usage_charge_retry ON usage_records(usage_state, charge_next_at, ts)`,
+		`CREATE TRIGGER trg_update_usage_totals_cost
+		 AFTER UPDATE OF cost_total ON usage_records
+		 WHEN OLD.cost_total <> NEW.cost_total
+		 BEGIN
+		   UPDATE usage_totals SET
+		     cost_total = cost_total + (NEW.cost_total - OLD.cost_total)
+		   WHERE id = 1;
+		 END`,
+		// Seed one row in every exported dataset.
+		`INSERT INTO upstream_models (id, provider_id, model_id, price_input, price_cache_hit, price_cache_creation, price_output)
+		 VALUES ('m1', 'p1', 'up', 0.2, 0.02, 0.03, 0.8)`,
+		`INSERT INTO users (id, username, password_hash, created_at, updated_at, balance_cents, balance_remainder)
+		 VALUES ('u1', 'u1', 'x', 1, 1, 12345, 7)`,
+		`INSERT INTO usage_records (
+			id, ts, access_key_id, user_id, public_model, provider_id, upstream_model,
+			ingress_protocol, stream, usage_state, status, http_status, latency_ms,
+			request_id, cost_total, charge_attempts, charge_next_at, charge_last_error)
+		 VALUES ('rec1', 1000, 'k1', 'u1', 'pub', 'p1', 'up',
+			'chat', 0, 'cost_pending', 'ok', 200, 10, 'req1', 0.5, 2, 123, 'boom')`,
+		`INSERT INTO usage_daily_rollups (day, cost_total, cost_pending_count)
+		 VALUES ('2026-12-01', 0.5, 1)`,
+		`UPDATE usage_totals SET cost_total = 1.5 WHERE id = 1`,
+		`INSERT INTO balance_charges (request_id, user_id, amount_cents, ts) VALUES ('req1', 'u1', 50, 1000)`,
+		`INSERT INTO balance_pending (request_id, user_id, amount_micros, ts) VALUES ('req1', 'u1', 123, 1000)`,
+		`INSERT INTO balance_topups (id, user_id, delta_cents, balance_after, operator_id, ts)
+		 VALUES ('t1', 'u1', 1000, 2345, 'op', 1000)`,
+		`PRAGMA user_version = 2`,
+	}
+	for _, stmt := range statements {
+		if _, err := raw.Exec(stmt); err != nil {
+			t.Fatalf("prepare v2 billing object: %v\n%s", err, stmt)
+		}
+	}
+}
+
+func readCSVFile(t *testing.T, path string) [][]string {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer f.Close()
+	rows, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	return rows
+}
+
+func csvContains(rows [][]string, needle string) bool {
+	for _, row := range rows {
+		for _, cell := range row {
+			if strings.Contains(cell, needle) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestMigrateV2ToV3_ExportsThenDropsBilling(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	buildV2BillingDatabase(t, path)
+
+	st, err := Open(path, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("Open (migrate v2 -> v3): %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// user_version bumped.
+	var version int
+	if err := st.DB().QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if version != 3 {
+		t.Fatalf("user_version = %d, want 3", version)
+	}
+
+	// Export directory and datasets.
+	dirs, err := filepath.Glob(path + ".pre-v3-export-*")
+	if err != nil {
+		t.Fatalf("glob export dir: %v", err)
+	}
+	if len(dirs) != 1 {
+		t.Fatalf("export dirs = %v, want exactly one", dirs)
+	}
+	dir := dirs[0]
+	expect := map[string]string{
+		"balance_topups.csv":           "t1",
+		"balance_charges.csv":          "req1",
+		"balance_pending.csv":          "req1",
+		"users_balance.csv":            "12345",
+		"upstream_model_prices.csv":    "0.8",
+		"usage_costs.csv":              "rec1",
+		"usage_totals_cost.csv":        "1.5",
+		"usage_daily_rollups_cost.csv": "2026-12-01",
+	}
+	for name, needle := range expect {
+		rows := readCSVFile(t, filepath.Join(dir, name))
+		if len(rows) == 0 {
+			t.Errorf("%s has no header", name)
+			continue
+		}
+		if !csvContains(rows, needle) {
+			t.Errorf("%s does not contain %q: %v", name, needle, rows)
+		}
+	}
+
+	// Money tables are gone.
+	for _, table := range []string{"balance_charges", "balance_pending", "balance_topups"} {
+		var n int
+		if err := st.DB().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?`, table).Scan(&n); err != nil {
+			t.Fatalf("inspect %s: %v", table, err)
+		}
+		if n != 0 {
+			t.Errorf("billing table %s still exists", table)
+		}
+	}
+
+	// Money columns are gone.
+	absent := map[string][]string{
+		"upstream_models":     {"price_input", "price_cache_hit", "price_cache_creation", "price_output"},
+		"users":               {"balance_cents", "balance_remainder"},
+		"usage_records":       {"cost_total", "charge_attempts", "charge_next_at", "charge_last_error"},
+		"usage_totals":        {"cost_total"},
+		"usage_daily_rollups": {"cost_total", "cost_pending_count"},
+	}
+	for table, cols := range absent {
+		got := tableColumns(t, st, table)
+		for _, col := range cols {
+			if got[col] {
+				t.Errorf("%s.%s still exists after migration", table, col)
+			}
+		}
+	}
+
+	// Quota/limit and token objects survive.
+	for _, name := range []string{"quota_reservation_leases", "access_key_daily_usage"} {
+		var n int
+		if err := st.DB().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?`, name).Scan(&n); err != nil {
+			t.Fatalf("inspect %s: %v", name, err)
+		}
+		if n != 1 {
+			t.Errorf("table %s missing after migration", name)
+		}
+	}
+	for _, name := range []string{"trg_update_used_tokens", "trg_update_user_usage_totals", "trg_update_usage_totals"} {
+		var n int
+		if err := st.DB().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name = ?`, name).Scan(&n); err != nil {
+			t.Fatalf("inspect trigger %s: %v", name, err)
+		}
+		if n != 1 {
+			t.Errorf("trigger %s missing after migration", name)
+		}
+	}
+	tokens := map[string][]string{
+		"usage_records":       {"input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "cached_tokens", "cached_creation_tokens"},
+		"usage_daily_rollups": {"input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "cached_tokens", "cached_creation_tokens", "request_count"},
+	}
+	for table, cols := range tokens {
+		got := tableColumns(t, st, table)
+		for _, col := range cols {
+			if !got[col] {
+				t.Errorf("token column %s.%s missing after migration", table, col)
+			}
+		}
+	}
+
+	// cost_pending was normalized to ok.
+	var state string
+	if err := st.DB().QueryRowContext(ctx,
+		`SELECT usage_state FROM usage_records WHERE id = 'rec1'`).Scan(&state); err != nil {
+		t.Fatalf("read usage_state: %v", err)
+	}
+	if state != "ok" {
+		t.Errorf("usage_state = %q, want ok", state)
+	}
+}

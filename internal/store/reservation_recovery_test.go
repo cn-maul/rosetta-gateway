@@ -27,7 +27,9 @@ func TestReservationRecovery_重启后清零陈旧预占(t *testing.T) {
 	dbPath := filepath.Join(dir, "gw.db")
 
 	st := testStore(t, dbPath)
-	mustUser(t, st, "u1", 0, false)
+	if err := st.CreateUser(ctx, &User{ID: "u1", Username: "u1", Role: RoleUser, Status: UserStatusActive}); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
 	if err := st.CreateAccessKey(ctx, &AccessKey{
 		ID: "k1", Name: "k1", UserID: "u1", KeyHash: "h1", QuotaTokens: 10000,
 	}); err != nil {

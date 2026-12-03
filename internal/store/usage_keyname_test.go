@@ -61,7 +61,7 @@ func TestUsageRecord_KeyNameRoundTripsBatched(t *testing.T) {
 		keyNameRec("k2", ""), // 空串必须落成 NULL，不能借用上一行的名字
 		keyNameRec("k3", "临时测试"),
 	}
-	if _, err := st.CreateUsageRecordsBatched(context.Background(), recs); err != nil {
+	if err := st.CreateUsageRecordsBatched(context.Background(), recs); err != nil {
 		t.Fatalf("batched insert: %v", err)
 	}
 	want := map[string]string{"k1": "生产密钥", "k2": "", "k3": "临时测试"}
@@ -85,7 +85,7 @@ func TestUsageRecord_KeyNameAgreesBetweenInsertPaths(t *testing.T) {
 	if err := st.CreateUsageRecord(ctx, keyNameRec("a1", "同名")); err != nil {
 		t.Fatalf("single: %v", err)
 	}
-	if _, err := st.CreateUsageRecordsBatched(ctx, []*UsageRecord{keyNameRec("a2", "同名")}); err != nil {
+	if err := st.CreateUsageRecordsBatched(ctx, []*UsageRecord{keyNameRec("a2", "同名")}); err != nil {
 		t.Fatalf("batched: %v", err)
 	}
 	if a, b := keyNameOf(t, st, "a1"), keyNameOf(t, st, "a2"); a != b {

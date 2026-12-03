@@ -3,8 +3,14 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/csv"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
 
 	wireproto "github.com/cn-maul/rosetta-gateway/internal/protocol"
 )
@@ -15,7 +21,7 @@ import (
 // 会被拒绝启动。开发与测试库直接删除重建。
 // 纯新增对象和值归一化仍可通过 ensureCompatibleSchema /
 // normalizeLegacyProtocolValues 原地补齐。
-const currentSchemaVersion = 2
+const currentSchemaVersion = 3
 
 // ErrUnsupportedSchemaVersion marks a database that this build must not touch.
 var ErrUnsupportedSchemaVersion = errors.New("unsupported database schema version")
@@ -40,6 +46,10 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			return unsupportedSchemaVersion(version)
 		}
 		if err := s.initializeSchema(ctx); err != nil {
+			return err
+		}
+	} else if version == 2 {
+		if err := s.migrateV2toV3(ctx); err != nil {
 			return err
 		}
 	} else if version != currentSchemaVersion {
@@ -123,7 +133,6 @@ func (s *Store) ensureCompatibleSchema(ctx context.Context) error {
 		column string
 		decl   string
 	}{
-		{"upstream_models", "price_cache_creation", "REAL"},
 		{"usage_records", "cached_creation_tokens", "INTEGER NOT NULL DEFAULT 0"},
 		{"usage_daily_rollups", "cached_creation_tokens", "INTEGER NOT NULL DEFAULT 0"},
 		// 2026-10-23：调用历史要回答「实际是谁接的、上下游各是什么协议」。
@@ -149,12 +158,6 @@ func (s *Store) ensureCompatibleSchema(ctx context.Context) error {
 		// 0 = 不限，与 rpm/tpm 同口径。
 		{"access_keys", "daily_request_limit", "INTEGER NOT NULL DEFAULT 0"},
 		{"access_keys", "daily_token_limit", "INTEGER NOT NULL DEFAULT 0"},
-		// 2026-10-25 R3: recoverable accounting retry state. The defaults
-		// preserve existing behavior: every historical row is immediately
-		// eligible, has made no retry attempts, and has no recorded error.
-		{"usage_records", "charge_attempts", "INTEGER NOT NULL DEFAULT 0"},
-		{"usage_records", "charge_next_at", "INTEGER NOT NULL DEFAULT 0"},
-		{"usage_records", "charge_last_error", "TEXT"},
 		// 2026-10-31：调用历史要回答「这次请求实际用了几档思考强度」。
 		//
 		// 存的是**实际下发给上游**的档位（经过模型能力夹取之后），不是客户端
@@ -196,12 +199,6 @@ func (s *Store) ensureCompatibleSchema(ctx context.Context) error {
 		if err := s.ensureAdditiveColumn(ctx, col.table, col.column, col.decl); err != nil {
 			return err
 		}
-	}
-	// This index depends on charge_next_at, so it must be created after the
-	// additive-column pass above. v1.6.8 has neither the column nor the index.
-	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_usage_charge_retry
-		ON usage_records(usage_state, charge_next_at, ts)`); err != nil {
-		return fmt.Errorf("ensure usage charge retry index: %w", err)
 	}
 	// 2026-11-01 修审计 #5：归档表改成 (user_id, day) / (access_key_id, day)
 	// 复合索引。
@@ -364,6 +361,474 @@ func unsupportedSchemaVersion(found int) error {
 		ErrUnsupportedSchemaVersion, found, currentSchemaVersion)
 }
 
+// migrateV2toV3 removes the billing model from a schema-v2 database.
+//
+// The export runs outside any transaction and is strictly read-only. Every
+// dataset must be written before anything is destroyed: a failed export
+// aborts startup with the database untouched. Drops/DDL then run in a single
+// transaction with the schema version bump.
+func (s *Store) migrateV2toV3(ctx context.Context) error {
+	if s.dbPath == "" || strings.Contains(s.dbPath, ":memory:") {
+		s.logger.Info("schema v2 -> v3: skipping pre-v3 billing export for in-memory database")
+	} else {
+		dir := s.dbPath + ".pre-v3-export-" + strconv.FormatInt(time.Now().UnixMilli(), 10)
+		if err := s.exportPreV3Billing(ctx, dir); err != nil {
+			return fmt.Errorf("export pre-v3 billing data: %w", err)
+		}
+		s.logger.Info("schema v2 -> v3: exported billing data", "dir", dir)
+	}
+	if err := s.normalizeCostPendingUsage(ctx); err != nil {
+		return err
+	}
+	if err := s.dropV2BillingObjects(ctx); err != nil {
+		return err
+	}
+	s.logger.Info("schema v2 -> v3 migration complete")
+	return nil
+}
+
+// exportPreV3Billing writes the billing datasets to dir before they are
+// dropped. Missing tables/columns produce an empty file plus a log line
+// rather than an error: such a database simply has nothing to export.
+func (s *Store) exportPreV3Billing(ctx context.Context, dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("create export dir: %w", err)
+	}
+	datasets := []struct {
+		name   string
+		header []string
+		query  string
+	}{
+		{"balance_topups.csv", nil, `SELECT * FROM balance_topups`},
+		{"balance_charges.csv", nil, `SELECT * FROM balance_charges`},
+		{"balance_pending.csv", nil, `SELECT * FROM balance_pending`},
+		{"users_balance.csv",
+			[]string{"id", "balance_cents", "balance_remainder"},
+			`SELECT id, balance_cents, balance_remainder FROM users`},
+		{"upstream_model_prices.csv",
+			[]string{"id", "provider_id", "model_id", "price_input", "price_cache_hit", "price_cache_creation", "price_output"},
+			`SELECT id, provider_id, model_id, price_input, price_cache_hit, price_cache_creation, price_output FROM upstream_models`},
+		{"usage_costs.csv",
+			[]string{"id", "request_id", "user_id", "cost_total", "charge_attempts", "charge_next_at", "charge_last_error"},
+			`SELECT id, request_id, user_id, cost_total, charge_attempts, charge_next_at, charge_last_error FROM usage_records`},
+		{"usage_totals_cost.csv",
+			[]string{"cost_total"},
+			`SELECT cost_total FROM usage_totals`},
+		{"usage_daily_rollups_cost.csv",
+			[]string{"day", "provider_id", "public_model", "upstream_model", "access_key_id", "user_id", "cost_total", "cost_pending_count"},
+			`SELECT day, provider_id, public_model, upstream_model, access_key_id, user_id, cost_total, cost_pending_count FROM usage_daily_rollups`},
+	}
+	for _, ds := range datasets {
+		if err := s.exportPreV3Dataset(ctx, dir, ds.name, ds.header, ds.query); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) exportPreV3Dataset(ctx context.Context, dir, name string, header []string, query string) error {
+	path := filepath.Join(dir, name)
+	f, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", name, err)
+	}
+	defer f.Close()
+
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		s.logger.Warn("pre-v3 export: dataset unavailable, wrote empty file",
+			"file", name, "error", err)
+		return nil
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return fmt.Errorf("columns of %s: %w", name, err)
+	}
+	if len(header) == 0 {
+		header = cols
+	}
+	w := csv.NewWriter(f)
+	if err := w.Write(header); err != nil {
+		return fmt.Errorf("write header of %s: %w", name, err)
+	}
+
+	values := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range values {
+		ptrs[i] = &values[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return fmt.Errorf("scan %s: %w", name, err)
+		}
+		record := make([]string, len(values))
+		for i, v := range values {
+			switch t := v.(type) {
+			case nil:
+				record[i] = ""
+			case string:
+				record[i] = t
+			case []byte:
+				record[i] = string(t)
+			case int64:
+				record[i] = strconv.FormatInt(t, 10)
+			case float64:
+				record[i] = strconv.FormatFloat(t, 'g', -1, 64)
+			case bool:
+				record[i] = strconv.FormatBool(t)
+			default:
+				record[i] = fmt.Sprint(t)
+			}
+		}
+		if err := w.Write(record); err != nil {
+			return fmt.Errorf("write %s: %w", name, err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate %s: %w", name, err)
+	}
+	w.Flush()
+	return w.Error()
+}
+
+// normalizeCostPendingUsage folds the retired cost_pending state back into ok.
+func (s *Store) normalizeCostPendingUsage(ctx context.Context) error {
+	exists, err := storeHasColumn(ctx, s.db, "usage_records", "usage_state")
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE usage_records SET usage_state = 'ok'
+		  WHERE usage_state = 'cost_pending' AND status = 'ok'`)
+	if err != nil {
+		return fmt.Errorf("normalize cost_pending usage: %w", err)
+	}
+	if n, aerr := res.RowsAffected(); aerr == nil && n > 0 {
+		s.logger.Info("schema v2 -> v3: normalized cost_pending usage", "rows", n)
+	}
+	return nil
+}
+
+// dropV2BillingObjects removes the billing tables, columns, index and trigger.
+//
+// ALTER TABLE DROP COLUMN is attempted first. It fails when a column is still
+// referenced by an index/trigger/view; in that case the table is rebuilt from
+// its canonical v3 definition, keeping every surviving column.
+func (s *Store) dropV2BillingObjects(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin v3 migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() //nolint:errcheck // no-op after commit
+
+	// Destroy dependent objects before touching columns.
+	for _, stmt := range []string{
+		`DROP TRIGGER IF EXISTS trg_update_usage_totals_cost`,
+		`DROP TRIGGER IF EXISTS trg_update_usage_totals`,
+		`DROP INDEX IF EXISTS idx_usage_charge_retry`,
+		`DROP TABLE IF EXISTS balance_charges`,
+		`DROP TABLE IF EXISTS balance_pending`,
+		`DROP TABLE IF EXISTS balance_topups`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("drop billing object: %w", err)
+		}
+	}
+
+	drops := []struct {
+		table string
+		cols  []string
+	}{
+		{"upstream_models", []string{"price_input", "price_cache_hit", "price_cache_creation", "price_output"}},
+		{"users", []string{"balance_cents", "balance_remainder"}},
+		{"usage_records", []string{"cost_total", "charge_attempts", "charge_next_at", "charge_last_error"}},
+		{"usage_totals", []string{"cost_total"}},
+		{"usage_daily_rollups", []string{"cost_total", "cost_pending_count"}},
+	}
+	for _, spec := range drops {
+		for _, col := range spec.cols {
+			exists, err := storeHasColumn(ctx, tx, spec.table, col)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx,
+				`ALTER TABLE `+spec.table+` DROP COLUMN `+col); err != nil {
+				if rerr := rebuildTableWithoutColumns(ctx, tx, spec.table, spec.cols); rerr != nil {
+					return fmt.Errorf("drop %s.%s: %w (rebuild: %v)", spec.table, col, err, rerr)
+				}
+				break
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, usageTotalsInsertTriggerDDL); err != nil {
+		return fmt.Errorf("recreate usage totals trigger: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		fmt.Sprintf(`PRAGMA user_version = %d`, currentSchemaVersion)); err != nil {
+		return fmt.Errorf("write schema version: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit v3 migration: %w", err)
+	}
+	return nil
+}
+
+// storeHasColumn reports whether table has the named column.
+func storeHasColumn(ctx context.Context, ex execer, table, column string) (bool, error) {
+	rows, err := ex.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			ctype   string
+			notNull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return false, fmt.Errorf("scan %s columns: %w", table, err)
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// rebuildTableWithoutColumns rebuilds a table from the canonical v3 DDL while
+// keeping only the columns that are not being dropped.
+func rebuildTableWithoutColumns(ctx context.Context, tx execer, table string, dropCols []string) error {
+	existing, err := allTableColumns(ctx, tx, table)
+	if err != nil {
+		return err
+	}
+	drop := make(map[string]bool, len(dropCols))
+	for _, c := range dropCols {
+		drop[c] = true
+	}
+	var keep []string
+	for _, c := range existing {
+		if !drop[c] {
+			keep = append(keep, c)
+		}
+	}
+	if len(keep) == 0 {
+		return fmt.Errorf("refusing to rebuild %s with no columns", table)
+	}
+
+	tmp := table + "__v3new"
+	ddl, err := v3TableDDL(tmp, table)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("create %s: %w", tmp, err)
+	}
+	quoted := make([]string, len(keep))
+	for i, c := range keep {
+		quoted[i] = `"` + strings.ReplaceAll(c, `"`, `""`) + `"`
+	}
+	cols := strings.Join(quoted, ", ")
+	if _, err := tx.ExecContext(ctx,
+		fmt.Sprintf(`INSERT INTO "%s" (%s) SELECT %s FROM "%s"`, tmp, cols, cols, table)); err != nil {
+		return fmt.Errorf("copy %s: %w", table, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE "`+table+`"`); err != nil {
+		return fmt.Errorf("drop old %s: %w", table, err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`ALTER TABLE "`+tmp+`" RENAME TO "`+table+`"`); err != nil {
+		return fmt.Errorf("rename %s: %w", tmp, err)
+	}
+	return recreateTableObjects(ctx, tx, table)
+}
+
+func allTableColumns(ctx context.Context, ex execer, table string) ([]string, error) {
+	rows, err := ex.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return nil, fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			ctype   string
+			notNull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return nil, fmt.Errorf("scan %s columns: %w", table, err)
+		}
+		cols = append(cols, name)
+	}
+	return cols, rows.Err()
+}
+
+// v3TableDDL returns the canonical v3 DDL for a rebuilt table under a new name.
+func v3TableDDL(name, original string) (string, error) {
+	switch original {
+	case "upstream_models":
+		return fmt.Sprintf(`CREATE TABLE "%s" (
+			id                TEXT PRIMARY KEY,
+			provider_id       TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+			model_id          TEXT NOT NULL,
+			display_name      TEXT,
+			context_window    INTEGER,
+			max_output_tokens INTEGER,
+			supports_thinking INTEGER,
+			effort_levels     TEXT,
+			UNIQUE (provider_id, model_id)
+		)`, name), nil
+	case "users":
+		return fmt.Sprintf(`CREATE TABLE "%s" (
+			id                 TEXT PRIMARY KEY,
+			username           TEXT NOT NULL COLLATE NOCASE UNIQUE,
+			display_name       TEXT,
+			password_hash      TEXT NOT NULL,
+			role               TEXT NOT NULL DEFAULT 'user',
+			status             TEXT NOT NULL DEFAULT 'active',
+			quota_tokens       INTEGER NOT NULL DEFAULT 0,
+			reserved_tokens    INTEGER NOT NULL DEFAULT 0,
+			auth_version       INTEGER NOT NULL DEFAULT 1,
+			group_id           TEXT REFERENCES groups(id) ON DELETE SET NULL,
+			remark             TEXT,
+			created_at         INTEGER NOT NULL,
+			updated_at         INTEGER NOT NULL,
+			last_login_at      INTEGER NOT NULL DEFAULT 0
+		)`, name), nil
+	case "usage_records":
+		return fmt.Sprintf(`CREATE TABLE "%s" (
+			id                TEXT PRIMARY KEY,
+			ts                INTEGER NOT NULL,
+			access_key_id     TEXT NOT NULL,
+			user_id           TEXT,
+			public_model      TEXT NOT NULL,
+			provider_id       TEXT NOT NULL,
+			provider_name     TEXT,
+			upstream_model    TEXT NOT NULL,
+			ingress_protocol  TEXT NOT NULL,
+			upstream_protocol TEXT,
+			stream            INTEGER NOT NULL,
+			input_tokens      INTEGER NOT NULL DEFAULT 0,
+			output_tokens     INTEGER NOT NULL DEFAULT 0,
+			total_tokens      INTEGER NOT NULL DEFAULT 0,
+			reasoning_tokens  INTEGER NOT NULL DEFAULT 0,
+			cached_tokens     INTEGER NOT NULL DEFAULT 0,
+			cached_creation_tokens INTEGER NOT NULL DEFAULT 0,
+			usage_state       TEXT NOT NULL,
+			status            TEXT NOT NULL,
+			http_status       INTEGER NOT NULL,
+			error_code        TEXT,
+			error_detail      TEXT,
+			latency_ms        INTEGER NOT NULL,
+			ttfb_ms           INTEGER NOT NULL DEFAULT 0,
+			request_id        TEXT,
+			request_ip        TEXT,
+			effort            TEXT,
+			key_name          TEXT,
+			route_trace       TEXT
+		)`, name), nil
+	case "usage_totals":
+		return fmt.Sprintf(`CREATE TABLE "%s" (
+			id                 INTEGER PRIMARY KEY CHECK (id = 1),
+			request_count      INTEGER NOT NULL DEFAULT 0,
+			success_count      INTEGER NOT NULL DEFAULT 0,
+			error_count        INTEGER NOT NULL DEFAULT 0,
+			total_tokens       INTEGER NOT NULL DEFAULT 0,
+			first_record_at    INTEGER NOT NULL DEFAULT 0,
+			pruned_through_day TEXT NOT NULL DEFAULT ''
+		)`, name), nil
+	case "usage_daily_rollups":
+		return fmt.Sprintf(`CREATE TABLE "%s" (
+			day              TEXT NOT NULL,
+			user_id          TEXT NOT NULL DEFAULT '',
+			access_key_id    TEXT NOT NULL DEFAULT '',
+			public_model     TEXT NOT NULL DEFAULT '',
+			upstream_model   TEXT NOT NULL DEFAULT '',
+			provider_id      TEXT NOT NULL DEFAULT '',
+			ingress_protocol TEXT NOT NULL DEFAULT '',
+			stream           INTEGER NOT NULL DEFAULT 0,
+			request_count    INTEGER NOT NULL DEFAULT 0,
+			success_count    INTEGER NOT NULL DEFAULT 0,
+			error_count      INTEGER NOT NULL DEFAULT 0,
+			input_tokens     INTEGER NOT NULL DEFAULT 0,
+			output_tokens    INTEGER NOT NULL DEFAULT 0,
+			cached_tokens    INTEGER NOT NULL DEFAULT 0,
+			cached_creation_tokens INTEGER NOT NULL DEFAULT 0,
+			reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+			total_tokens     INTEGER NOT NULL DEFAULT 0,
+			ttfb_sum_ms      INTEGER NOT NULL DEFAULT 0,
+			ttfb_count       INTEGER NOT NULL DEFAULT 0,
+			ok_ttfb_sum_ms   INTEGER NOT NULL DEFAULT 0,
+			ok_ttfb_count    INTEGER NOT NULL DEFAULT 0,
+			ok_output_tokens INTEGER NOT NULL DEFAULT 0,
+			ok_latency_sum_ms INTEGER NOT NULL DEFAULT 0,
+			ok_sample_count INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (day, user_id, access_key_id, public_model, upstream_model,
+			             provider_id, ingress_protocol, stream)
+		)`, name), nil
+	}
+	return "", fmt.Errorf("no v3 rebuild DDL for table %s", original)
+}
+
+func recreateTableObjects(ctx context.Context, tx execer, table string) error {
+	var stmts []string
+	switch table {
+	case "usage_records":
+		stmts = []string{
+			`CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_records(ts)`,
+			`CREATE INDEX IF NOT EXISTS idx_usage_key_ts ON usage_records(access_key_id, ts)`,
+			`CREATE INDEX IF NOT EXISTS idx_usage_model_ts ON usage_records(public_model, ts)`,
+			`CREATE INDEX IF NOT EXISTS idx_usage_prov_ts ON usage_records(provider_id, ts)`,
+			`CREATE INDEX IF NOT EXISTS idx_usage_user_ts ON usage_records(user_id, ts)`,
+			`CREATE TRIGGER IF NOT EXISTS trg_update_used_tokens
+			 AFTER INSERT ON usage_records
+			 BEGIN
+			   UPDATE access_keys SET used_tokens = used_tokens + NEW.total_tokens
+			   WHERE id = NEW.access_key_id;
+			 END`,
+			`CREATE TRIGGER IF NOT EXISTS trg_update_user_usage_totals
+			 AFTER INSERT ON usage_records
+			 BEGIN
+			   INSERT INTO user_usage_totals (user_id, total_tokens)
+			     SELECT NEW.user_id, NEW.total_tokens WHERE NEW.user_id <> ''
+			   ON CONFLICT(user_id) DO UPDATE SET
+			     total_tokens = total_tokens + excluded.total_tokens;
+			 END`,
+		}
+	case "users":
+		stmts = []string{`CREATE INDEX IF NOT EXISTS idx_users_group ON users(group_id)`}
+	case "usage_daily_rollups":
+		stmts = []string{
+			`CREATE INDEX IF NOT EXISTS idx_rollup_day ON usage_daily_rollups(day)`,
+			`CREATE INDEX IF NOT EXISTS idx_rollup_user_day ON usage_daily_rollups(user_id, day)`,
+			`CREATE INDEX IF NOT EXISTS idx_rollup_key_day ON usage_daily_rollups(access_key_id, day)`,
+		}
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("recreate objects on %s: %w", table, err)
+		}
+	}
+	return nil
+}
+
 func (s *Store) initializeSchema(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -399,10 +864,9 @@ const usageTotalsInsertTriggerDDL = `CREATE TRIGGER trg_update_usage_totals
    UPDATE usage_totals SET
      request_count    = request_count + 1,
      success_count    = success_count + CASE WHEN NEW.status = 'ok' THEN 1 ELSE 0 END,
-     error_count      = error_count + CASE WHEN NEW.status NOT IN ('ok', 'canceled') THEN 1 ELSE 0 END,
-     total_tokens     = total_tokens + NEW.total_tokens,
-     cost_total       = cost_total + NEW.cost_total,
-     first_record_at  = CASE WHEN first_record_at = 0 THEN NEW.ts
+	 error_count      = error_count + CASE WHEN NEW.status NOT IN ('ok', 'canceled') THEN 1 ELSE 0 END,
+	     total_tokens     = total_tokens + NEW.total_tokens,
+	     first_record_at  = CASE WHEN first_record_at = 0 THEN NEW.ts
                              ELSE MIN(first_record_at, NEW.ts) END
    WHERE id = 1;
  END`
@@ -447,10 +911,6 @@ var canonicalSchemaStatements = []string{
 		max_output_tokens INTEGER,
 		supports_thinking INTEGER,
 		effort_levels     TEXT,
-		price_input       REAL,
-		price_cache_hit   REAL,
-		price_cache_creation REAL,
-		price_output      REAL,
 		UNIQUE (provider_id, model_id)
 	)`,
 	`CREATE TABLE groups (
@@ -469,8 +929,6 @@ var canonicalSchemaStatements = []string{
 		status             TEXT NOT NULL DEFAULT 'active',
 		quota_tokens       INTEGER NOT NULL DEFAULT 0,
 		reserved_tokens    INTEGER NOT NULL DEFAULT 0,
-		balance_cents      INTEGER,
-		balance_remainder  INTEGER NOT NULL DEFAULT 0,
 		auth_version       INTEGER NOT NULL DEFAULT 1,
 		group_id           TEXT REFERENCES groups(id) ON DELETE SET NULL,
 		remark             TEXT,
@@ -555,13 +1013,7 @@ var canonicalSchemaStatements = []string{
 		-- key_name 是落库当时的访问密钥名（历史事实）。密钥删掉后仍要能
 		-- 显示「当时用的是哪把」，见 ensureCompatibleSchema 的同名列说明。
 		key_name          TEXT,
-		route_trace       TEXT,
-		cost_total        REAL NOT NULL DEFAULT 0,
-		-- Accounting retry state. These columns are additive and default to
-		-- the existing "eligible now" behavior for every historical row.
-		charge_attempts   INTEGER NOT NULL DEFAULT 0,
-		charge_next_at    INTEGER NOT NULL DEFAULT 0,
-		charge_last_error TEXT
+		route_trace       TEXT
 	)`,
 	`CREATE TABLE user_usage_totals (
 		user_id      TEXT PRIMARY KEY,
@@ -573,7 +1025,6 @@ var canonicalSchemaStatements = []string{
 		success_count      INTEGER NOT NULL DEFAULT 0,
 		error_count        INTEGER NOT NULL DEFAULT 0,
 		total_tokens       INTEGER NOT NULL DEFAULT 0,
-		cost_total         REAL NOT NULL DEFAULT 0,
 		first_record_at    INTEGER NOT NULL DEFAULT 0,
 		pruned_through_day TEXT NOT NULL DEFAULT ''
 	)`,
@@ -593,20 +1044,6 @@ var canonicalSchemaStatements = []string{
 		status INTEGER NOT NULL,
 		fields TEXT
 	)`,
-	`CREATE TABLE balance_charges (
-		request_id   TEXT NOT NULL,
-		user_id      TEXT NOT NULL,
-		amount_cents INTEGER NOT NULL,
-		ts           INTEGER NOT NULL,
-		PRIMARY KEY (request_id, user_id)
-	)`,
-	`CREATE TABLE balance_pending (
-		request_id    TEXT NOT NULL,
-		user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-		amount_micros INTEGER NOT NULL,
-		ts            INTEGER NOT NULL,
-		PRIMARY KEY (request_id, user_id)
-	)`,
 	`CREATE TABLE quota_reservation_leases (
 		request_id    TEXT NOT NULL,
 		scope         TEXT NOT NULL,
@@ -618,24 +1055,11 @@ var canonicalSchemaStatements = []string{
 		created_at    INTEGER NOT NULL,
 		PRIMARY KEY (request_id, scope, target_id)
 	)`,
-	`CREATE TABLE balance_topups (
-		id                TEXT PRIMARY KEY,
-		user_id           TEXT NOT NULL,
-		delta_cents       INTEGER NOT NULL,
-		balance_after     INTEGER NOT NULL,
-		was_unlimited     INTEGER NOT NULL DEFAULT 0,
-		operator_id       TEXT NOT NULL,
-		operator_username TEXT,
-		ts                INTEGER NOT NULL,
-		remark            TEXT
-	)`,
 	`CREATE INDEX idx_usage_ts ON usage_records(ts)`,
 	`CREATE INDEX idx_usage_key_ts ON usage_records(access_key_id, ts)`,
 	`CREATE INDEX idx_usage_model_ts ON usage_records(public_model, ts)`,
 	`CREATE INDEX idx_usage_prov_ts ON usage_records(provider_id, ts)`,
 	`CREATE INDEX idx_usage_user_ts ON usage_records(user_id, ts)`,
-	`CREATE INDEX idx_usage_charge_retry
-		ON usage_records(usage_state, charge_next_at, ts)`,
 	`CREATE INDEX idx_access_keys_user ON access_keys(user_id)`,
 	`CREATE INDEX idx_users_group ON users(group_id)`,
 	`CREATE INDEX idx_route_targets_route ON route_targets(route_id, position)`,
@@ -649,9 +1073,6 @@ var canonicalSchemaStatements = []string{
 	`CREATE INDEX idx_rollup_user_day ON usage_daily_rollups(user_id, day)`,
 	`CREATE INDEX idx_rollup_key_day ON usage_daily_rollups(access_key_id, day)`,
 	`CREATE INDEX idx_audit_ts ON audit_log(ts)`,
-	`CREATE INDEX idx_balance_charges_user ON balance_charges(user_id, ts)`,
-	`CREATE INDEX idx_balance_pending_user ON balance_pending(user_id)`,
-	`CREATE INDEX idx_balance_topups_user ON balance_topups(user_id, ts)`,
 	`INSERT INTO usage_totals (id) VALUES (1)`,
 
 	`CREATE TRIGGER trg_update_used_tokens
@@ -669,12 +1090,4 @@ var canonicalSchemaStatements = []string{
 	     total_tokens = total_tokens + excluded.total_tokens;
 	 END`,
 	usageTotalsInsertTriggerDDL,
-	`CREATE TRIGGER trg_update_usage_totals_cost
-	 AFTER UPDATE OF cost_total ON usage_records
-	 WHEN OLD.cost_total <> NEW.cost_total
-	 BEGIN
-	   UPDATE usage_totals SET
-	     cost_total = cost_total + (NEW.cost_total - OLD.cost_total)
-	   WHERE id = 1;
-	 END`,
 }

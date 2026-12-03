@@ -29,7 +29,6 @@ const (
 		CASE WHEN status = '` + UsageStatusOK + `' THEN 1 ELSE 0 END AS n_ok,
 		CASE WHEN status NOT IN ('` + UsageStatusOK + `', '` + UsageStatusCanceled + `') THEN 1 ELSE 0 END AS n_err,
 		input_tokens, output_tokens, cached_tokens, cached_creation_tokens, reasoning_tokens, total_tokens,
-		cost_total,
 		CASE WHEN ttfb_ms > 0 THEN ttfb_ms ELSE 0 END AS ttfb_sum,
 		CASE WHEN ttfb_ms > 0 THEN 1 ELSE 0 END AS n_ttfb,
 		-- 近期性能的独立口径：只取成功请求。ttfb_sum/n_ttfb 还要服务
@@ -51,9 +50,6 @@ const (
 		-- （脏数据下 latency 可能小于 ttfb，减出负数会把均值带偏）。
 		CASE WHEN status = '` + UsageStatusOK + `' AND ttfb_ms > 0 AND latency_ms > ttfb_ms THEN latency_ms - ttfb_ms ELSE 0 END AS gen_ok_sum,
 		CASE WHEN status = '` + UsageStatusOK + `' AND ttfb_ms > 0 AND latency_ms > ttfb_ms THEN 1 ELSE 0 END AS n_gen_ok,
-		-- 待重算的条数（2026-10-21 修 M5）。「费用还是 0、等着被纠正」
-		-- 的记录数，归档后仍然可数 —— 剪枝不该让这个信号凭空消失。
-		CASE WHEN usage_state = '` + UsageStateCostPending + `' THEN 1 ELSE 0 END AS n_cost_pending,
 		` + dayExpr + ` AS day, ts AS bucket_ts,
 		COALESCE(user_id, '') AS user_id, access_key_id, public_model, upstream_model, provider_id`
 
@@ -65,7 +61,6 @@ const (
 		success_count AS n_ok,
 		error_count AS n_err,
 		input_tokens, output_tokens, cached_tokens, cached_creation_tokens, reasoning_tokens, total_tokens,
-		cost_total,
 		ttfb_sum_ms AS ttfb_sum,
 		ttfb_count AS n_ttfb,
 		-- 成功请求的首字累计值，对应明细的 ttfb_ok_sum / n_ttfb_ok。
@@ -85,8 +80,6 @@ const (
 		-- （ok_ttfb_sum_ms > ok_latency_sum_ms 时减出负数）。
 		CASE WHEN ok_latency_sum_ms > ok_ttfb_sum_ms THEN ok_latency_sum_ms - ok_ttfb_sum_ms ELSE 0 END AS gen_ok_sum,
 		ok_ttfb_count AS n_gen_ok,
-		-- 归档层的待重算条数（2026-10-21 修 M5）。
-		cost_pending_count AS n_cost_pending,
 		day, ` + dayStartMs + ` AS bucket_ts,
 		user_id, access_key_id, public_model, upstream_model, provider_id`
 
