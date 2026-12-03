@@ -32,10 +32,9 @@ func TestStats_LifetimeIsServedToAdmin(t *testing.T) {
 	var resp struct {
 		TotalRequests int64 `json:"total_requests"`
 		Lifetime      *struct {
-			RequestCount int64   `json:"request_count"`
-			TotalTokens  int64   `json:"total_tokens"`
-			CostTotal    float64 `json:"cost_total"`
-		} `json:"lifetime"`
+				RequestCount int64 `json:"request_count"`
+				TotalTokens  int64 `json:"total_tokens"`
+			} `json:"lifetime"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v body=%s", err, rec.Body.String())

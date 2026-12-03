@@ -40,16 +40,6 @@ type modelRequest struct {
 	ContextWindow   *int    `json:"context_window"`
 	MaxOutputTokens *int    `json:"max_output_tokens"`
 
-	// 单价（元 / 百万 tokens），0 = 不计费。PATCH 语义同样是 nil = 保持原值、
-	// 0 = 显式清空。price_input 是缓存未命中的输入价，price_cache_hit 是缓存
-	// 命中的输入价，price_output 是输出价。
-	PriceInput    *float64 `json:"price_input"`
-	PriceCacheHit *float64 `json:"price_cache_hit"`
-	// PriceCacheCreation 是缓存写入（Anthropic cache_creation）的输入价。
-	// 未配置（0）时按 price_input 计费，与修复前行为一致。
-	PriceCacheCreation *float64 `json:"price_cache_creation"`
-	PriceOutput        *float64 `json:"price_output"`
-
 	// EffortLevels 是该模型支持的思考挡位（空串 = 清除，回到「未配置」）。
 	//
 	// 用逗号分隔的字符串而不是数组：这份配置天然要照着模型文档手工抄，
@@ -186,10 +176,6 @@ type modelResponse struct {
 	DisplayName        string  `json:"display_name"`
 	ContextWindow      int     `json:"context_window"`
 	MaxOutputTokens    int     `json:"max_output_tokens"`
-	PriceInput         float64 `json:"price_input"`
-	PriceCacheHit      float64 `json:"price_cache_hit"`
-	PriceCacheCreation float64 `json:"price_cache_creation"`
-	PriceOutput        float64 `json:"price_output"`
 	TokensPerSec       float64 `json:"tokens_per_sec,omitempty"`
 	TtfbMs             float64 `json:"ttfb_ms,omitempty"`
 	SuccessRate        float64 `json:"success_rate"`
@@ -333,26 +319,13 @@ func (h *ModelHandler) Create(w http.ResponseWriter, r *http.Request, providerID
 		return
 	}
 
-	priceIn := derefFloat(req.PriceInput)
-	priceHit := derefFloat(req.PriceCacheHit)
-	priceCreate := derefFloat(req.PriceCacheCreation)
-	priceOut := derefFloat(req.PriceOutput)
-	if priceIn < 0 || priceHit < 0 || priceCreate < 0 || priceOut < 0 {
-		writeError(w, http.StatusBadRequest, "price cannot be negative")
-		return
-	}
-
 	m := &store.UpstreamModel{
-		ID:                 generateID(),
-		ProviderID:         providerID,
-		ModelID:            modelID,
-		DisplayName:        strings.TrimSpace(derefStr(req.DisplayName)),
-		ContextWindow:      ctxWindow,
-		MaxOutputTokens:    maxOut,
-		PriceInput:         priceIn,
-		PriceCacheHit:      priceHit,
-		PriceCacheCreation: priceCreate,
-		PriceOutput:        priceOut,
+		ID:              generateID(),
+		ProviderID:      providerID,
+		ModelID:         modelID,
+		DisplayName:     strings.TrimSpace(derefStr(req.DisplayName)),
+		ContextWindow:   ctxWindow,
+		MaxOutputTokens: maxOut,
 	}
 	// 挡位：nil = 不设置（与 PATCH 的 nil 语义一致）。单条创建多用于「导入时
 	// 顺手补一条」，管理员此刻往往没有档位信息，所以只在显式传了才校验。
@@ -452,27 +425,6 @@ func (h *ModelHandler) Update(w http.ResponseWriter, r *http.Request, id string)
 		}
 		existing.MaxOutputTokens = *req.MaxOutputTokens
 	}
-	// 单价：nil = 不改，0 = 清空（不计费），负数非法。
-	for _, p := range []struct {
-		name string
-		req  *float64
-		dst  *float64
-	}{
-		{"price_input", req.PriceInput, &existing.PriceInput},
-		{"price_cache_hit", req.PriceCacheHit, &existing.PriceCacheHit},
-		{"price_cache_creation", req.PriceCacheCreation, &existing.PriceCacheCreation},
-		{"price_output", req.PriceOutput, &existing.PriceOutput},
-	} {
-		if p.req == nil {
-			continue
-		}
-		if *p.req < 0 {
-			writeError(w, http.StatusBadRequest, p.name+" cannot be negative")
-			return
-		}
-		*p.dst = *p.req
-	}
-
 	// 挡位：nil = 不改；空串 = 清除（回到「未配置」，数据面不再干预强度）。
 	if req.EffortLevels != nil {
 		if err := applyEffortLevels(existing, *req.EffortLevels); err != nil {
@@ -533,126 +485,6 @@ func (h *ModelHandler) Delete(w http.ResponseWriter, r *http.Request, id string)
 		"detached_from_routes": affected,
 		"detached_route_count": len(affected),
 	})
-}
-
-// batchPriceRequest 是「批量设置价格」的输入。
-//
-// 刻意**不复用 modelRequest**：modelRequest 的 *float64 nil 语义是为单条
-// PATCH 设计的（nil = 保持原值），而批量改价是「整体替换」—— 输入/命中/输出
-// 三档必须同时显式给出，不存在「只改其中一档」的批量语义。用值类型 float64
-// 让「漏传」在解码时就是 0，而不是被当成「不改」。
-//
-// 0 的含义与单条路径一致（nullIfZeroFloat：0 = 清除价格），所以「批量
-// 清除价格」就是传三个 0。前端把「设置」和「清除」做成两个独立按钮，
-// 避免用户以为填 0 是「设为免费」。
-//
-// PriceCacheCreation 是指针、且**不在整体替换的范围内**（2026-10-31）：
-// 界面上已不再暴露缓存写入价，若它跟着改成值类型，前端每次批量改价都会
-// 把它清成 0 —— 那是静默的数据丢失。nil = 保持原值（与单条 PATCH 同约定）。
-type batchPriceRequest struct {
-	ModelIDs           []string `json:"model_ids"`
-	PriceInput         float64  `json:"price_input"`
-	PriceCacheHit      float64  `json:"price_cache_hit"`
-	PriceCacheCreation *float64 `json:"price_cache_creation"`
-	PriceOutput        float64  `json:"price_output"`
-}
-
-// BatchUpdatePrices 把同一组价格批量写到多个模型。
-//
-// 语义是**整体替换**：输入/命中/输出三档同时覆盖（缓存写入价是可选的
-// 第四档，不带就保持原值，见 batchPriceRequest 的注释）。校验与单条路径
-// 同口径（非负），但多一条「id 必须全部存在」—— 传了 10 个 id 只更新
-// 8 个，说明有 2 个写错了。静默跳过会让运维以为全改好了、实则漏了 2 个，
-// 那正是本功能要消灭的「配了但没生效」类故障。所以这里照实报错并列出
-// 缺失的 id。
-func (h *ModelHandler) BatchUpdatePrices(w http.ResponseWriter, r *http.Request) {
-	var req batchPriceRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		if decodeFailed(err) {
-			return
-		}
-		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-		return
-	}
-
-	// 去重 + 去空：前端多选可能带重复 id，重复的 WHERE id IN 无害但会
-	// 让「更新行数」对不上 ids 长度，干扰下面的缺失校验。
-	seen := make(map[string]bool, len(req.ModelIDs))
-	ids := make([]string, 0, len(req.ModelIDs))
-	for _, id := range req.ModelIDs {
-		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		ids = append(ids, id)
-	}
-	if len(ids) == 0 {
-		writeError(w, http.StatusBadRequest, "model_ids 不能为空")
-		return
-	}
-	if len(ids) > 500 {
-		writeError(w, http.StatusBadRequest, "一次最多批量设置 500 个模型的价格")
-		return
-	}
-	for _, p := range []struct {
-		name string
-		val  *float64
-	}{
-		{"price_input", &req.PriceInput},
-		{"price_cache_hit", &req.PriceCacheHit},
-		{"price_cache_creation", req.PriceCacheCreation},
-		{"price_output", &req.PriceOutput},
-	} {
-		if p.val == nil {
-			continue
-		}
-		if *p.val < 0 {
-			writeError(w, http.StatusBadRequest, p.name+" cannot be negative")
-			return
-		}
-	}
-
-	// 先校验全部 id 存在，再执行 UPDATE —— 顺序不可换。
-	//
-	// 若先 UPDATE 再查缺失，部分失败的请求会把「存在的那些」也写进去，
-	// 而调用方收到 404 以为什么都没发生。批量改价是「要么全进、要么全不进」
-	// 的语义（与 ImportUpstreamModels 同理由），校验必须在写之前完成。
-	missing := make([]string, 0)
-	for _, id := range ids {
-		m, err := h.store.GetUpstreamModel(r.Context(), id)
-		if err != nil {
-			writeServerError(w, "verify model", err)
-			return
-		}
-		if m == nil {
-			missing = append(missing, id)
-		}
-	}
-	if len(missing) > 0 {
-		writeError(w, http.StatusNotFound,
-			fmt.Sprintf("部分模型不存在，价格未写入：%s", strings.Join(missing, ", ")))
-		return
-	}
-
-	updated, err := h.store.BatchUpdateModelPrices(r.Context(), ids, req.PriceInput, req.PriceCacheHit, req.PriceCacheCreation, req.PriceOutput)
-	if err != nil {
-		writeServerError(w, "batch update model prices", err)
-		return
-	}
-
-	resp := map[string]any{
-		"updated":         updated,
-		"price_input":     req.PriceInput,
-		"price_cache_hit": req.PriceCacheHit,
-		"price_output":    req.PriceOutput,
-	}
-	// 回显这次写进去的价格，让运维确认「我填的就是落库的」。缓存写入价只在
-	// 请求带了才回显 —— 没带就是「没动」，把原值报成「刚写入的」是撒谎。
-	if req.PriceCacheCreation != nil {
-		resp["price_cache_creation"] = *req.PriceCacheCreation
-	}
-	writeJSON(w, http.StatusOK, resp)
 }
 
 // modelTestResponse 是单模型可用性探测的响应体。
@@ -894,33 +726,6 @@ type modelImportItem struct {
 	ThinkingDialect string `json:"thinking_dialect"`
 	// CanDisableThinking 是实测纠正值；nil = 按厂商文档表。
 	CanDisableThinking *bool `json:"can_disable_thinking,omitempty"`
-
-	// 价格三档（2026-10-31）只在「手动添加模型」这一档用得上：探测导入时
-	// 上游 /models 从不报价格，而手工添加的管理员已经在表单里把价填好了，
-	// 没有理由再逼他「先导入、再去列表里逐条补价」。
-	//
-	// 三档都是「有值才写」：nil 与 0 都等于「不填」（0 与 NULL 同义＝未配置
-	// 价格，见 nullIfZeroFloat 的约定）。缓存写入价刻意不在这里 —— 界面上
-	// 已经不再暴露它，计费侧未配置时按输入价计，不需要人工填。
-	PriceInput    *float64 `json:"price_input"`
-	PriceCacheHit *float64 `json:"price_cache_hit"`
-	PriceOutput   *float64 `json:"price_output"`
-}
-
-// importPrices 把手工填的单价落进待导入的模型。
-//
-// 只写 >0 的三档：填 0 或留空都表示「这个模型不配价」，保持价格列为 NULL，
-// 而不是落成字面 0 元（0 元会被读成「确认免费」，与「未配置」是两件事）。
-func importPrices(m *store.UpstreamModel, it modelImportItem) {
-	if it.PriceInput != nil && *it.PriceInput > 0 {
-		m.PriceInput = *it.PriceInput
-	}
-	if it.PriceCacheHit != nil && *it.PriceCacheHit > 0 {
-		m.PriceCacheHit = *it.PriceCacheHit
-	}
-	if it.PriceOutput != nil && *it.PriceOutput > 0 {
-		m.PriceOutput = *it.PriceOutput
-	}
 }
 
 // ImportModels 批量 upsert 模型（按 provider_id+model_id 幂等），一次写入避免逐条 reload。
@@ -968,7 +773,6 @@ func (h *ModelHandler) ImportModels(w http.ResponseWriter, r *http.Request, prov
 			MaxOutputTokens: maxOut,
 		})
 		importThinking(models[len(models)-1], it)
-		importPrices(models[len(models)-1], it)
 	}
 
 	if err := h.store.ImportUpstreamModels(r.Context(), models); err != nil {
@@ -1039,13 +843,7 @@ func toModelResponse(m store.UpstreamModel) modelResponse {
 		ModelID:         m.ModelID,
 		DisplayName:     m.DisplayName,
 		ContextWindow:   m.ContextWindow,
-		MaxOutputTokens: m.MaxOutputTokens,
-		PriceInput:      m.PriceInput,
-		PriceCacheHit:   m.PriceCacheHit,
-		// PriceCacheCreation 之前声明了却没赋值，回给前端恒为 0：界面上一度
-		// 显示「缓存写入 0」而库里其实有价。2026-10-31 补上。
-		PriceCacheCreation:  m.PriceCacheCreation,
-		PriceOutput:         m.PriceOutput,
+		MaxOutputTokens:     m.MaxOutputTokens,
 		EffortLevels:        levels,
 		UnknownLevels:       m.UnknownLevels,
 		SupportsThinking:    m.SupportsThinking,

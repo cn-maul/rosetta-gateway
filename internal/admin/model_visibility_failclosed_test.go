@@ -26,7 +26,7 @@ func TestModelNames_UnknownUserIsFailClosed(t *testing.T) {
 	if !got.Restricted {
 		t.Error("快照里查不到的用户必须被当成受限（restricted=true），不能当不受限")
 	}
-	if len(got.Models) != 0 || len(got.Prices) != 0 || len(got.Meta) != 0 {
-		t.Fatalf("未知用户应拿到空集，实际 models=%v prices=%v meta=%v", got.Models, got.Prices, got.Meta)
+	if len(got.Models) != 0 || len(got.Meta) != 0 {
+		t.Fatalf("未知用户应拿到空集，实际 models=%v meta=%v", got.Models, got.Meta)
 	}
 }

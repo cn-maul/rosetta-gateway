@@ -31,7 +31,7 @@ func initSnapshotWithUsers(t *testing.T, names []string, users map[string]*snaps
 	for _, n := range names {
 		ri.AddRoute(&routing.Route{
 			ID: "r-" + n, PublicName: n,
-			ProviderID: "p1", UpstreamModelID: "good/m"})
+			ProviderID: "p1", UpstreamModelID: "good/m", Enabled: true})
 	}
 	if users == nil {
 		users = map[string]*snapshot.UserSnapshot{}
@@ -457,61 +457,16 @@ func TestKeyHandler_AllowedModels(t *testing.T) {
 type modelNamesResponse struct {
 	Models     []string `json:"models"`
 	Restricted bool     `json:"restricted"`
-	// Prices 与 Models **按公开名逐位对应**（见 handler 里的说明）。
-	Prices []modelPrice `json:"prices"`
-	// Meta 同样逐位对应，且**长度必须与 Models 一致** ——
+	// Meta 与 Models 逐位对应，且**长度必须与 Models 一致** ——
 	// 前端按 models[i] 取 meta[i].provider_name 做卡片副标题。
 	Meta []modelMeta `json:"meta"`
 }
 
-// initPricedRouteSnapshot 装一份带单价的快照，供 prices 断言用。
+// meta 必须与 models **逐位对齐**，且指向的是**同一个**首选目标。
 //
-// 单价挂在 upstream model 上（upstream_models 表就是按 provider+model 存
-// price_* 的），路由的公开名指向它 —— 这正是 priceForModel 走的 Resolve
-// 路径。用真实结构而非 mock，是为了顺带钉住「界面显示的价格」与
-// 「数据面解析公开名时取到的价格」同源这件事。
-func initPricedRouteSnapshot(t *testing.T, names map[string][3]float64, users map[string]*snapshot.UserSnapshot) {
-	t.Helper()
-	ri := routing.NewRouteIndex()
-	ri.AddProvider(&routing.ProviderRef{ID: "p1", Slug: "good", Protocol: "chat", Enabled: true})
-	// 每个公开名对应一个独立的上游模型，价格各不相同。
-	i := 0
-	for n, p := range names {
-		i++
-		modelID := "m" + string(rune('0'+i))
-		ri.AddUpstreamModel(&routing.UpstreamModel{
-			ID: "up/" + modelID, ProviderID: "p1", ModelID: modelID, PriceInput: p[0], PriceCacheHit: p[1], PriceOutput: p[2],
-		})
-		ri.AddRoute(&routing.Route{
-			ID: "r-" + n, PublicName: n,
-			ProviderID: "p1", UpstreamModelID: "up/" + modelID,
-			Enabled: true,
-		})
-	}
-	if users == nil {
-		users = map[string]*snapshot.UserSnapshot{}
-	}
-	snapshot.Init(&snapshot.Snapshot{
-		Routes: ri, Providers: map[string]*snapshot.ProviderSnapshot{},
-		KeysByHash: map[string]*snapshot.KeySnapshot{},
-		UsersByID:  users,
-	})
-	t.Cleanup(func() { snapshot.Init(&snapshot.Snapshot{}) })
-}
-
-// meta 必须与 models **逐位对齐**，且指向的是**同一个**首选目标 ——
-// 这是「卡片上价格与供应商属于同一个模型」这件事的唯一保证。
-//
-// 两条各自会静默出错：
-//   - 长度不齐 → 前端按下标取到别人的供应商标；
-//   - 只排 prices 不排 meta → meta 留在 ListRoutes 的 map 遍历顺序上，
-//     每次刷新卡片上的供应商名都可能换人（且不报错）。
+// 长度不齐时前端按下标取到别人的供应商标。
 func TestModelNames_MetaAlignsWithModelsAndPointsAtSameUpstream(t *testing.T) {
-	initPricedRouteSnapshot(t, map[string][3]float64{
-		"alpha": {1.5, 0.15, 6},
-		"beta":  {2, 0.2, 8},
-		"gamma": {3, 0.3, 12},
-	}, nil)
+	initRouteSnapshot(t, "alpha", "beta", "gamma")
 	h := NewGroupHandler(newScopeStore(t))
 
 	got := fetchModelNames(t, h, asAdmin(httptest.NewRequest(http.MethodGet, "/admin/api/model-names", nil)))
@@ -535,11 +490,7 @@ func TestModelNames_MetaAlignsWithModelsAndPointsAtSameUpstream(t *testing.T) {
 // 若 meta 比 models 长，收窄用户会拿到组外模型的上游 id；而探测端点虽然
 // 会再收窄一次，但那时 id 已经泄露给了浏览器端。
 func TestModelNames_MetaScopedWithRestrictedUser(t *testing.T) {
-	initPricedRouteSnapshot(t, map[string][3]float64{
-		"flash": {0.2, 0.02, 0.8},
-		"pro":   {2, 0.2, 8},
-		"opus":  {15, 1.5, 75},
-	}, map[string]*snapshot.UserSnapshot{
+	initSnapshotWithUsers(t, []string{"flash", "pro", "opus"}, map[string]*snapshot.UserSnapshot{
 		"u1": snapUser("u1", "g1", snapshot.AllowOnly([]string{"flash", "pro"})),
 	})
 	h := NewGroupHandler(newScopeStore(t))
@@ -557,9 +508,7 @@ func TestModelNames_MetaScopedWithRestrictedUser(t *testing.T) {
 		}
 	}
 	// 交集为空 → meta 也必须是空数组，绝不能退回全集。
-	initPricedRouteSnapshot(t, map[string][3]float64{
-		"flash": {0.2, 0.02, 0.8},
-	}, map[string]*snapshot.UserSnapshot{
+	initSnapshotWithUsers(t, []string{"flash"}, map[string]*snapshot.UserSnapshot{
 		"u3": snapUser("u3", "g1", snapshot.AllowOnly([]string{"nonexistent"})),
 	})
 	h2 := NewGroupHandler(newScopeStore(t))
@@ -570,17 +519,12 @@ func TestModelNames_MetaScopedWithRestrictedUser(t *testing.T) {
 	}
 }
 
-// ---- prices 的向后兼容契约 ----
+// ---- models 的向后兼容契约 ----
 //
-// Models.vue 要显示单价，而 Keys.vue 的 ModelPicker / Groups.vue 都按
-// string[] 用同一个端点。三者共用一个响应体的前提是：**models 仍是
-// string[]**，价格只能以平行的方式加进去。改成对象数组会同时打破那两个
-// 调用点，所以这里钉住「models 保持 string[] 且长度不变」。
+// Keys.vue 的 ModelPicker / Groups.vue 都按 string[] 用这个端点，
+// 这里钉住「models 保持 string[] 且长度不变」。
 func TestModelNames_KeepsModelsAsStringArrayForExistingCallers(t *testing.T) {
-	initPricedRouteSnapshot(t, map[string][3]float64{
-		"alpha": {1.5, 0.15, 6},
-		"beta":  {2, 0.2, 8},
-	}, nil)
+	initRouteSnapshot(t, "alpha", "beta")
 	h := NewGroupHandler(newScopeStore(t))
 
 	got := fetchModelNames(t, h, asAdmin(httptest.NewRequest(http.MethodGet, "/admin/api/model-names", nil)))
@@ -593,83 +537,6 @@ func TestModelNames_KeepsModelsAsStringArrayForExistingCallers(t *testing.T) {
 	}
 	if len(got.Models) != 2 {
 		t.Fatalf("models = %v, want 2 entries", got.Models)
-	}
-	// prices 必须与之逐位对齐，否则前端按下标取价会张冠李戴。
-	if len(got.Prices) != len(got.Models) {
-		t.Fatalf("len(prices) = %d, want %d (parallel arrays must align)", len(got.Prices), len(got.Models))
-	}
-	for i, m := range got.Models {
-		if got.Prices[i].Name != m {
-			t.Errorf("prices[%d].name = %q, want %q（平行数组必须逐位对应）", i, got.Prices[i].Name, m)
-		}
-	}
-}
-
-// 价格取自公开名解析出的上游模型，且 restricted 收窄时价格也一起收窄。
-func TestModelNames_CarriesPricesAndScopesThem(t *testing.T) {
-	initPricedRouteSnapshot(t, map[string][3]float64{
-		"flash": {0.2, 0.02, 0.8},
-		"pro":   {2, 0.2, 8},
-		"opus":  {15, 1.5, 75},
-	}, map[string]*snapshot.UserSnapshot{
-		"u1": snapUser("u1", "g1", snapshot.AllowOnly([]string{"flash", "pro"})),
-	})
-	h := NewGroupHandler(newScopeStore(t))
-
-	// 管理员拿全集与全集价格。
-	all := fetchModelNames(t, h, asAdmin(httptest.NewRequest(http.MethodGet, "/admin/api/model-names", nil)))
-	if len(all.Models) != 3 || len(all.Prices) != 3 {
-		t.Fatalf("admin got %d models / %d prices, want 3 / 3", len(all.Models), len(all.Prices))
-	}
-	priceBy := func(r modelNamesResponse, name string) modelPrice {
-		for _, p := range r.Prices {
-			if p.Name == name {
-				return p
-			}
-		}
-		return modelPrice{}
-	}
-	if p := priceBy(all, "flash"); p.PriceInput != 0.2 || p.PriceCacheHit != 0.02 || p.PriceOutput != 0.8 {
-		t.Errorf("flash price = %+v, want input .2 / hit .02 / output .8", p)
-	}
-	// 未配价的模型给全 0，前端据此显示「未配置」而不是「0.00」（会被读成免费）。
-	initPricedRouteSnapshot(t, map[string][3]float64{"unpriced": {0, 0, 0}}, nil)
-	h2 := NewGroupHandler(newScopeStore(t))
-	p2 := priceBy(fetchModelNames(t, h2, asAdmin(httptest.NewRequest(http.MethodGet, "/admin/api/model-names", nil))), "unpriced")
-	if p2.PriceInput != 0 || p2.PriceOutput != 0 || p2.PriceCacheHit != 0 {
-		t.Errorf("unpriced model price = %+v, want all-zero（0 必须表示「未配置」而不是「免费」）", p2)
-	}
-
-	// 普通用户：models 与 prices **一起**收窄，且长度仍然对齐。
-	initPricedRouteSnapshot(t, map[string][3]float64{
-		"flash": {0.2, 0.02, 0.8},
-		"pro":   {2, 0.2, 8},
-		"opus":  {15, 1.5, 75},
-	}, map[string]*snapshot.UserSnapshot{
-		"u1": snapUser("u1", "g1", snapshot.AllowOnly([]string{"flash", "pro"})),
-	})
-	h3 := NewGroupHandler(newScopeStore(t))
-	scoped := fetchModelNames(t, h3, asUser(httptest.NewRequest(http.MethodGet, "/admin/api/model-names", nil), "u1"))
-	if len(scoped.Models) != 2 || len(scoped.Prices) != 2 {
-		t.Fatalf("scoped: %d models / %d prices, want 2 / 2（收窄价格漏了会让前端按下标取到别人的价）",
-			len(scoped.Models), len(scoped.Prices))
-	}
-	for i, m := range scoped.Models {
-		if scoped.Prices[i].Name != m {
-			t.Errorf("scoped prices[%d].name = %q, want %q", i, scoped.Prices[i].Name, m)
-		}
-	}
-	// 交集为空 → prices 也必须是空数组，绝不能退回全集（那等于静默放宽）。
-	initPricedRouteSnapshot(t, map[string][3]float64{
-		"flash": {0.2, 0.02, 0.8},
-	}, map[string]*snapshot.UserSnapshot{
-		"u3": snapUser("u3", "g1", snapshot.AllowOnly([]string{"nonexistent"})),
-	})
-	h4 := NewGroupHandler(newScopeStore(t))
-	none := fetchModelNames(t, h4, asUser(httptest.NewRequest(http.MethodGet, "/admin/api/model-names", nil), "u3"))
-	if len(none.Models) != 0 || len(none.Prices) != 0 {
-		t.Errorf("empty intersection: %d models / %d prices, want 0 / 0",
-			len(none.Models), len(none.Prices))
 	}
 }
 

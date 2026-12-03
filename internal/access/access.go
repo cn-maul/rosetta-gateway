@@ -69,11 +69,6 @@ var userAccessibleRoutes = map[string]bool{
 	"GET /admin/api/me":           true,
 	"POST /admin/api/me/password": true,
 
-	// 充值流水：普通用户**要能看自己的**充值记录 —— 那正是钱包页的意义
-	// （有权知道自己什么时候被充过钱、充了多少）。作用域完全由会话身份决定，
-	// 该端点不接受任何参数指定查谁（见 admin.UserHandler.ListTopups）。
-	"GET /admin/api/topups": true,
-
 	"POST /admin/api/logout": true,
 
 	// 模型名清单：key 级白名单要能「用户自助收紧」，就得让普通用户读到

@@ -134,7 +134,7 @@ try {
     $me = Send-Probe 'GET' '/admin/api/me' $adminTok $null
     # 注意：/admin/api/me **刻意不返回 id**（它有 username/role，但没有 id）。
     # 首轮探针实测踩到了这一点：把 $me.id 当管理员 id → 空串 →
-    # B2 的 URL 变成 /users//balance（307 重定向）、B3 的 user_id 传了 null。
+    # B3 的 user_id 传了 null。
     # 所以管理员 id 必须从 /admin/api/users 里按 role 找（那里有 id）。
     $adminList = (Send-Probe 'GET' '/admin/api/users' $adminTok $null).Body | ConvertFrom-Json
     $adminRow = $adminList | Where-Object { $_.role -eq 'admin' } | Select-Object -First 1
@@ -155,15 +155,10 @@ try {
     Write-Host "  普通用户已登录`n"
 
     # =====================================================================
-    Write-Host "--- B. 管理员退出数据面：四条边界（真实进程）---" -ForegroundColor Cyan
+    Write-Host "--- B. 管理员退出数据面：三条边界（真实进程）---" -ForegroundColor Cyan
     # =====================================================================
 
     # 副作用断言一律做「前后对比」，而不是「等于某个我猜的值」。
-    #
-    # 首轮探针实测踩到了这一点：我把断言写成「管理员 balance_cents 应为 NULL」，
-    # 实际值是 0 —— ensureBootstrapAdmin 建号时没置 Unlimited，于是落的是 0
-    # 而不是 NULL。那个 0 本身无害（管理员被挡在 /v1 之外，API 层又把管理员
-    # 余额归一成「不限额」），却让一条**本该通过**的断言误报失败。
     # 正确的不变量是「被拒的操作没有改动它」，与它的具体取值无关。
     $dbFile = Join-Path $probeDir 'data\gateway.db'
     $dbdump = Join-Path $PSScriptRoot 'dbdump.exe'
@@ -177,7 +172,6 @@ try {
         foreach ($l in (Get-DbDump)) { if ($l -match '^([^=]+)=(.*)$') { $snap[$Matches[1]] = $Matches[2] } }
         return $snap
     }
-    $dbBaseline = Get-DbSnapshot
     Write-Host "  B 组动作前的库基线: $((Get-DbDump) -join '  ')"
 
     # B1. 管理员不能建 key（本脚本存在的首要理由：denyAdminKeyCreate 在 package main）
@@ -187,14 +181,6 @@ try {
     Check 'B1-status' "管理员 POST /keys → $($b1.Status) body=$($b1.Body)" ($b1.Status -eq 403)
     Check 'B1-message' "错误消息指向正确出路（含「普通用户」）" ($b1.Body -like '*普通用户*')
     Check 'B1-no-side-effect' "库里 key 数 $($keysBefore.Count) → $($keysAfter.Count)（不得多出）" ($keysAfter.Count -eq $keysBefore.Count)
-
-    # B2. 管理员不能给自己充值
-    $balBefore = (Send-Probe 'GET' '/admin/api/me' $adminTok $null).Body | ConvertFrom-Json
-    $b2 = Send-Probe 'PUT' "/admin/api/users/$adminId/balance" $adminTok '{"delta_cents":100000}'
-    $balAfter = (Send-Probe 'GET' '/admin/api/me' $adminTok $null).Body | ConvertFrom-Json
-    Check 'B2-status' "管理员给自己充值 → $($b2.Status) body=$($b2.Body)" ($b2.Status -eq 400)
-    Check 'B2-message' "错误消息说明管理员不参与计费" ($b2.Body -like '*管理员*')
-    Check 'B2-no-side-effect' "管理员余额 $($balBefore.balance_cents) → $($balAfter.balance_cents)（不得变化）" ($balAfter.balance_cents -eq $balBefore.balance_cents)
 
     # B3. 管理员不能被认领 key
     #     先让普通用户建一把 key，管理员再试图认领给自己。
@@ -260,33 +246,9 @@ try {
         Check $f[0] $detail $ok
     }
 
-    # 普通用户对**自己的**余额端点也要 403（充值只能由管理员发起）。
-    $userBal = Send-Probe 'PUT' "/admin/api/users/$userId/balance" $userTok '{"delta_cents":100}'
-    Check 'A-user-self-balance' "普通用户尝试给自己充值 → $($userBal.Status) (期望 403)" ($userBal.Status -eq 403)
-
     # bootstrap 窗口在引导完成后必须关闭（普通用户/匿名都不能再设密码）。
     $bsAgain = Send-Probe 'POST' '/admin/api/bootstrap' $null '{"password":"Hijack123!"}'
     Check 'A-bootstrap-closed' "引导完成后再 POST /bootstrap → $($bsAgain.Status) (期望 409，窗口一次性)" ($bsAgain.Status -eq 409)
-
-    # =====================================================================
-    Write-Host "`n--- C. 作用域收窄：普通用户只看得到自己（真实进程）---" -ForegroundColor Cyan
-    # =====================================================================
-    # 给两个用户各造一条充值，确认普通用户看不到别人的金额。
-    Send-Probe 'PUT' "/admin/api/users/$userId/balance" $adminTok '{"delta_cents":12345}' | Out-Null
-    $mine = Send-Probe 'GET' '/admin/api/topups?limit=50' $userTok $null
-    $mineJson = $mine.Body | ConvertFrom-Json
-    $mineIds = @($mineJson.records | ForEach-Object { $_.user_id } | Sort-Object -Unique)
-    Check 'C-topups-scoped' "普通用户 /topups 只含自己（user_ids=$($mineIds -join ','), total=$($mineJson.total)）" (($mineIds.Count -eq 1) -and ($mineIds[0] -eq $userId))
-
-    $all = Send-Probe 'GET' '/admin/api/topups?limit=50' $adminTok $null
-    $allJson = $all.Body | ConvertFrom-Json
-    Check 'C-topups-admin-all' "管理员 /topups 看到全站（total=$($allJson.total)）" ($allJson.total -ge 1)
-
-    # 越权尝试：普通用户显式指定 user_id 查询别人的流水 —— 必须被忽略。
-    $peek = Send-Probe 'GET' "/admin/api/topups?user_id=$adminId&limit=50" $userTok $null
-    $peekJson = $peek.Body | ConvertFrom-Json
-    $peekIds = @($peekJson.records | ForEach-Object { $_.user_id } | Sort-Object -Unique)
-    Check 'C-topups-userid-ignored' "普通用户传 ?user_id=管理员 时作用域仍是自己（user_ids=$($peekIds -join ',')）" (($peekIds.Count -eq 0) -or (($peekIds.Count -eq 1) -and ($peekIds[0] -eq $userId)))
 
     # =====================================================================
     Write-Host "`n--- D. 会话 ---" -ForegroundColor Cyan
@@ -309,12 +271,6 @@ try {
         Check 'E-db-no-admin-key' "归属管理员的 key = $($dump['access_keys_owned_by_admin']) 行（B1 被拒后不得落库）" ($dump['access_keys_owned_by_admin'] -eq '0')
         Check 'E-db-no-ghost-key' "被拒的 admin-self-key-probe = $($dump['access_keys_named_probe']) 行（必须 0）" ($dump['access_keys_named_probe'] -eq '0')
         Check 'E-db-user-key-kept' "普通用户的 key = $($dump['access_keys_owned_by_user']) 行（正当途径未被误伤）" ($dump['access_keys_owned_by_user'] -eq '1')
-        # 与 B 之前的基线逐值对比（而不是断言某个猜测值，见 B 组开头的说明）。
-        Check 'E-db-admin-balance-unchanged' "管理员 balance_cents = $($dump['admin_balance_cents'])（基线 $($dbBaseline['admin_balance_cents'])：B2 被拒后未变）" ($dump['admin_balance_cents'] -eq $dbBaseline['admin_balance_cents'])
-        Check 'E-db-no-admin-topup-row' "balance_topups 中属于管理员的流水 = $($dump['balance_topups_for_admin']) 行（B2 被拒后不得留痕）" ($dump['balance_topups_for_admin'] -eq '0')
-        # 普通用户那次充值**必须**留下恰好一条流水（否则「没有管理员流水」可能只是
-        # 流水表压根没在写 —— 那样 B2 的 no-side-effect 会因为错误的原因通过）。
-        Check 'E-db-topup-count' "balance_topups 共 $($dump['balance_topups_total']) 行（仅普通用户那次充值）" ($dump['balance_topups_total'] -eq '1')
     } else {
         Write-Host "  [SKIP] dbdump 构建失败：E 组的直接查库断言跳过（API 侧 no-side-effect 断言仍已执行）" -ForegroundColor Yellow
     }

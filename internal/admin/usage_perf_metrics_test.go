@@ -166,3 +166,11 @@ func TestGroupByDay_PerfMetrics(t *testing.T) {
 		t.Fatalf("分组键必须是本地日期 %s，实际 %s", wantKey, got.Key)
 	}
 }
+
+// localDayStart 返回 N 天前本地零点的毫秒时间戳（N=0 即今天）。
+func localDayStart(t *testing.T, daysBack int) int64 {
+	t.Helper()
+	now := time.Now()
+	d := time.Date(now.Year(), now.Month(), now.Day()-daysBack, 0, 0, 0, 0, now.Location())
+	return d.UnixMilli()
+}

@@ -288,11 +288,6 @@ func BuildApp(d Deps) *App {
 		{Pattern: "POST /admin/api/providers/{id}/models/import", Handler: func(w http.ResponseWriter, r *http.Request) { modelHandler.ImportModels(w, r, r.PathValue("id")) }, Public: false},
 		{Pattern: "PATCH /admin/api/models/{id}", Handler: func(w http.ResponseWriter, r *http.Request) { modelHandler.Update(w, r, r.PathValue("id")) }, Public: false},
 		{Pattern: "DELETE /admin/api/models/{id}", Handler: func(w http.ResponseWriter, r *http.Request) { modelHandler.Delete(w, r, r.PathValue("id")) }, Public: false},
-		// 批量设置价格：把同一组价格写到多个模型。POST 语义是「整体替换」，
-		// 与单条 PATCH 的 nil=不改 不同 —— 见 model_handler.go 的 batchPriceRequest。
-		// AutoReload 对 POST 自动生效（审计 + 快照重建），无需额外白名单。
-		{Pattern: "POST /admin/api/models/batch-price", Handler: modelHandler.BatchUpdatePrices, Public: false},
-
 		// 单模型可用性探测：发一次最小真实推理（max_tokens=1），证明
 		// 「这个 model_id 现在真的能推理」—— 仅凭 /models 列表无法区分
 		// 模型下架、账号无权限、名字写错。见 upstream.TestUpstreamModel。
@@ -346,21 +341,6 @@ func BuildApp(d Deps) *App {
 		{Pattern: "PATCH /admin/api/users/{id}", Handler: func(w http.ResponseWriter, r *http.Request) { userHandler.UpdateUser(w, r, r.PathValue("id")) }, Public: false},
 		{Pattern: "DELETE /admin/api/users/{id}", Handler: func(w http.ResponseWriter, r *http.Request) { userHandler.DeleteUser(w, r, r.PathValue("id")) }, Public: false},
 		{Pattern: "POST /admin/api/users/{id}/password", Handler: func(w http.ResponseWriter, r *http.Request) { userHandler.ResetPassword(w, r, r.PathValue("id")) }, Public: false},
-		// 余额充值：走 adminMux 即自动要求管理员 + 记审计（AutoReload 对
-		// PUT 走审计分支，字段名由 extractFieldNames 自动取，见 autoreload.go）。
-		// 审计记的是**字段名**（delta_cents）而非数值 —— 这是既有审计的粒度，
-		// 不在本端点内改变。余额变更不需要重建快照：预检与扣费直接读库。
-		{Pattern: "PUT /admin/api/users/{id}/balance", Handler: func(w http.ResponseWriter, r *http.Request) { userHandler.AdjustBalance(w, r, r.PathValue("id")) }, Public: false},
-		// 充值流水查询。**唯一一个**端点，作用域由会话身份决定（不接受参数指定
-		// 查谁）：普通用户只看到自己的，管理员也只看自己的那一份 —— 钱包页是
-		// 个人账本页，不存在「看全站充值」的用例。
-		//
-		// 路径 /admin/api/topups **在**普通用户白名单里（internal/access 的
-		// 「精确路由」表，2026-10-10 起前缀匹配已废弃 —— 见 access.go 顶部注释），
-		// 否则 AdminGateGuard 会要求管理员，而普通用户需要看自己的充值记录。
-		// 白名单只管「谁能进这个端点」，进来之后看谁由 handler 判
-		// （与 key_handler / usage_handler 的 callerScope 同一责任分配）。
-		{Pattern: "GET /admin/api/topups", Handler: userHandler.ListTopups, Public: false},
 		{Pattern: "POST /admin/api/me/password", Handler: userHandler.ChangePassword, Public: false},
 		// 分组与模型白名单（多用户改造 P1）。全部 admin-only ——
 		// server.AdminGateGuard 按「精确路由」查普通用户白名单

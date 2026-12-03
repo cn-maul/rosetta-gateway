@@ -305,17 +305,9 @@ func (h *GroupHandler) ModelNames(w http.ResponseWriter, r *http.Request) {
 
 	all := make([]string, 0, 32)
 	seen := make(map[string]struct{}, 32)
-	// prices 与 all **按公开名一一对应**：prices[i] 描述 all[i]。刻意用平行
-	// 数组而不是把 models 改成对象数组 —— Keys.vue 的 ModelPicker 与
-	// Groups.vue 都按 string[] 用它（v-model 的选项、Set 去重、includes
-	// 判定），改成 [{name,...}] 会同时打破这三个调用点，且它们并不需要价格。
-	// 平行数组的风险是长度必须对齐，所以它在同一个循环里构造。
-	prices := make([]modelPrice, 0, 32)
-	// meta 与 all / prices **同样逐位对应**：meta[i] 描述 all[i]。
+	// meta 与 all **逐位对应**：meta[i] 描述 all[i]。
 	//
-	// 它只带供应商显示名，供模型卡片的副标题使用；与 priceForModel
-	// 走同一条 Candidates[0] 解析路径，保证「价格」与「供应商」说的是
-	// 同一个首选目标。
+	// 它只带供应商显示名，供模型卡片的副标题使用；走 Candidates[0] 解析路径。
 	meta := make([]modelMeta, 0, 32)
 	routes := snapshot.Get().Routes
 	for _, route := range routes.ListRoutes() {
@@ -324,16 +316,12 @@ func (h *GroupHandler) ModelNames(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[route.PublicName] = struct{}{}
 		all = append(all, route.PublicName)
-		prices = append(prices, priceForModel(routes, route.PublicName))
 		meta = append(meta, metaForModel(routes, route.PublicName))
 	}
 	sort.Strings(all)
-	// 按公开名重排价格与 meta，与上面那次排序同步做。
-	//
-	// meta 必须**跟着一起排**：它与 prices 一样是按 all 的下标对齐的
-	// 平行数组，只排 prices 会让 meta 留在构造顺序上 —— 而构造顺序是
-	// ListRoutes 的 map 遍历顺序（随机），供应商名会张冠李戴。
-	sort.Slice(prices, func(i, j int) bool { return prices[i].Name < prices[j].Name })
+	// meta 必须**跟着一起排**：它是按 all 的下标对齐的平行数组，
+	// 不排会让 meta 留在构造顺序上 —— 而构造顺序是 ListRoutes 的
+	// map 遍历顺序（随机），供应商名会张冠李戴。
 	sort.Slice(meta, func(i, j int) bool { return meta[i].Name < meta[j].Name })
 
 	// 管理员不受分组白名单约束。
@@ -347,7 +335,7 @@ func (h *GroupHandler) ModelNames(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if me.IsAdmin() {
-		writeJSON(w, http.StatusOK, map[string]any{"models": all, "restricted": false, "prices": prices, "meta": meta})
+		writeJSON(w, http.StatusOK, map[string]any{"models": all, "restricted": false, "meta": meta})
 		return
 	}
 
@@ -360,24 +348,22 @@ func (h *GroupHandler) ModelNames(w http.ResponseWriter, r *http.Request) {
 		allow = u.AllowedModels
 	}
 	if allow.Unrestricted {
-		writeJSON(w, http.StatusOK, map[string]any{"models": all, "restricted": false, "prices": prices, "meta": meta})
+		writeJSON(w, http.StatusOK, map[string]any{"models": all, "restricted": false, "meta": meta})
 		return
 	}
 	// 组白名单生效：只给他组内那部分。交集为空时返回空数组而不是全集 ——
 	// 「全都看不到」和「什么都能看到」是两回事，返回全集会静默放宽。
 	filtered := make([]string, 0, len(allow.Models))
-	filteredPrices := make([]modelPrice, 0, len(allow.Models))
 	filteredMeta := make([]modelMeta, 0, len(allow.Models))
 	for i, m := range all {
 		if allow.Allows(m) {
 			filtered = append(filtered, m)
-			// prices 与 all 已按同一顺序排好，逐位取即可（见上面的构造）。
-			filteredPrices = append(filteredPrices, prices[i])
+			// meta 与 all 已按同一顺序排好，逐位取即可（见上面的构造）。
 			filteredMeta = append(filteredMeta, meta[i])
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"models": filtered, "restricted": true, "prices": filteredPrices, "meta": filteredMeta,
+		"models": filtered, "restricted": true, "meta": filteredMeta,
 	})
 }
 
@@ -390,8 +376,7 @@ func (h *GroupHandler) ModelNames(w http.ResponseWriter, r *http.Request) {
 // 供应商名取快照里的 slug 而非「人类填的 name」：见 metaForModel 的说明。
 // @ts-type ModelMeta
 type modelMeta struct {
-	// Name 是所属的公开模型名 —— 排序与对齐用的键，语义与 modelPrice.Name
-	// 相同（prices 与 meta 都靠它与 models 逐位对齐，见构造处的注释）。
+	// Name 是所属的公开模型名 —— 排序与对齐用的键，靠它与 models 逐位对齐。
 	Name string `json:"name"`
 	// ProviderName 是所属上游的显示名，仅用于给卡片加一个可读的副标题。
 	ProviderName string `json:"provider_name"`
@@ -399,8 +384,7 @@ type modelMeta struct {
 
 // metaForModel 取公开名对应的供应商名。
 //
-// 与 priceForModel **走同一条解析路径**（同一个 Resolve、同一个
-// Candidates[0]）：卡片上的价格与供应商名必须指向同一个首选目标。
+// 走 routing.RouteIndex.Resolve 的 Candidates[0]，与数据面解析公开名同源。
 func metaForModel(routes *routing.RouteIndex, name string) modelMeta {
 	out := modelMeta{Name: name}
 	res, err := routes.Resolve(name)
@@ -418,48 +402,6 @@ func metaForModel(routes *routing.RouteIndex, name string) modelMeta {
 		}
 	}
 	return out
-}
-
-// modelPrice 是某个公开模型名的三项单价（元 / 百万 tokens）。
-//
-// 语义与 routing.UpstreamModel 的三个 Price 字段逐字对应，**0 = 未配置**
-// （不是「免费」）：前端据此显示「未配置」而不是 0.00（与 Settings.vue 的
-// priceCell 同口径）。
-// @ts-type ModelPrice
-type modelPrice struct {
-	Name               string  `json:"name"`
-	PriceInput         float64 `json:"price_input"`
-	PriceOutput        float64 `json:"price_output"`
-	PriceCacheHit      float64 `json:"price_cache_hit"`
-	PriceCacheCreation float64 `json:"price_cache_creation"`
-}
-
-// priceForModel 按公开名取该模型的单价。
-//
-// 走 routing.RouteIndex.Resolve —— 与**数据面**解析公开名的同一个函数，
-// 因此「界面显示的价格」与「实际按什么价扣费」同源：Resolve 同时覆盖具名
-// 路由和 `provider/model` 直连两种形式，取的是故障转移链的**主目标**
-// （Candidates[0]）。用别的来源会出现「界面显示 A 价、按 B 价扣费」。
-//
-// 价格取的是**本快照生成时刻**的值，与快照里的 ContextWindow 等静态元数据
-// 同性质：改价要等下一次 reload 才反映，与 cost_total 按落库当时单价固化
-// 的口径同向（见 routing.UpstreamModel 的注释）。
-//
-// 解析不出来（路由被禁用、无可用目标）时返回全 0，即「未配置」。这里
-// 不用「拿 0 当免费」去掩盖问题：前端会把 0 显示成「未配置」，用户至少看得见
-// 异常，而拿一个猜出来的价格会让账目对不上。
-func priceForModel(routes *routing.RouteIndex, name string) modelPrice {
-	p := modelPrice{Name: name}
-	res, err := routes.Resolve(name)
-	if err != nil || len(res.Candidates) == 0 || res.Candidates[0].UpstreamModel == nil {
-		return p
-	}
-	m := res.Candidates[0].UpstreamModel
-	p.PriceInput = m.PriceInput
-	p.PriceOutput = m.PriceOutput
-	p.PriceCacheHit = m.PriceCacheHit
-	p.PriceCacheCreation = m.PriceCacheCreation
-	return p
 }
 
 // unknownModels 返回白名单里「当前不存在」的公开模型名。

@@ -50,28 +50,12 @@ func main() {
 		return n
 	}
 
-	// 管理员的行是否存在、余额是否为 NULL（不限额）。
-	var adminBalance sql.NullInt64
-	err = db.QueryRow(`SELECT balance_cents FROM users WHERE id = ?`, adminID).Scan(&adminBalance)
-	adminExists := true
-	if err == sql.ErrNoRows {
-		adminExists = false
-	} else if err != nil {
-		fmt.Fprintf(os.Stderr, "read admin balance: %v\n", err)
-		os.Exit(1)
-	}
-	balanceStr := "NULL"
-	if adminBalance.Valid {
-		balanceStr = fmt.Sprint(adminBalance.Int64)
-	}
+	adminExists := count(`SELECT COUNT(*) FROM users WHERE id = ?`, adminID) > 0
 
 	fmt.Printf("access_keys_total=%d\n", count(`SELECT COUNT(*) FROM access_keys`))
 	fmt.Printf("access_keys_owned_by_admin=%d\n", count(`SELECT COUNT(*) FROM access_keys WHERE user_id = ?`, adminID))
 	fmt.Printf("access_keys_named_probe=%d\n", count(`SELECT COUNT(*) FROM access_keys WHERE name = 'admin-self-key-probe'`))
 	fmt.Printf("access_keys_owned_by_user=%d\n", count(`SELECT COUNT(*) FROM access_keys WHERE user_id = ?`, userID))
 	fmt.Printf("admin_exists=%v\n", adminExists)
-	fmt.Printf("admin_balance_cents=%s\n", balanceStr)
-	fmt.Printf("balance_topups_total=%d\n", count(`SELECT COUNT(*) FROM balance_topups`))
-	fmt.Printf("balance_topups_for_admin=%d\n", count(`SELECT COUNT(*) FROM balance_topups WHERE user_id = ?`, adminID))
 	fmt.Printf("users_total=%d\n", count(`SELECT COUNT(*) FROM users`))
 }

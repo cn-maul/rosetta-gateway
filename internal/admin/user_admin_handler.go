@@ -3,7 +3,6 @@ package admin
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -45,23 +44,8 @@ type userResponse struct {
 	GroupID     string `json:"group_id"`
 	QuotaTokens int64  `json:"quota_tokens"`
 	UsedTokens  int64  `json:"used_tokens"`
-	// BalanceCents 是账户余额（**分**，人民币）。与 quota_tokens 的「0 = 不限」
-	// 刻意相反：**unlimited=true 才是不限额**，0 分是「真的一分钱都没有」，
-	// 两种状态一个放行一个 402，绝不能塌成同一个值。判定一律看 unlimited。
-	//
-	// 前端必须据此显示「不限」而不是「0.00 元」—— 后者会被读成「没钱了」，
-	// 而实际含义是「不受余额限制」。
-	BalanceCents int64 `json:"balance_cents"`
-	Unlimited    bool  `json:"balance_unlimited"`
-	// BalanceRemainder 是**不足一分**的待结算余数（微元）。
-	//
-	// 余额按分扣减，而单价可能远低于一分（实测 3 元/百万 token 时，一次
-	// 一万 token 的调用只有 5 厘），于是会有相当长一段时间里余额纹丝不动。
-	// 前端必须把它一起显示出来，否则用户看到「余额没变」会以为没扣钱 ——
-	// 而实际上钱已消费，只是还没攒够一分。语义与 balance_cents 正交。
-	BalanceRemainder int64  `json:"balance_remainder"`
-	AuthVersion      int64  `json:"auth_version"`
-	Remark           string `json:"remark,omitempty"`
+	AuthVersion int64  `json:"auth_version"`
+	Remark      string `json:"remark,omitempty"`
 	// HasPassword 为false 时前端应显示「未设置密码」并引导去设置。
 	HasPassword bool  `json:"has_password"`
 	KeyCount    int   `json:"key_count"`
@@ -72,44 +56,6 @@ type userResponse struct {
 }
 
 func toUserResponse(u *store.User, selfID string, keyCount int) userResponse {
-	// 管理员账户**没有余额语义**（2026-10-11）。
-	//
-	// 管理员不建 key、不调 API，所以它既不会产生扣费，也不该被充值 ——
-	// AdjustBalance 已经拒绝「给自己充值」。那库里那一列对 admin 行就是纯粹的
-	// 历史残留：可能是升级前充值留下的，也可能压根是 NULL。
-	//
-	// 统一在这里归一成「不限额 + 0 分 + 无余数」，而不是把真实值透出去：
-	// 透出去的话，管理员在用户列表里会看到一个自己从不消耗的数字，
-	// 让人以为「我还有钱没花」或「我欠着钱」，而这两种状态都不存在。
-	//
-	// 收在这一处而不是各 handler 里手改：toUserResponse 是**唯一**的构造点
-	// （ListUsers / AdjustBalance 共用），漏一处就会出现「列表里是 0、
-	// 充值响应里是真余额」这种同一账号两个答案的矛盾。
-	if u.Role == store.RoleAdmin {
-		return userResponse{
-			ID:          u.ID,
-			Username:    u.Username,
-			DisplayName: u.DisplayName,
-			Role:        u.Role,
-			Status:      u.Status,
-			GroupID:     u.GroupID,
-			QuotaTokens: u.QuotaTokens,
-			// 已用量是**派生值**（user_usage_totals / 实时 SUM），不是 users
-			// 表上的列。列表路径会在本函数返回后用批量查询结果覆盖它；
-			// 其余路径（新建、改资料、充值响应）不带用量，留 0。
-			UsedTokens:       0,
-			BalanceCents:     0,
-			Unlimited:        true, // 「不限额」= 不参与余额计费
-			BalanceRemainder: 0,
-			AuthVersion:      u.AuthVersion,
-			Remark:           u.Remark,
-			HasPassword:      u.PasswordHash != "",
-			KeyCount:         keyCount,
-			CreatedAt:        u.CreatedAt,
-			LastLoginAt:      u.LastLoginAt,
-			IsSelf:           u.ID == selfID,
-		}
-	}
 	return userResponse{
 		ID:          u.ID,
 		Username:    u.Username,
@@ -118,23 +64,17 @@ func toUserResponse(u *store.User, selfID string, keyCount int) userResponse {
 		Status:      u.Status,
 		GroupID:     u.GroupID,
 		QuotaTokens: u.QuotaTokens,
-		UsedTokens:  0, // 同上：由 ListUsers 的批量查询覆盖
-		// 余额直接取 store.User 的两个字段：Unlimited 是**列值为 NULL** 的
-		// 表示（见 store.User.BalanceCents），不是「数值为 0」。手写 DTO 的
-		// 好处正在这里 —— store.User 没有 json tag，漏填一个字段只会安静地
-		// 在 JSON 里少一个键，前端于是读到 undefined 而显示成「0 元」。
-		BalanceCents: u.BalanceCents,
-		Unlimited:    u.Unlimited,
-		// 余数同样是「直接取、不手写换算」：手写 DTO 的好处正在这里，
-		// 漏填只会安静地少一个键，而单位换算写错则是**数字错**。
-		BalanceRemainder: u.BalanceRemainder,
-		AuthVersion:      u.AuthVersion,
-		Remark:           u.Remark,
-		HasPassword:      u.PasswordHash != "",
-		KeyCount:         keyCount,
-		CreatedAt:        u.CreatedAt,
-		LastLoginAt:      u.LastLoginAt,
-		IsSelf:           u.ID == selfID,
+		// 已用量是**派生值**（user_usage_totals / 实时 SUM），不是 users
+		// 表上的列。列表路径会在本函数返回后用批量查询结果覆盖它；
+		// 其余路径（新建、改资料）不带用量，留 0。
+		UsedTokens:  0,
+		AuthVersion: u.AuthVersion,
+		Remark:      u.Remark,
+		HasPassword: u.PasswordHash != "",
+		KeyCount:    keyCount,
+		CreatedAt:   u.CreatedAt,
+		LastLoginAt: u.LastLoginAt,
+		IsSelf:      u.ID == selfID,
 	}
 }
 
@@ -322,16 +262,6 @@ func (h *UserHandler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		Status:       store.UserStatusActive,
 		QuotaTokens:  req.QuotaTokens,
 		Remark:       strings.TrimSpace(req.Remark),
-		// 新建用户的余额一律是**不限额**（NULL），不是 0 分。
-		//
-		// 漏掉这一行会让 Unlimited 保持 Go 零值 false，于是 balanceValue
-		// 把 0 写进库 —— 新账号一建出来就是「余额 0 分」，下一次调用立刻 402。
-		// 而不限额用户是 NULL，两者行为不一致：老账号能正常用，新建账号
-		// 全部欠费，且没有任何报错线索指向这里。
-		//
-		// 「建号时给个初始额度」是另一件事，由管理员随后调
-		// PUT /users/{id}/balance 显式做，不该由创建路径偷偷决定。
-		Unlimited: true,
 	}
 	groupID, gerr := h.resolveGroupID(r.Context(), req.GroupID)
 	if gerr != nil {
@@ -564,279 +494,6 @@ func (h *UserHandler) ResetPassword(w http.ResponseWriter, r *http.Request, id s
 		"status":  "ok",
 		"message": "密码已重置，该用户的所有既有会话已失效",
 	})
-}
-
-// ---- 余额充值 ----
-
-type adjustBalanceRequest struct {
-	// DeltaCents 是**相对增减**（分）。正数=充值，负数=扣减。
-	//
-	// 用 delta 而不是「设置绝对值」是刻意的：绝对值接口上一次误操作
-	// （比如把 5000 分打成 50 分）会直接把余额清零，而充值是**高频且
-	// 意图明确**的操作，相对调整不可能产生这种结果 —— 打错也只是多充/少充。
-	//
-	// 用指针区分「没传」与「传 0」：传 0 是合法的「调平」动作，不传则是
-	// 请求畸形，两者的处置完全不同（后者要 400，不能静默当成「调平」）。
-	DeltaCents *int64 `json:"delta_cents"`
-	// Remark 是可选备注（充值原因 / 工单号），写进充值流水供事后追溯。
-	// 不参与任何计算，纯留痕。
-	Remark string `json:"remark"`
-}
-
-// AdjustBalance 管理员给某用户充值/扣减余额。
-//
-// # 为什么是「相对调整」而不是「设置绝对值」
-//
-// 充值界面上填的是「充 100 元」，不是「把余额设成 100 元」。两者在界面上
-// 只差一个字段的语义，在事故上的差别是决定性的：绝对值接口上一次手抖
-// 就能把别人账上的钱清零，而且没有任何东西拦得住它。
-//
-// 底层的 store.AdjustBalance 用 `balance_cents = MAX(0, COALESCE(…) + ?)`
-// 在 SQL 里原子自增，天然免疫「读-改-写」的丢失更新：两个管理员并发充值
-// 都生效，不会后写者覆盖先写者。
-//
-// # 不限额用户的特殊行为（store.AdjustBalance 里有完整说明）
-//
-// COALESCE 把 NULL 当 0 起算，于是「给一个不限额用户充值 +100 元」会**把
-// 不限额切成 100 元**。这是刻意的：给不限额用户充值的意图通常正是「给他设个
-// 额度」，而静默无操作会让人以为充值失败。前端因此必须把这条后果写在
-// 充值按钮旁边（见 Users.vue）。
-//
-// 余额变更**不**需要重建快照：预检与扣费都直接读库（store.BalanceOf），
-// 不用快照。加了重建只会白白多一次全量 RebuildFromDB。
-func (h *UserHandler) AdjustBalance(w http.ResponseWriter, r *http.Request, id string) {
-	self, ok := requireAdmin(w, r)
-	if !ok {
-		return
-	}
-	// 管理员**不能给自己充值**（2026-10-11）。
-	//
-	// 管理员账户不再有余额语义：它不建 key、不调 API（见 main.go 的数据面
-	// 拦截与 key_handler.Create），于是「给自己充钱」这件事在产品上没有任何
-	// 用途 —— 充进去的钱既不会被扣，也没有界面会把它花掉。
-	//
-	// 但**必须在这里挡**，不能只靠前端不显示这个选项：
-	//  ① `requireAdmin` 已经返回了当前管理员，self 就在手边，判定是免费的；
-	//  ② 这是**权限边界**而不是界面偏好 —— 前端隐藏按钮对 curl / SDK / 旧版
-	//     前端一律无效，而 PUT /users/{id}/balance 是公开的管理端点，
-	//     一个管理员 id 完全可以自己构造出来；
-	//  ③ 更实质的理由：一旦 admin 有了余额，它就会出现在「用户」列表里 ——
-	//     那张表对所有管理员可见，于是界面上出现「给自己充值」这一格，
-	//     而那笔账没有任何对应消费，是一笔纯噪声流水。
-	//
-	// 比较用的是 **id** 而不是用户名：同名账号不可能并存（users 表
-	// username 是 COLLATE NOCASE UNIQUE），但 id 比较不依赖任何字符串口径。
-	//
-	// 空 id 的引导态合成 user（requireAdmin 对它直接放行，见其注释）
-	// 同样被这条拦下：它没有真实身份，本来也不该有余额。
-	if id == "" || self.ID == id {
-		writeError(w, http.StatusBadRequest,
-			"管理员账户不能充值：管理员不参与计费，请为普通用户账户充值")
-		return
-	}
-	var req adjustBalanceRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		if decodeFailed(err) {
-			return
-		}
-		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-		return
-	}
-	if req.DeltaCents == nil {
-		writeError(w, http.StatusBadRequest, "delta_cents 必填（单位：分，正数充值 / 负数扣减）")
-		return
-	}
-	delta := *req.DeltaCents
-	if delta == 0 {
-		// 0 是合法的「调平」，但作为一次 API 调用毫无意义，且更可能是
-		// 前端把空输入框当成了 0。明确拒绝比默默成功更容易发现 bug。
-		writeError(w, http.StatusBadRequest, "delta_cents 不能为 0")
-		return
-	}
-	// 上限保护：负 delta 大于当前余额时，SQL 侧的 MAX(0, …) 会把它夹到 0，
-	// 那是一次**部分成功**的扣减 —— 管理员以为扣了 5000 分、实际只扣到 0。
-	// 这里先读一次余额把这种情况挡在门外（读-判-写不是原子的，但这条只是
-	// 防止误操作，不是资金正确性的保证；真正的并发安全由 SQL 自增负责）。
-	cents, limited, err := h.store.BalanceOf(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "用户不存在")
-			return
-		}
-		writeServerError(w, "adjust balance: read", err)
-		return
-	}
-	if delta < 0 && limited && cents+delta < 0 {
-		writeError(w, http.StatusBadRequest,
-			"扣减金额超过当前余额（余额 "+formatCents(cents)+" 元）")
-		return
-	}
-
-	// 改余额**并记一条充值流水**。
-	//
-	// 用 AdjustBalanceWithLedger 而不是老的 AdjustBalance：后者只改余额、
-	// 不留任何痕迹，于是「谁给谁充了多少钱」事后无从查起（audit_log 只存
-	// 字段名不存值，说不出金额）。
-	//
-	// 操作者取 self（requireAdmin 的返回值，就是当前会话身份）。余额是钱，
-	// 「谁给的」必须能追溯到具体账号。流水写失败时本方法**仍返回成功**
-	// （余额确实已改，报错会诱导管理员重复充值 —— 那才是真的多充钱），
-	// 失败已由 store 层记 ERROR，见 AdjustBalanceWithLedger 的注释。
-	if _, err := h.store.AdjustBalanceWithLedger(r.Context(), id, delta,
-		self.ID, self.Username, req.Remark); err != nil {
-		writeNotFoundOrError(w, "adjust balance", "用户不存在", err)
-		return
-	}
-	// 回读一次再返回：响应里的余额必须是**调整后**的值，而 AdjustBalance
-	// 只返回 error。让前端自己减一下 delta 的话，扣减撞到 0 时界面会显示
-	// 一个负数（等于把「已夹到 0」这件事藏起来了）。
-	after, afterLimited, aerr := h.store.BalanceOf(r.Context(), id)
-	if aerr != nil {
-		writeServerError(w, "adjust balance: reread", aerr)
-		return
-	}
-	u, uerr := h.store.GetUser(r.Context(), id)
-	if uerr != nil || u == nil {
-		writeNotFoundOrError(w, "adjust balance: get user", "用户不存在", uerr)
-		return
-	}
-	keys, _ := h.store.ListAccessKeysByUser(r.Context(), id)
-	// 复用开头 requireAdmin 返回的 self，不再从 context 里取第二次 ——
-	// requireAdmin 读的就是同一个 context.UserFromContext，两处必然相等。
-	resp := toUserResponse(u, selfIDOf(self), len(keys))
-	// **以回读的值为准**，不用 UpdateUser 之前那次读到的 u.BalanceCents：
-	// 充值动作本身（AdjustBalance）可能已把一个 NULL（不限额）切成有限额，
-	// 而 u 仍是调整前读出来的旧快照。BalanceOf 的 limited 是「有限额」的
-	// **正向**说法（store 层刻意如此，避免与 u.Unlimited 并排时读反），
-	// 这里显式反转。
-	resp.Unlimited = !afterLimited
-	resp.BalanceCents = after
-	writeJSON(w, http.StatusOK, resp)
-}
-
-// formatCents 把「分」渲染成「元」的中文错误文案用串。
-//
-// 刻意不复用前端的 fmtMoney：那是展示层格式化（带千分位、小额留 4 位），
-// 而这里的数字要放进一句错误提示里，格式必须与账目口径一致（两位小数即可，
-// 因为它只用于「余额不足 500.00 元」这类说明，不参与对账）。
-func formatCents(cents int64) string {
-	return strconv.FormatInt(cents/100, 10) + "." + fmt.Sprintf("%02d", cents%100)
-}
-
-// ---- 充值流水查询 ----
-
-// 充值流水的分页口径：默认 50，上限 200。
-//
-// 默认值与前端 Wallet.vue 的 api.topups() 默认值一致（limit=50）。
-// 上限比用量的 1000 小：充值记录是**低频**事件（一个月可能只有几笔），
-// 上限开太大只是给了一个可被用来物化整表的入口。
-const (
-	defaultTopupLimit = 50
-	maxTopupLimit     = 200
-)
-
-// topupRecordOut 是单条充值流水的对外形状。
-//
-// 相对 store.Topup 只多一个 username：被充值用户的**用户名**。
-// 管理员看这一页时问的是「我给谁充了钱」，让他拿 user_id 去用户表里比对
-// 是这一页独有的额外一步 —— 而这一页恰好是唯一会出现别人账号的地方。
-// 用户名在写流水那一刻固化（与 operator_username 同一理由：账号可能被改名
-// 或删除，流水不该因主体消失而失去可读性）。
-// @ts-type TopupRecord
-type topupRecordOut struct {
-	store.Topup
-	Username string `json:"username"`
-}
-
-// @ts-type TopupPage
-type topupPageResponse struct {
-	Records []topupRecordOut `json:"records"`
-	Total   int64            `json:"total"`
-}
-
-// ListTopups 查询充值流水（**唯一一个**查询端点）。
-//
-// # 作用域由会话身份决定，不接受请求参数指定查谁
-//
-//   - 普通用户 → 只能看到自己的（自己没流水就返回空数组）；
-//   - 管理员   → 看**全站**（2026-10-10 改）。
-//
-// 管理员看全站是需求决定的：他的钱包页要回答「我给所有用户充过多少钱」，
-// 而他**不能被充值**（自充值被本 handler 拒绝），所以「按 me.ID 查」得到
-// 的一定是空列表 —— 那个视图恒为空，需求就落不了地。
-//
-// 为什么不读 ?user_id=：那等于任何普通用户传个别人的 id 就能看别人的钱。
-// 作用域只能由**服务端**根据会话身份判定（与 usage_handler.callerScope 同一原则）。
-//
-// 判空身份时返回 401 而不是空数组：拿不到身份却返回「空列表」会被前端
-// 渲染成「你没有充值记录」，把一次鉴权故障伪装成正常状态。引导态合成 user
-// （ID 为空）同理 —— 它没有真实身份，它的「充值记录」无从谈起。
-func (h *UserHandler) ListTopups(w http.ResponseWriter, r *http.Request) {
-	me := identity.UserFromContext(r.Context())
-	if me == nil || me.ID == "" {
-		writeError(w, http.StatusUnauthorized, "需要登录")
-		return
-	}
-	q := r.URL.Query()
-	limit := clampLimit(q.Get("limit"), defaultTopupLimit, maxTopupLimit)
-	// offset 也要钳制：负数在 SQLite 的 LIMIT/OFFSET 里语义不友好，
-	// 显式归零更稳（clampLimit 对 <=0 一律回落默认值 0）。
-	offset := clampLimit(q.Get("offset"), 0, 1<<31)
-
-	ctx := r.Context()
-	adminScope := me.IsAdmin()
-
-	var list []store.Topup
-	var total int64
-	var err error
-	if adminScope {
-		list, err = h.store.ListAllTopups(ctx, limit, offset)
-		if err == nil {
-			total, err = h.store.CountAllTopups(ctx)
-		}
-	} else {
-		list, err = h.store.ListTopupsByUser(ctx, me.ID, limit, offset)
-		if err == nil {
-			total, err = h.store.CountTopupsByUser(ctx, me.ID)
-		}
-	}
-	if err != nil {
-		writeServerError(w, "list topups", err)
-		return
-	}
-
-	// 补上被充值者的用户名。管理员视图是**跨用户**的，所以用户名必须
-	// 逐条查；普通用户视图恒为本人，一次就够。
-	//
-	// 为什么不一次性 JOIN users：见 CountGroupMembers 的注释 —— 全表读会把
-	// 所有用户的密码哈希扫进内存，那是一个展示字段不该付出的代价。
-	// 这里只读**当页这 limit 条**涉及的少数用户，且带缓存，避免翻页时
-	// 同一页里重复查同一个用户。
-	//
-	// 查询失败不阻断：拿不到用户名就退化成显示 id，列表仍然可读 ——
-	// 一个辅助字段缺失不该让整页查不出来。
-	nameCache := map[string]string{}
-	nameOf := func(id string) string {
-		if n, ok := nameCache[id]; ok {
-			return n
-		}
-		n := id
-		if u, gerr := h.store.GetUser(ctx, id); gerr == nil && u != nil && u.Username != "" {
-			n = u.Username
-		}
-		nameCache[id] = n
-		return n
-	}
-	if !adminScope {
-		nameCache[me.ID] = nameOf(me.ID)
-	}
-
-	out := make([]topupRecordOut, 0, len(list))
-	for _, tp := range list {
-		out = append(out, topupRecordOut{Topup: tp, Username: nameOf(tp.UserID)})
-	}
-
-	writeJSON(w, http.StatusOK, topupPageResponse{Records: out, Total: total})
 }
 
 // ---- 自助改密 ----

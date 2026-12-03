@@ -321,15 +321,6 @@ type usageHistoryEntry struct {
 	// 两者混在同一列里、不加标注，运维看到「首字 15 秒」无法判断是模型慢
 	// 还是压根没用流式。
 	Stream bool `json:"stream"`
-	// Cost 是该条用量的固化费用（元），2026-10-10 新增。
-	//
-	// 取的是 cost_total —— 落库**当时**按当时单价算好并固化的那个值，
-	// 与账单、报表同源。改价不回溯历史，这里也就不会被后续改价影响。
-	//
-	// 为什么必须显示：单价可能低到单次不足一分钱，而余额按分扣减，
-	// 于是「报表在涨、余额不动」。把每条的费用摆出来，用户才能对上账；
-	// 否则只能看到余额缓慢变化，无从判断钱花在哪。
-	Cost float64 `json:"cost"`
 	// HTTPStatus / ErrorCode / ErrorDetail 是失败三件套（2026-10-14 新增）。
 	//
 	// 为什么三个都下发：只有 status（ok/error/truncated…）回答不了
@@ -378,7 +369,7 @@ const (
 		u.input_tokens, u.output_tokens, u.total_tokens,
 		u.cached_tokens, u.cached_creation_tokens, u.reasoning_tokens,
 		u.ttfb_ms, u.latency_ms, u.status, u.stream,
-		COALESCE(u.cost_total, 0), u.http_status,
+		u.http_status,
 		COALESCE(u.error_code, ''), COALESCE(u.error_detail, ''),
 		COALESCE(u.route_trace, ''), COALESCE(u.request_id, ''),
 		COALESCE(u.request_ip, ''), COALESCE(u.effort, ''),
@@ -402,7 +393,7 @@ func scanUsageHistoryEntry(scanner usageHistoryScanner, e *usageHistoryEntry) er
 		&e.IngressProtocol, &e.UpstreamProtocol,
 		&e.KeyName, &e.KeyID, &e.InputTokens, &e.OutputTokens, &e.TotalTokens,
 		&e.CachedTokens, &e.CachedCreationTokens, &e.ReasoningTokens, &e.TTFBMs, &e.LatencyMs,
-		&e.Status, &e.Stream, &e.Cost, &e.HTTPStatus, &e.ErrorCode, &e.ErrorDetail,
+		&e.Status, &e.Stream, &e.HTTPStatus, &e.ErrorCode, &e.ErrorDetail,
 		&e.RouteTrace, &e.RequestID, &e.RequestIP, &e.Effort,
 		&e.KeyDeleted, &e.ProviderDeleted,
 		&e.UserID, &e.UserName,
@@ -567,15 +558,15 @@ func (h *UsageHandler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Export-Truncated", "1")
 	}
 	cw := csv.NewWriter(w)
-	// 列名与页面表格一一对应：导出件要能独立读懂，缺了 stream/cost/协议/
+	// 列名与页面表格一一对应：导出件要能独立读懂，缺了 stream/协议/
 	// token 细分就得回网关上看，而 CSV 的常见用途恰恰是拿出去单独分析。
 	//
 	// 新增列一律追加在末尾，原有前 14 列的下标保持不变，避免既有脚本与
 	// Excel 模板按下标取值时静默错位。前 14 列分别是：
 	// ts/public_model/upstream_model/key_name/key_id/total_tokens/ttfb_ms/
-	// latency_ms/status/stream/cost/output_tokens/tps/route_trace。
+	// latency_ms/status/stream/output_tokens/tps/route_trace。
 	_ = cw.Write([]string{"ts", "public_model", "upstream_model", "key_name", "key_id",
-		"total_tokens", "ttfb_ms", "latency_ms", "status", "stream", "cost",
+		"total_tokens", "ttfb_ms", "latency_ms", "status", "stream",
 		"output_tokens", "tps", "route_trace", "provider_id", "ingress_protocol",
 		"input_tokens", "cached_tokens", "reasoning_tokens", "request_id",
 		"http_status", "error_code", "error_detail", "cached_creation_tokens",
@@ -604,7 +595,6 @@ func (h *UsageHandler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 			csvCell(e.KeyName), csvCell(e.KeyID),
 			strconv.FormatInt(e.TotalTokens, 10), strconv.FormatInt(e.TTFBMs, 10),
 			strconv.FormatInt(e.LatencyMs, 10), e.Status, stream,
-			strconv.FormatFloat(e.Cost, 'f', -1, 64),
 			strconv.FormatInt(e.OutputTokens, 10), tps,
 			csvCell(e.RouteTrace),
 			csvCell(e.ProviderID), csvCell(e.IngressProtocol),
@@ -718,21 +708,6 @@ type usageGroupEntry struct {
 	// 前者可以忽略、后者是事故。
 	Ok  int64 `json:"ok"`
 	Err int64 `json:"err"`
-	// Cost 是固化费用合计（元），即 SUM(cost_total)。
-	//
-	// 2026-10-10 新增：钱包页的「消耗记录」改成按天列总额（逐条明细在
-	// 「调用历史」页），而 by-day 此前只给 count/tokens，前端拿不到钱。
-	//
-	// 四个维度共用这一份实现，所以 by-model / by-key / by-provider 也一并
-	// 带上了 cost。刻意**不加 if column == "day" 分支**：那会让 SELECT 列
-	// 与 Scan 的元数随维度变化，而 Scan 的顺序错位在编译期与测试期都很难
-	// 察觉（多扫/少扫一列的报错信息指向 Scan，而不是真正出错的那一行）。
-	// 多带一个字段对现有调用方是无害的（老前端不读就是忽略），
-	// 而「按天有钱、按模型没钱」这种不对称才是真正会咬人的形状。
-	//
-	// 口径与 /stats 的 cost 逐字一致：都读落库当时固化的 cost_total，
-	// 改价不回溯历史。所以「按天求和 == 总览的区间合计」在构造上就成立。
-	Cost float64 `json:"cost"`
 	// Name：按密钥分组时下发的密钥名称（JOIN access_keys）；其余维度为空。
 	Name string `json:"name,omitempty"`
 	// AvgTtfbMs 是「测到过首字的请求」的平均首字延迟；N_ttfb 是那些请求
@@ -809,7 +784,6 @@ func (h *UsageHandler) GroupByModel(w http.ResponseWriter, r *http.Request) {
 	query := `SELECT u.upstream_model AS key, ` +
 		`COALESCE(SUM(u.n), 0) AS count, ` +
 		store.UsageSumExpr("total_tokens", "u") + ` AS tokens, ` +
-		store.UsageSumExpr("cost_total", "u") + ` AS cost, ` +
 		// 成功率 / 首字 / 速度：口径与 groupBy 逐字相同（同归一化列、同分母），
 		// 两条 SQL 各自演进的话，「按上游」与「按模型」两页上的同一个数
 		// 会因为一条改了另一条没改而对不上 —— 而它们本该能互相校验。
@@ -922,8 +896,7 @@ func (h *UsageHandler) groupBy(w http.ResponseWriter, r *http.Request, column, n
 	}
 	withName := nameExpr != ""
 	query := `SELECT u.` + column + ` AS key, COALESCE(SUM(u.n), 0) AS count, ` +
-		store.UsageSumExpr("total_tokens", "u") + ` AS tokens, ` +
-		store.UsageSumExpr("cost_total", "u") + ` AS cost`
+		store.UsageSumExpr("total_tokens", "u") + ` AS tokens`
 	// 成功率与速度：分子分母都走归一化列，明细与归档两支自动同口径。
 	//
 	// 速度必须**只算 status='ok' 的请求**，这一点比看上去重要：
@@ -1050,17 +1023,17 @@ func scanGroupEntries(rows *sql.Rows, withName bool) ([]usageGroupEntry, error) 
 		var key, name string
 		var err error
 		// 扫描顺序必须与 groupBy / GroupByModel 里 SELECT 的列顺序**逐字对应**：
-		// key, count, tokens, cost, ok, err, avg_ttfb_ms, n_ttfb, tps,
+		// key, count, tokens, ok, err, avg_ttfb_ms, n_ttfb, tps,
 		// cached_tokens, cache_hit_rate, avg_gen_ms, n_gen[, name]。
 		// 加列时漏改这里的表现是 Scan 报「期望 N 列、实际 M 列」—— 报错点
 		// 在 Scan，读代码的人会先查 Scan 本身，而不是想到「上面那条 SELECT
 		// 加了一列」。name 恒在最后，因为它只由 withName 决定位置。
 		if withName {
-			err = rows.Scan(&key, &e.Count, &e.Tokens, &e.Cost,
+			err = rows.Scan(&key, &e.Count, &e.Tokens,
 				&e.Ok, &e.Err, &e.AvgTtfbMs, &e.NTtfb, &e.Tps,
 				&e.CachedTokens, &e.CacheHitRate, &e.AvgGenMs, &e.NGen, &name)
 		} else {
-			err = rows.Scan(&key, &e.Count, &e.Tokens, &e.Cost,
+			err = rows.Scan(&key, &e.Count, &e.Tokens,
 				&e.Ok, &e.Err, &e.AvgTtfbMs, &e.NTtfb, &e.Tps,
 				&e.CachedTokens, &e.CacheHitRate, &e.AvgGenMs, &e.NGen)
 		}

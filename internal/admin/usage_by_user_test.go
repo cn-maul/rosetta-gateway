@@ -4,9 +4,9 @@ package admin
 //
 // 本文件要钉住四件事，逐条对应下面四个用例：
 //   1. **普通用户 403**（最重要的一条）；
-//   2. 每用户金额正确、JOIN 出用户名；
-//   3. 按金额降序、同额时 user_id 兜底；
-//   4. 用户已删除时退化显示（用户名空、user_id 仍在、金额不丢）。
+//   2. 每用户 token 正确、JOIN 出用户名；
+//   3. 按 token 降序、同额时 user_id 兜底；
+//   4. 用户已删除时退化显示（用户名空、user_id 仍在、用量不丢）。
 //
 // # 为什么第 1 条最重要
 //
@@ -34,9 +34,7 @@ import (
 	"github.com/cn-maul/rosetta-gateway/internal/store"
 )
 
-// seedByUser 造一个用户 + 一条用量，费用由 input token 数决定。
-//
-// 单价是 1 元 / 百万 token（见 newByUserStore），所以 tokens/1e6 就是元。
+// seedByUser 造一个用户 + 一条用量。
 func seedByUser(t *testing.T, st *store.Store, userID string, ts int64, tokens int64) {
 	t.Helper()
 	ctx := t.Context()
@@ -57,20 +55,10 @@ func seedByUser(t *testing.T, st *store.Store, userID string, ts int64, tokens i
 	}
 }
 
-// newByUserStore 造一个带 p1 + 单价 1 元/百万 token 模型的库。
-//
-// 复用 admin 包已有的 newTestStore（它已经建好 p1/p2 与两个模型），
-// 只补一条带价的上游模型。价格必须配上：不配价时 cost_total 恒为 0，
-// 「金额正确」的断言会退化成 0 == 0（假通过）。
+// newByUserStore 复用 admin 包已有的 newTestStore（它已经建好 p1/p2 与两个模型）。
 func newByUserStore(t *testing.T) *store.Store {
 	t.Helper()
-	st := newTestStore(t)
-	if err := st.CreateUpstreamModel(t.Context(), &store.UpstreamModel{
-		ID: "priced", ProviderID: "p1", ModelID: "priced", PriceInput: 1.0,
-	}); err != nil {
-		t.Fatalf("seed priced model: %v", err)
-	}
-	return st
+	return newTestStore(t)
 }
 
 // callByUser 调一次 by-user 端点并解出响应。
@@ -88,7 +76,7 @@ func callByUser(t *testing.T, h *UsageHandler, r *http.Request) (int, usageByUse
 }
 
 // TestUsageByUser_RequiresAdmin 是本文件最重要的一条：普通用户必须 403，
-// 且**响应体里不能带任何人的金额**。
+// 且**响应体里不能带任何人的用量**。
 //
 // 只看状态码还不够 —— 一个「先写响应再判权限」的实现会给出 403 但 body 里
 // 已经泄了数据。所以这里同时断言 body 里不含被查询用户的用户名。
@@ -96,7 +84,7 @@ func TestUsageByUser_RequiresAdmin(t *testing.T) {
 	st := newByUserStore(t)
 	h := NewUsageHandler(st)
 	now := time.Now().UnixMilli()
-	seedByUser(t, st, "victim", now, 500_000) // 0.5 元，全站唯一的消费
+	seedByUser(t, st, "victim", now, 500_000)
 
 	req := httptest.NewRequest(http.MethodGet, "/admin/api/usage/by-user?from=0", nil)
 	code, _ := callByUser(t, h, asUser(req, "eavesdropper"))
@@ -145,13 +133,13 @@ func TestUsageByUser_GatewayWhitelistDoesNotProtectIt(t *testing.T) {
 	}
 }
 
-// TestUsageByUser_CostAndUsername 金额正确 + JOIN 出用户名。
-func TestUsageByUser_CostAndUsername(t *testing.T) {
+// TestUsageByUser_TokensAndUsername token 正确 + JOIN 出用户名。
+func TestUsageByUser_TokensAndUsername(t *testing.T) {
 	st := newByUserStore(t)
 	h := NewUsageHandler(st)
 	now := time.Now().UnixMilli()
-	seedByUser(t, st, "alice", now, 250_000) // 0.25 元
-	seedByUser(t, st, "bob", now, 750_000)   // 0.75 元
+	seedByUser(t, st, "alice", now, 250_000)
+	seedByUser(t, st, "bob", now, 750_000)
 
 	code, out := callByUser(t, h, asAdmin(httptest.NewRequest(
 		http.MethodGet, "/admin/api/usage/by-user?from=0", nil)))
@@ -165,15 +153,15 @@ func TestUsageByUser_CostAndUsername(t *testing.T) {
 		t.Fatalf("got %d records, want 2: %+v", len(out.Records), out.Records)
 	}
 
-	// 降序：bob(0.75) 在前。
+	// 降序：bob(750k) 在前。
 	want := []struct {
-		user string
-		cost float64
-	}{{"bob", 0.75}, {"alice", 0.25}}
+		user   string
+		tokens int64
+	}{{"bob", 750_000}, {"alice", 250_000}}
 	for i, w := range want {
 		got := out.Records[i]
 		if got.Key != w.user {
-			t.Errorf("row %d key = %q, want %q (cost DESC)", i, got.Key, w.user)
+			t.Errorf("row %d key = %q, want %q (tokens DESC)", i, got.Key, w.user)
 		}
 		if got.UserName != w.user {
 			t.Errorf("row %d user_name = %q, want %q (JOIN users failed)", i, got.UserName, w.user)
@@ -181,14 +169,11 @@ func TestUsageByUser_CostAndUsername(t *testing.T) {
 		if got.Role != string(store.RoleUser) {
 			t.Errorf("row %d role = %q, want %q", i, got.Role, store.RoleUser)
 		}
-		if diff := got.Cost - w.cost; diff > 1e-9 || diff < -1e-9 {
-			t.Errorf("row %d cost = %v, want %v", i, got.Cost, w.cost)
-		}
 		if got.Count != 1 {
 			t.Errorf("row %d count = %d, want 1", i, got.Count)
 		}
-		if got.Tokens != int64(w.cost*1_000_000) {
-			t.Errorf("row %d tokens = %d, want %d", i, got.Tokens, int64(w.cost*1_000_000))
+		if got.Tokens != w.tokens {
+			t.Errorf("row %d tokens = %d, want %d", i, got.Tokens, w.tokens)
 		}
 	}
 }
@@ -200,7 +185,7 @@ func TestUsageByUser_OrderingTieIsStable(t *testing.T) {
 	st := newByUserStore(t)
 	h := NewUsageHandler(st)
 	now := time.Now().UnixMilli()
-	// 金额完全相同，且创建顺序与 user_id 字典序相反。
+	// 用量完全相同，且创建顺序与 user_id 字典序相反。
 	for _, u := range []string{"zed", "mid", "abe"} {
 		seedByUser(t, st, u, now, 300_000)
 	}
@@ -227,7 +212,7 @@ func TestUsageByUser_DeletedUserDegrades(t *testing.T) {
 	st := newByUserStore(t)
 	h := NewUsageHandler(st)
 	now := time.Now().UnixMilli()
-	seedByUser(t, st, "gone", now, 400_000) // 0.4 元
+	seedByUser(t, st, "gone", now, 400_000)
 
 	// 先确认删除前拿得到用户名（否则「删后为空」可能是别的原因造成的）。
 	_, before := callByUser(t, h, asAdmin(httptest.NewRequest(
@@ -255,8 +240,8 @@ func TestUsageByUser_DeletedUserDegrades(t *testing.T) {
 	if got.Role != "" {
 		t.Errorf("role = %q, want empty for a deleted user", got.Role)
 	}
-	if diff := got.Cost - 0.4; diff > 1e-9 || diff < -1e-9 {
-		t.Errorf("cost = %v, want 0.4 (a deleted user's spend must not vanish)", got.Cost)
+	if got.Tokens != 400_000 {
+		t.Errorf("tokens = %d, want 400000 (a deleted user's usage must not vanish)", got.Tokens)
 	}
 	if after.Total != 1 {
 		t.Errorf("total = %d, want 1", after.Total)
@@ -340,7 +325,7 @@ func TestUsageByUser_LimitClamped(t *testing.T) {
 	if out.Total != 4 {
 		t.Errorf("total = %d, want 4 (must not follow limit)", out.Total)
 	}
-	// 截断留下最贵的前两名。
+	// 截断留下用量最大的前两名。
 	if out.Records[0].Key != "usr-0" || out.Records[1].Key != "usr-1" {
 		t.Errorf("truncation should keep top spenders, got %+v", out.Records)
 	}

@@ -285,7 +285,6 @@ func (h *authzHarness) seed() {
 			ID: id, Username: id, DisplayName: id,
 			PasswordHash: "pbkdf2-sha256$1$AA==$AA==", // 占位：本文件不测口令登录
 			Role:         role, Status: store.UserStatusActive, AuthVersion: 1,
-			Unlimited: true,
 		}); err != nil {
 			t.Fatalf("create user %s: %v", id, err)
 		}
@@ -303,7 +302,7 @@ func (h *authzHarness) seed() {
 		t.Fatalf("create provider: %v", err)
 	}
 	if err := st.CreateUpstreamModel(ctx, &store.UpstreamModel{
-		ID: "um-priced", ProviderID: "p1", ModelID: "priced", PriceInput: 1.0,
+		ID: "um-priced", ProviderID: "p1", ModelID: "priced",
 	}); err != nil {
 		t.Fatalf("create model: %v", err)
 	}
@@ -312,8 +311,8 @@ func (h *authzHarness) seed() {
 		t.Fatalf("create route: %v", err)
 	}
 
-	// 两个用户各一条用量：alice 0.25 元、bob 0.75 元。
-	// 金额不同是刻意的 —— 相同的话「只看到自己的」无法与「看到全部再取一条」区分。
+	// 两个用户各一条用量：alice 250_000 tok、bob 750_000 tok。
+	// 数量不同是刻意的 —— 相同的话「只看到自己的」无法与「看到全部再取一条」区分。
 	//
 	// AccessKeyID 必须与下面真建出来的 access_keys.id（"key-"+用户）**一致**：
 	// by-key 端点会 LEFT JOIN access_keys 取密钥名，对不上时 name 恒为空，
@@ -341,16 +340,6 @@ func (h *authzHarness) seed() {
 			Name: "key-" + u, Enabled: true, UserID: u, QuotaTokens: 0,
 		}); err != nil {
 			t.Fatalf("create key %s: %v", u, err)
-		}
-	}
-
-	// 各一次充值：验证「普通用户只看自己的充值流水」。
-	for _, u := range []struct {
-		id    string
-		cents int64
-	}{{idUser, 10_000}, {idOther, 90_000}} {
-		if _, err := st.AdjustBalanceWithLedger(ctx, u.id, u.cents, idAdmin, idAdmin, "seed"); err != nil {
-			t.Fatalf("topup %s: %v", u.id, err)
 		}
 	}
 
@@ -717,12 +706,10 @@ func buildRealAdminMux(h *authzHarness) *http.ServeMux {
 	mux.HandleFunc("GET /admin/api/usage/history.csv", usageH.ExportCSV)
 	mux.HandleFunc("POST /admin/api/usage/prune", usageH.Prune)
 	mux.HandleFunc("GET /admin/api/stats", statsH.Get)
-	mux.HandleFunc("GET /admin/api/topups", userH.ListTopups)
 	mux.HandleFunc("GET /admin/api/me", userH.Me)
 	mux.HandleFunc("POST /admin/api/logout", userH.Logout)
 	mux.HandleFunc("POST /admin/api/me/password", userH.ChangePassword)
 	mux.HandleFunc("GET /admin/api/users", userH.ListUsers)
-	mux.HandleFunc("PUT /admin/api/users/{id}/balance", func(w http.ResponseWriter, r *http.Request) { userH.AdjustBalance(w, r, r.PathValue("id")) })
 	mux.HandleFunc("GET /admin/api/groups", groupH.List)
 	mux.HandleFunc("GET /admin/api/route-catalog", routeH.Catalog)
 	mux.HandleFunc("GET /admin/api/model-names", groupH.ModelNames)
@@ -792,7 +779,7 @@ func TestAuthzUsageByUser_TwoLayersOfDefence(t *testing.T) {
 	if res.Status != http.StatusForbidden {
 		t.Fatalf("普通用户应被 403，实际 %d body=%s", res.Status, res.Body)
 	}
-	for _, leak := range []string{"alice", "bob", "records", "cost"} {
+	for _, leak := range []string{"alice", "bob", "records"} {
 		if strings.Contains(res.Body, leak) {
 			t.Errorf("403 响应里泄露了 %q：%s", leak, truncate(res.Body))
 		}
@@ -900,46 +887,6 @@ func TestAuthzAdminBoundary_CannotBeClaimedAKey(t *testing.T) {
 	}
 }
 
-// TestAuthzAdminBoundary_CannotTopUpSelf 验证管理员不能给自己充值（需求 5）。
-//
-// 除了状态码，还要确认**余额没有变化**：只断言 400 时，一个「先加钱再回 400」
-// 的实现照样绿 —— 而那正是本条要消除的后果。
-func TestAuthzAdminBoundary_CannotTopUpSelf(t *testing.T) {
-	h := newAuthzHarness(t)
-	mux := buildRealAdminMux(h)
-	guarded := h.chain(mux)
-	ctx := context.Background()
-
-	before, _, err := h.db.BalanceOf(ctx, idAdmin)
-	if err != nil {
-		t.Fatalf("读取管理员余额: %v", err)
-	}
-
-	res := h.do(guarded, idAdmin, http.MethodPut, "/admin/api/users/"+idAdmin+"/balance",
-		`{"delta_cents":100000}`)
-	if res.Status != http.StatusBadRequest {
-		t.Fatalf("管理员给自己充值应 400，实际 %d body=%s", res.Status, res.Body)
-	}
-	if !strings.Contains(res.Body, "管理员") {
-		t.Errorf("错误消息应说明管理员不参与计费，实际 %s", truncate(res.Body))
-	}
-
-	after, _, err := h.db.BalanceOf(ctx, idAdmin)
-	if err != nil {
-		t.Fatalf("重新读取管理员余额: %v", err)
-	}
-	if after != before {
-		t.Fatalf("拒绝不干净：管理员余额从 %d 变成 %d", before, after)
-	}
-
-	// 反向：给普通用户充值必须成功。
-	okRes := h.do(guarded, idAdmin, http.MethodPut, "/admin/api/users/"+idUser+"/balance",
-		`{"delta_cents":5000}`)
-	if okRes.Status != http.StatusOK {
-		t.Fatalf("给普通用户充值应 200，实际 %d body=%s", okRes.Status, okRes.Body)
-	}
-}
-
 // TestAuthzScope_NormalUserSeesOnlyOwnData 验证白名单端点的**作用域收窄**。
 //
 // 「能进端点」与「只看得到自己」是两件事。本用例用**两个都有数据**的用户，
@@ -1003,13 +950,6 @@ func TestAuthzScope_NormalUserSeesOnlyOwnData(t *testing.T) {
 			mustContain:    nil, // 期望 403，不断言成功体
 		},
 		{
-			name: "GET /admin/api/topups",
-			path: "/admin/api/topups?limit=50",
-			// bob 的充值（900 元 = 90000 分）绝不能出现在 alice 的流水里。
-			mustNotContain: []string{idOther, "90000"},
-			mustContain:    []string{"10000"},
-		},
-		{
 			name:           "GET /admin/api/keys",
 			path:           "/admin/api/keys",
 			mustNotContain: []string{"key-" + idOther},
@@ -1046,7 +986,6 @@ func TestAuthzScope_NormalUserSeesOnlyOwnData(t *testing.T) {
 	// 反向：管理员必须看得到两个人（否则上面的"没泄露"可能只是数据没进去）。
 	for _, path := range []string{
 		"/admin/api/usage/history?from=0&limit=100",
-		"/admin/api/topups?limit=50",
 		"/admin/api/keys",
 		"/admin/api/usage/by-user?from=0",
 	} {
@@ -1061,13 +1000,13 @@ func TestAuthzScope_NormalUserSeesOnlyOwnData(t *testing.T) {
 // TestAuthzScope_NumericIsolation 用**数字**而不是字符串证明作用域收窄。
 //
 // 上面那条用例是「响应里不出现别人的标识」—— 那是必要条件但不是充分条件：
-// 一个只把 user_id 字段改名/删掉的实现能骗过它，却照旧把 bob 的**金额**
+// 一个只把 user_id 字段改名/删掉的实现能骗过它，却照旧把 bob 的**token**
 // 汇总进去。本用例直接比数字：
 //
-//	alice 自己：250_000 token（0.25 元）   bob：750_000 token（0.75 元）
-//	全站合计：  1_000_000 token（1.00 元）
+//	alice 自己：250_000 token   bob：750_000 token
+//	全站合计：  1_000_000 token
 //
-// 所以「alice 看到的是 250000 / 0.25」与「admin 看到的是 1000000 / 1.00」
+// 所以「alice 看到的是 250000」与「admin 看到的是 1000000」
 // 是一对互为证据的断言：前者证明收窄，后者证明数据确实都在库里
 // （否则前者会因为「表里只有 alice」而假通过）。
 func TestAuthzScope_NumericIsolation(t *testing.T) {
@@ -1076,9 +1015,8 @@ func TestAuthzScope_NumericIsolation(t *testing.T) {
 	guarded := h.chain(mux)
 
 	type statsBody struct {
-		TotalTokens   int64   `json:"total_tokens"`
-		TotalRequests int64   `json:"total_requests"`
-		Cost          float64 `json:"cost"`
+		TotalTokens   int64 `json:"total_tokens"`
+		TotalRequests int64 `json:"total_requests"`
 	}
 	getStats := func(identity string) statsBody {
 		t.Helper()
@@ -1111,14 +1049,6 @@ func TestAuthzScope_NumericIsolation(t *testing.T) {
 	if all.TotalTokens != 1_000_000 || all.TotalRequests != 2 {
 		t.Errorf("管理员 stats = %+v，want tokens=1000000 requests=2 —— 全局视图不对", all)
 	}
-	// 费用也必须隔离：alice 0.25，全站 1.00。
-	if mine.Cost != 0.25 {
-		t.Errorf("alice cost = %v，want 0.25", mine.Cost)
-	}
-	if all.Cost != 1.0 {
-		t.Errorf("管理员 cost = %v，want 1.0", all.Cost)
-	}
-
 	// 明细条数也要隔离：alice 的 /usage/history 只能有 1 条（不是 2 条）。
 	var detail struct {
 		Records []struct {
@@ -1212,40 +1142,6 @@ func TestAuthzIDOR_CrossUserKeyMutations(t *testing.T) {
 		t.Fatalf("alice 改自己的 key 应 200，实际 %d body=%s", own.Status, truncate(own.Body))
 	}
 	t.Logf("对照：alice 改自己的 key → %d（证明 404 是作用域判定而不是端点故障）", own.Status)
-}
-
-// TestAuthzScope_AdminSeesEveryoneInTopups 验证管理员在充值流水上看得到**全站**。
-//
-// 这是 Lead 之前决策的落地验证（原先管理员按 me.ID 收窄 ⇒ 恒为空）。
-func TestAuthzScope_AdminSeesEveryoneInTopups(t *testing.T) {
-	h := newAuthzHarness(t)
-	mux := buildRealAdminMux(h)
-	guarded := h.chain(mux)
-
-	res := h.do(guarded, idAdmin, http.MethodGet, "/admin/api/topups?limit=50", "")
-	if res.Status != http.StatusOK {
-		t.Fatalf("status = %d body=%s", res.Status, res.Body)
-	}
-	var page struct {
-		Records []struct {
-			UserID string `json:"user_id"`
-		} `json:"records"`
-		Total int64 `json:"total"`
-	}
-	if err := json.Unmarshal([]byte(res.Body), &page); err != nil {
-		t.Fatalf("解析 topups: %v body=%s", err, truncate(res.Body))
-	}
-	seen := map[string]bool{}
-	for _, r := range page.Records {
-		seen[r.UserID] = true
-	}
-	if !seen[idUser] || !seen[idOther] {
-		t.Fatalf("管理员应看到两个用户的充值流水，实际只有 %v（total=%d）", seen, page.Total)
-	}
-	// 管理员自己**不能**有流水（他不能被充值）—— 这同时印证了需求 5。
-	if seen[idAdmin] {
-		t.Errorf("管理员自己被充值了：%v", seen)
-	}
 }
 
 // ---------------------------------------------------------------------------

@@ -8,9 +8,7 @@ import (
 // usageUserEntry 是「按用户汇总消费」表格的一行（GET /admin/api/usage/by-user）。
 //
 // 与 usageGroupEntry 分开而不是复用它：那一行的 name 是「密钥名」，这一行的
-// 展示名是「用户名」，且这一行必须多带 cost 与 role。硬塞进 usageGroupEntry
-// 会让 by-key 端点下发一个恒为 0 的 cost（前端于是不得不猜「0 是还没算完还是
-// 真的没花钱」）—— 一个字段在某个端点上恒为 0，就是契约在说谎。
+// 展示名是「用户名」，且这一行还带 role。
 // @ts-type UsageByUserEntry
 type usageUserEntry struct {
 	// Key 是 usage_records.user_id（冗余固化的归属，见 store.UsageRecord.UserID）。
@@ -28,9 +26,6 @@ type usageUserEntry struct {
 	Role   string `json:"role"`
 	Count  int64  `json:"count"`
 	Tokens int64  `json:"tokens"`
-	// Cost 是该用户固化的消费合计（元）。这是这张表的主角 ——
-	// 用户要的就是「每人花了多少钱」。
-	Cost float64 `json:"cost"`
 }
 
 // usageByUserResponse 是 by-user 的响应：当页行 + **有消费的用户总数**。
@@ -116,7 +111,6 @@ func (h *UsageHandler) GroupByUser(w http.ResponseWriter, r *http.Request) {
 			Role:     s.Role,
 			Count:    s.Requests,
 			Tokens:   s.Tokens,
-			Cost:     s.Cost,
 		})
 	}
 	writeJSON(w, http.StatusOK, usageByUserResponse{Records: entries, Total: total})

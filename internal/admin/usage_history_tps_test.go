@@ -400,7 +400,7 @@ func TestUsage_ExportCSV_IncludesOutputTokensAndTps(t *testing.T) {
 	// 否则任何按下标取值的既有消费方（脚本、Excel 模板）会静默错位。
 	// 现在页面还会导出协议、输入/缓存/推理 token 与请求 ID，所以只钉住
 	// 已发布列的前缀；后续新增列仍可继续追加，不会悄悄插到中间。
-	wantPrefix := "ts,public_model,upstream_model,key_name,key_id,total_tokens,ttfb_ms,latency_ms,status,stream,cost,output_tokens,tps,route_trace,"
+	wantPrefix := "ts,public_model,upstream_model,key_name,key_id,total_tokens,ttfb_ms,latency_ms,status,stream,output_tokens,tps,route_trace,"
 	if !strings.HasPrefix(strings.TrimSpace(header), wantPrefix) {
 		t.Errorf("CSV 表头 = %q\nwant prefix %q\n（新增列必须追加在末尾，不得插入中间）",
 			strings.TrimSpace(header), wantPrefix)
@@ -408,14 +408,14 @@ func TestUsage_ExportCSV_IncludesOutputTokensAndTps(t *testing.T) {
 	// 正常样本那一行必须写出 50（200*1000/4000）。
 	// 不能直接搜 ",50\n"：route_trace 是最后一列，样本里它是空的，
 	// 于是行尾是 ",50," 而不是 ",50\n" —— 按行首的 total_tokens 定位才稳。
-	if !strings.Contains(body, ",1100,3600,4000,ok,true,0,200,50,") {
+	if !strings.Contains(body, ",1100,3600,4000,ok,true,200,50,") {
 		t.Errorf("CSV 未写出正常样本的 tps=50：%s", body)
 	}
 	// 无样本的两条必须留空而不是写 0：0 会被表格工具算进平均值、
 	// 把整体速度往下拽；空单元格才是"缺失"。
 	// 同样因为 route_trace 垫在最后，行尾从 ",0\n" 变成 ",0,"，
 	// 所以按行首的 total_tokens 定位到那一行再判空。
-	if !strings.Contains(body, ",900,1000,5000,ok,true,0,0,,") {
+	if !strings.Contains(body, ",900,1000,5000,ok,true,0,,,") {
 		t.Errorf("CSV 把无样本的 tps 写成了 0 或该行缺失（tps 应留空）：%s", body)
 	}
 }

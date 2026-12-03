@@ -37,7 +37,6 @@ export const API_ROUTES: readonly ApiRouteContract[] = [
   { pattern: "GET /admin/api/settings", public: false },
   { pattern: "GET /admin/api/site", public: true },
   { pattern: "GET /admin/api/stats", public: false },
-  { pattern: "GET /admin/api/topups", public: false },
   { pattern: "GET /admin/api/upstream-models", public: false },
   { pattern: "GET /admin/api/usage/by-day", public: false },
   { pattern: "GET /admin/api/usage/by-key", public: false },
@@ -70,7 +69,6 @@ export const API_ROUTES: readonly ApiRouteContract[] = [
   { pattern: "POST /admin/api/login", public: true },
   { pattern: "POST /admin/api/logout", public: false },
   { pattern: "POST /admin/api/me/password", public: false },
-  { pattern: "POST /admin/api/models/batch-price", public: false },
   { pattern: "POST /admin/api/models/{id}/test", public: false },
   { pattern: "POST /admin/api/networks", public: false },
   { pattern: "POST /admin/api/providers", public: false },
@@ -91,5 +89,4 @@ export const API_ROUTES: readonly ApiRouteContract[] = [
   { pattern: "PUT /admin/api/routes/{id}/targets", public: false },
   { pattern: "PUT /admin/api/settings", public: false },
   { pattern: "PUT /admin/api/site", public: false },
-  { pattern: "PUT /admin/api/users/{id}/balance", public: false },
 ]
