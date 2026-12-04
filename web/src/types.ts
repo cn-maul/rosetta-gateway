@@ -705,6 +705,42 @@ export interface UsageByUserPage {
   total: number
 }
 
+/**
+ * GET /admin/api/usage/timeseries 的一行：一个时间桶 × 一个维度值。
+ *
+ * 与 UsageGroupEntry 的区别是多了 bucket 与 id/name 分离：这里的 key 不再
+ * 兼作展示名（provider/key/user 的展示名来自 JOIN，查不到时回退 id）。
+ */
+export interface UsageTimeseriesRecord {
+  /** day 桶为 YYYY-MM-DD；hour 桶为 YYYY-MM-DD HH（本地时区）。 */
+  bucket: string
+  /** 维度原始值：model / provider_id / access_key_id / user_id。 */
+  id: string
+  /** 展示名；provider/key/user 查不到时回退为 id，model 与 id 相同。 */
+  name: string
+  count: number
+  tokens: number
+  ok: number
+  err: number
+  avg_ttfb_ms: number
+  n_ttfb: number
+  tps: number
+}
+
+/**
+ * GET /admin/api/usage/timeseries 的响应。
+ *
+ * 不回 limit：时间序列必须覆盖整个区间，前端自行取 Top N。
+ * total 是**不同 bucket 的数量**（不是行数）。
+ */
+export interface UsageTimeseriesResponse {
+  bucket: 'day' | 'hour'
+  dimension: 'model' | 'provider' | 'key' | 'user'
+  records: UsageTimeseriesRecord[]
+  /** 不同 bucket 的数量。 */
+  total: number
+}
+
 // 调用历史（/usage/history）的一行：一次真实请求
 export interface UsageHistoryEntry {
   ts: number // 毫秒时间戳

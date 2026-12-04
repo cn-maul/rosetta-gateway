@@ -10,10 +10,10 @@ import (
 func TestBuildApp_RegistersEveryCataloguedRoute(t *testing.T) {
 	app, _ := newDiscardApp(t)
 
-	// 83 是当前真实生产契约（含 5 条 /admin/api/ 方法兜底与 3 条 /v1
+	// 84 是当前真实生产契约（含 5 条 /admin/api/ 方法兜底与 3 条 /v1
 	// 子树兜底）。端点增删必须显式更新这个数，不能靠测试里手抄第三份清单。
-	if len(app.Routes) != 83 {
-		t.Fatalf("生产路由契约应为 83 条，实际 %d 条", len(app.Routes))
+	if len(app.Routes) != 84 {
+		t.Fatalf("生产路由契约应为 84 条，实际 %d 条", len(app.Routes))
 	}
 	seen := make(map[string]registeredRoute)
 	for _, r := range app.Routes {
@@ -38,7 +38,7 @@ func TestBuildApp_RegistersEveryCataloguedRoute(t *testing.T) {
 		"POST /admin/api/login", "GET /admin/api/session",
 		"GET /admin/api/providers", "POST /admin/api/providers",
 		"GET /admin/api/usage/by-user", "POST /admin/api/usage/prune",
-		"GET /admin/api/usage/history.csv",
+		"GET /admin/api/usage/timeseries", "GET /admin/api/usage/history.csv",
 		"PUT /admin/api/routes/{id}/targets",
 		// 站点品牌：GET 免鉴权（登录页用），PUT 管理员。
 		"GET /admin/api/site", "PUT /admin/api/site",

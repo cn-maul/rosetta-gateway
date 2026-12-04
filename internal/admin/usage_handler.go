@@ -863,6 +863,213 @@ func (h *UsageHandler) GroupByDay(w http.ResponseWriter, r *http.Request) {
 	h.groupBy(w, r, "day", "", "")
 }
 
+// usageMetricsExpr 是 by-* 与时间序列共用的成功率 / 首字 / 速度表达式。
+//
+// 抽出来而不是各写一遍：这几个指标的分母与过滤条件都很容易在某一处被
+// 「顺手改一下」，于是「按模型」与「时间序列」页上的同一个数对不上，
+// 而它们本该能互相校验。调用点只传别名（u），不传用户输入。
+func usageMetricsExpr(alias string) string {
+	return `, COALESCE(SUM(` + alias + `.n_ok), 0) AS ok, COALESCE(SUM(` + alias + `.n_err), 0) AS err, ` +
+		store.UsageRatioExpr("ttfb_sum", "n_ttfb", alias) + ` AS avg_ttfb_ms, ` +
+		`COALESCE(SUM(` + alias + `.n_ttfb), 0) AS n_ttfb, ` +
+		`COALESCE(SUM(` + alias + `.out_ok) * 1000.0 / NULLIF(SUM(` + alias + `.lat_ok), 0), 0) AS tps`
+}
+
+// usageHourMetricsExpr 是小时间序列专用的同一组指标。
+//
+// 小时分支直接打明细（归档没有小时粒度），所以不能复用 UsageSource 的
+// 归一化列；但口径必须与 usageMetricsExpr 逐字等价：
+//   - ok  = status='ok'
+//   - err = status 不在 ok/canceled 之列
+//   - ttfb 只统计 ttfb_ms > 0 的请求
+//   - tps 只统计 status='ok' 的 output/latency
+func usageHourMetricsExpr(alias string) string {
+	okCond := alias + `.status = '` + store.UsageStatusOK + `'`
+	return `, COALESCE(SUM(CASE WHEN ` + okCond + ` THEN 1 ELSE 0 END), 0) AS ok, ` +
+		`COALESCE(SUM(CASE WHEN ` + alias + `.status NOT IN ('` + store.UsageStatusOK + `', '` + store.UsageStatusCanceled + `') THEN 1 ELSE 0 END), 0) AS err, ` +
+		`COALESCE(SUM(CASE WHEN ` + alias + `.ttfb_ms > 0 THEN ` + alias + `.ttfb_ms ELSE 0 END) * 1.0 / NULLIF(SUM(CASE WHEN ` + alias + `.ttfb_ms > 0 THEN 1 ELSE 0 END), 0), 0) AS avg_ttfb_ms, ` +
+		`COALESCE(SUM(CASE WHEN ` + alias + `.ttfb_ms > 0 THEN 1 ELSE 0 END), 0) AS n_ttfb, ` +
+		`COALESCE(SUM(CASE WHEN ` + okCond + ` THEN ` + alias + `.output_tokens ELSE 0 END) * 1000.0 / NULLIF(SUM(CASE WHEN ` + okCond + ` THEN ` + alias + `.latency_ms ELSE 0 END), 0), 0) AS tps`
+}
+
+// usageDimension 描述时间序列的分组维度。
+//
+// column 是 UsageSource / usage_records 都有的维度列；nameTable 非空时
+// 用 LEFT JOIN 取展示名，nameCol 是展示名列（providers/access_keys 用
+// name，users 用 username）。
+type usageDimension struct {
+	column    string
+	nameTable string
+	nameCol   string
+}
+
+// timeseriesDimension 把 dim 参数映射成维度。**只接受四个字面量**，
+// 列名绝不来自用户输入。
+func timeseriesDimension(dim string) (usageDimension, bool) {
+	switch dim {
+	case "model":
+		return usageDimension{column: "public_model"}, true
+	case "provider":
+		return usageDimension{column: "provider_id", nameTable: "providers", nameCol: "name"}, true
+	case "key":
+		return usageDimension{column: "access_key_id", nameTable: "access_keys", nameCol: "name"}, true
+	case "user":
+		return usageDimension{column: "user_id", nameTable: "users", nameCol: "username"}, true
+	default:
+		return usageDimension{}, false
+	}
+}
+
+// idExpr 返回分组值表达式。user_id 可空，统一按空串展示（与 UsageSource 一致）。
+func (d usageDimension) idExpr(alias string) string {
+	if d.column == "user_id" {
+		return `COALESCE(` + alias + `.user_id, '')`
+	}
+	return alias + `.` + d.column
+}
+
+// nameExpr 返回展示名表达式，**查不到时回退 id**。
+// model 没有独立展示名，直接用分组值本身。
+func (d usageDimension) nameExpr(alias string) string {
+	if d.nameTable == "" {
+		return d.idExpr(alias)
+	}
+	return `COALESCE(NULLIF(a.` + d.nameCol + `, ''), ` + d.idExpr(alias) + `)`
+}
+
+// TimeSeries 返回用量分组的时间序列（GET /admin/api/usage/timeseries）。
+//
+// bucket=day 走 store.UsageSource（明细 ∪ 日归档），保证剪枝前后一致；
+// bucket=hour 只能打 usage_records（归档没有小时粒度），from 早于保留期时
+// 接受缺口而不报错。两个分支都不带 limit —— 时间序列必须覆盖整个区间，
+// 前端自行取 Top N。
+//
+// 权限与 by-* 一致：统一走 callerScope，普通用户只会看到自己的行。
+func (h *UsageHandler) TimeSeries(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	bucket := strings.TrimSpace(q.Get("bucket"))
+	if bucket == "" {
+		bucket = "day"
+	}
+	dim := strings.TrimSpace(q.Get("dim"))
+	if dim == "" {
+		dim = "model"
+	}
+	if bucket != "day" && bucket != "hour" {
+		writeError(w, http.StatusBadRequest, "bucket must be day or hour")
+		return
+	}
+	d, ok := timeseriesDimension(dim)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "dim must be model, provider, key or user")
+		return
+	}
+
+	from, to, explicit, err := queryRangeExplicit(q, 7*24*time.Hour)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var query string
+	var args []any
+	if bucket == "day" {
+		_, _, filter := groupFilter(from, to, explicit, callerScope(r))
+		src, srcArgs := store.UsageSource(filter)
+		query = `SELECT u.day AS bucket, ` + d.idExpr("u") + ` AS id, ` +
+			d.nameExpr("u") + ` AS name, ` +
+			`COALESCE(SUM(u.n), 0) AS count, ` +
+			store.UsageSumExpr("total_tokens", "u") + ` AS tokens` +
+			usageMetricsExpr("u") +
+			` FROM ` + src
+		if d.nameTable != "" {
+			query += ` LEFT JOIN ` + d.nameTable + ` a ON a.id = u.` + d.column
+		}
+		query += ` GROUP BY u.day, ` + d.idExpr("u") +
+			` ORDER BY bucket ASC, tokens DESC`
+		args = srcArgs
+	} else {
+		// 小时桶直接对明细聚合。strftime 的 'localtime' 与明细 dayExpr
+		// 同一时区口径，桶文本与 day 分支的日期前缀可直接对齐。
+		where, whereArgs, _ := groupFilter(from, to, explicit, callerScope(r))
+		query = `SELECT strftime('%Y-%m-%d %H', ts / 1000, 'unixepoch', 'localtime') AS bucket, ` +
+			d.idExpr("u") + ` AS id, ` + d.nameExpr("u") + ` AS name, ` +
+			`COUNT(*) AS count, ` +
+			store.UsageSumExpr("total_tokens", "u") + ` AS tokens` +
+			usageHourMetricsExpr("u") +
+			` FROM usage_records u`
+		if d.nameTable != "" {
+			query += ` LEFT JOIN ` + d.nameTable + ` a ON a.id = u.` + d.column
+		}
+		query += where + ` GROUP BY bucket, ` + d.idExpr("u") +
+			` ORDER BY bucket ASC, tokens DESC`
+		args = whereArgs
+	}
+
+	rows, err := h.store.Reader().QueryContext(r.Context(), query, args...)
+	if err != nil {
+		writeServerError(w, "usage timeseries", err)
+		return
+	}
+	records, err := scanTimeseriesRecords(rows)
+	rows.Close()
+	if err != nil {
+		writeServerError(w, "usage timeseries scan", err)
+		return
+	}
+
+	// total = 不同 bucket 数量（不是行数）：一行是「一个桶 × 一个维度值」。
+	seen := make(map[string]struct{}, len(records))
+	for _, rec := range records {
+		seen[rec.Bucket] = struct{}{}
+	}
+	writeJSON(w, http.StatusOK, usageTimeseriesResponse{
+		Bucket:    bucket,
+		Dimension: dim,
+		Records:   records,
+		Total:     int64(len(seen)),
+	})
+}
+
+// @ts-type UsageTimeseriesRecord
+type usageTimeseriesRecord struct {
+	Bucket    string  `json:"bucket"`
+	ID        string  `json:"id"`
+	Name      string  `json:"name"`
+	Count     int64   `json:"count"`
+	Tokens    int64   `json:"tokens"`
+	Ok        int64   `json:"ok"`
+	Err       int64   `json:"err"`
+	AvgTtfbMs float64 `json:"avg_ttfb_ms"`
+	NTtfb     int64   `json:"n_ttfb"`
+	Tps       float64 `json:"tps"`
+}
+
+// @ts-type UsageTimeseriesResponse
+type usageTimeseriesResponse struct {
+	Bucket    string                  `json:"bucket"`
+	Dimension string                  `json:"dimension"`
+	Records   []usageTimeseriesRecord `json:"records"`
+	Total     int64                   `json:"total"`
+}
+
+// scanTimeseriesRecords 扫描时间序列结果。空结果必须是 [] 而不是 null。
+func scanTimeseriesRecords(rows *sql.Rows) ([]usageTimeseriesRecord, error) {
+	records := make([]usageTimeseriesRecord, 0)
+	for rows.Next() {
+		var rec usageTimeseriesRecord
+		if err := rows.Scan(&rec.Bucket, &rec.ID, &rec.Name, &rec.Count, &rec.Tokens,
+			&rec.Ok, &rec.Err, &rec.AvgTtfbMs, &rec.NTtfb, &rec.Tps); err != nil {
+			return nil, err
+		}
+		records = append(records, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+
 // groupBy 是四个 by-* 端点的唯一实现。
 //
 // 数据源是 store.UsageSource（明细 ∪ 日归档）。若只查明细，剪枝一跑起来
@@ -908,10 +1115,7 @@ func (h *UsageHandler) groupBy(w http.ResponseWriter, r *http.Request, column, n
 	// 会把整个上游的平均速度压下去，而它根本没跑完、用速度评价它没有意义。
 	// 同时把 ok 的 latency 与 output 配对成两个独立 CASE，而不是过滤行 ——
 	// 过滤会让「ok 但 ttfb/latency 为 0」的脏数据把分母带走。
-	query += `, COALESCE(SUM(u.n_ok), 0) AS ok, COALESCE(SUM(u.n_err), 0) AS err, ` +
-		store.UsageRatioExpr("ttfb_sum", "n_ttfb", "u") + ` AS avg_ttfb_ms, ` +
-		`COALESCE(SUM(u.n_ttfb), 0) AS n_ttfb, ` +
-		`COALESCE(SUM(u.out_ok) * 1000.0 / NULLIF(SUM(u.lat_ok), 0), 0) AS tps, ` +
+	query += usageMetricsExpr("u") + `, ` +
 		// 缓存命中率与「首字之后」的生成耗时：总览的趋势表按天要显示全七个
 		// 指标，而这几个此前只有 /stats 的区间合计有 —— 于是「今天命中率
 		// 掉了」只能靠一天一天改区间去比，等于没有趋势。

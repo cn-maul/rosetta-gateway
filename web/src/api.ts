@@ -449,6 +449,7 @@ import type {
   UsageGroupEntry,
   UsageGroupPage,
   UsageByUserPage,
+  UsageTimeseriesResponse,
   UsageHistoryPage,
   HistoryFilters,
   PruneResult,
@@ -753,6 +754,26 @@ export const api = {
    */
   usageByUser: (from = 0, to = Date.now(), limit = 100) =>
     get<UsageByUserPage>(`/usage/by-user?from=${from}&to=${to}&limit=${limit}`),
+  /**
+   * 用量分组时间序列（Magpie 风格「用量-请求」页）。
+   *
+   * bucket=day 覆盖明细 ∪ 日归档（剪枝前后一致）；bucket=hour 只有明细，
+   * 早于保留期的时段会自然形成缺口。不传 from/to 时后端默认近 7 天。
+   * 响应不带 limit，前端自行取 Top N；total 是不同 bucket 的数量。
+   */
+  usageTimeseries: (params: {
+    from?: number
+    to?: number
+    bucket?: 'day' | 'hour'
+    dim?: 'model' | 'provider' | 'key' | 'user'
+  } = {}) => {
+    const q = new URLSearchParams()
+    if (params.from !== undefined) q.set('from', String(params.from))
+    if (params.to !== undefined) q.set('to', String(params.to))
+    if (params.bucket) q.set('bucket', params.bucket)
+    if (params.dim) q.set('dim', params.dim)
+    return get<UsageTimeseriesResponse>(`/usage/timeseries?${q.toString()}`)
+  },
   /**
    * 手动触发用量归档剪枝（明细 → 按天累计）。
    *

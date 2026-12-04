@@ -45,6 +45,7 @@ export const API_ROUTES: readonly ApiRouteContract[] = [
   { pattern: "GET /admin/api/usage/by-user", public: false },
   { pattern: "GET /admin/api/usage/history", public: false },
   { pattern: "GET /admin/api/usage/history.csv", public: false },
+  { pattern: "GET /admin/api/usage/timeseries", public: false },
   { pattern: "GET /admin/api/users", public: false },
   { pattern: "GET /anthropic/v1/models", public: false },
   { pattern: "GET /anthropic/v1/models/{model...}", public: false },
