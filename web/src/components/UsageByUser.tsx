@@ -8,6 +8,7 @@ import type { UsageByUserEntry } from '../types'
 import { DataTable } from '../ui/DataTable'
 import { StatStrip } from '../ui/StatStrip'
 import { StatusChip } from '../ui/StatusChip'
+import { CHART_COLORS } from '../ui/chart'
 import { userInitial, userRowName, userRowTag } from '../userDisplay'
 
 /**
@@ -62,6 +63,7 @@ export function UsageByUser({ days }: { days: number }) {
     },
     { count: 0, tokens: 0 },
   )
+  const maxTokens = rows.reduce((m, row) => Math.max(m, row.tokens), 0)
 
   return (
     <DataTable
@@ -90,6 +92,7 @@ export function UsageByUser({ days }: { days: number }) {
             </Button>
           </div>
           <StatStrip
+            className="lg:grid-cols-3"
             ariaLabel={truncated ? `前 ${rows.length} 位用户汇总，共 ${total} 位` : '当前范围汇总'}
             items={[
               { label: '请求', value: fmtNum(totals.count) },
@@ -146,7 +149,21 @@ export function UsageByUser({ days }: { days: number }) {
                       </div>
                     </Table.Cell>
                     <Table.Cell className="text-right tabular-nums">{fmtNum(r.count)}</Table.Cell>
-                    <Table.Cell className="text-right tabular-nums">{fmtTokens(r.tokens)}</Table.Cell>
+                    <Table.Cell className="text-right tabular-nums">
+                      <div className="text-sm font-semibold">{fmtTokens(r.tokens)}</div>
+                      <div
+                        aria-hidden="true"
+                        className="bg-default-soft mt-1.5 h-1 overflow-hidden rounded-full"
+                      >
+                        <div
+                          className="h-full rounded-full"
+                          style={{
+                            width: `${maxTokens > 0 ? Math.min(100, (r.tokens / maxTokens) * 100) : 0}%`,
+                            background: CHART_COLORS.accent,
+                          }}
+                        />
+                      </div>
+                    </Table.Cell>
                   </Table.Row>
                 )
               })}

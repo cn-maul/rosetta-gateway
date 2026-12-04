@@ -197,6 +197,7 @@ export function UsageByGroup({
             </Button>
           </div>
           <StatStrip
+            className="lg:grid-cols-3"
             ariaLabel={truncated ? `前 ${rows.length} 名汇总，共 ${total} ${unit}` : "当前范围汇总"}
             items={[
               { label: "请求", value: fmtNum(totals.requests) },
@@ -210,31 +211,19 @@ export function UsageByGroup({
               },
             ]}
           />
-          {rows.length > 0 ? (
-          <div className="grid items-stretch gap-3">
-            <ContributionBar
-              title="Token 构成"
-              rows={rows}
-              max={maxTokens}
-              total={totals.tokens}
-              valueOf={(r) => r.tokens}
-              textOf={(r) => fmtTokens(r.tokens)}
-              labelOf={(r) => firstCell(kind, r)}
-              color={CHART_COLORS.accent}
-            />
-          </div>
-          ) : null}
-          {truncated ? (
-            <div
-              className="text-muted rounded-lg border border-separator bg-default-soft px-2.5 py-1.5 text-xs"
-              role="note"
-            >
-              按用量只显示前 {fmtNum(rows.length)} 名，共 {fmtNum(total ?? 0)}{" "}
-              {unit}；上面那排合计是这 {fmtNum(rows.length)}{" "}
-              名的合计，不是整个区间的合计。
-            </div>
-          ) : null}
         </div>
+      }
+      footer={
+        truncated ? (
+          <div
+            className="text-muted mt-4 rounded-lg border border-separator bg-default-soft px-2.5 py-1.5 text-xs"
+            role="note"
+          >
+            按用量只显示前 {fmtNum(rows.length)} 名，共 {fmtNum(total ?? 0)}{" "}
+            {unit}；上面那排合计是这 {fmtNum(rows.length)}{" "}
+            名的合计，不是整个区间的合计。
+          </div>
+        ) : undefined
       }
     >
       <Table>
@@ -283,6 +272,18 @@ export function UsageByGroup({
                     <Table.Cell className="text-right tabular-nums">
                       <div className="text-sm font-semibold">
                         {fmtTokens(r.tokens)}
+                      </div>
+                      <div
+                        aria-hidden="true"
+                        className="mt-1.5 h-1 overflow-hidden rounded-full bg-default-soft"
+                      >
+                        <div
+                          className="h-full rounded-full"
+                          style={{
+                            width: `${maxTokens > 0 ? Math.min(100, (r.tokens / maxTokens) * 100) : 0}%`,
+                            background: CHART_COLORS.accent,
+                          }}
+                        />
                       </div>
                     </Table.Cell>
                     <Table.Cell className="min-w-28 xl:min-w-32">
@@ -346,75 +347,5 @@ export function UsageByGroup({
         </Table.ScrollContainer>
       </Table>
     </DataTable>
-  );
-}
-
-/**
- * 前几名的横向贡献条：图表负责「谁占大头」，表格负责精确值。只取前 8 名，
- * 避免把一张 200 行的表又画成长图；读数与表格同源，不做第二套聚合。
- */
-function ContributionBar({
-  title,
-  rows,
-  max,
-  total,
-  valueOf,
-  textOf,
-  labelOf,
-  color,
-}: {
-  title: string;
-  rows: UsageGroupEntry[];
-  max: number;
-  total: number;
-  valueOf: (r: UsageGroupEntry) => number;
-  textOf: (r: UsageGroupEntry) => string;
-  labelOf: (r: UsageGroupEntry) => string;
-  color: string;
-}) {
-  const top = rows.toSorted((a, b) => valueOf(b) - valueOf(a)).slice(0, 8);
-  if (max <= 0) {
-    return (
-      <div className="border-separator bg-default-soft rounded-lg border px-3 py-2.5">
-        <div className="text-muted text-[11.5px]">{title}</div>
-        <div className="text-muted mt-2 text-xs">当前区间没有可比较的数据</div>
-      </div>
-    );
-  }
-  const topSum = top.reduce((a, r) => a + valueOf(r), 0);
-  return (
-    <div className="border-separator flex h-full flex-col rounded-lg border px-3 py-2.5">
-      <div className="text-muted mb-2 flex items-center justify-between text-[11.5px]">
-        <span>{title}</span>
-        <span>前 {top.length} 名</span>
-      </div>
-      <div className="flex flex-1 flex-col justify-around gap-2">
-        {top.map((r) => (
-          <div key={r.key} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1">
-            <span className="truncate text-[11.5px]" title={labelOf(r)}>
-              {labelOf(r)}
-            </span>
-            <span className="text-muted text-[11px] tabular-nums">
-              {textOf(r)}
-              <span className="ml-1.5 text-[10px]">
-                {total > 0 ? `${Math.round((valueOf(r) / total) * 100)}%` : "—"}
-              </span>
-            </span>
-            <div className="bg-default-soft col-span-2 h-1 overflow-hidden rounded-full" aria-hidden="true">
-              <div
-                className="h-full rounded-full"
-                style={{ width: `${Math.max(2, (valueOf(r) / max) * 100)}%`, background: color }}
-              />
-            </div>
-          </div>
-        ))}
-      </div>
-      <div className="text-muted border-separator mt-auto flex items-center justify-between gap-2 border-t pt-2 text-[10.5px]">
-        <span>合计 {fmtTokens(total)}</span>
-        <span>
-          前 {top.length} 名占 {total > 0 ? `${Math.round((topSum / total) * 100)}%` : "—"}
-        </span>
-      </div>
-    </div>
   );
 }

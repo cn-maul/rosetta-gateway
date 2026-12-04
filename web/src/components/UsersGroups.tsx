@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Button, toast } from '@heroui/react'
 import { api, ApiFail } from '../api'
 import { confirmBox } from '../ui/confirm'
+import { StatStrip } from '../ui/StatStrip'
 import { GroupFormModal, GroupModelsModal } from './users/GroupModals'
 import {
   UserCreateModal,
@@ -171,6 +172,16 @@ export function UsersGroups({ tab }: { tab: 'users' | 'groups' }) {
 
   return (
     <div>
+      <StatStrip
+        items={[
+          { label: '用户数', value: users.length },
+          { label: '管理员', value: users.filter((u) => u.role === 'admin').length },
+          { label: '权限分组', value: groups.length },
+        ]}
+        loading={loading}
+        ariaLabel="用户与分组概况"
+        className="mb-4 lg:grid-cols-3"
+      />
       <div className="mb-3.5 flex justify-end">
         {tab === 'users' ? (
           <Button variant="primary" size="sm" onPress={() => setCreateOpen(true)}>

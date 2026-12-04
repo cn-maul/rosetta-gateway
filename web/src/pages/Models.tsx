@@ -6,6 +6,7 @@ import { api, ApiFail, isAdmin } from '../api'
 import { copyText } from '../fmt'
 import type { ModelMeta } from '../types'
 import { PageHeader } from '../ui/PageHeader'
+import { StatStrip } from '../ui/StatStrip'
 import { SectionCard } from '../ui/SectionCard'
 import { StatusChip } from '../ui/StatusChip'
 
@@ -77,6 +78,13 @@ export function Models() {
             刷新
           </Button>
         }
+      />
+
+      <StatStrip
+        ariaLabel="可用模型概况"
+        loading={loading}
+        className="mb-4 lg:grid-cols-3"
+        items={[{ label: '可用模型', value: models.length }]}
       />
 
       <SectionCard

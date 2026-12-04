@@ -5,6 +5,7 @@ import { api } from '../api'
 import { confirmBox } from '../ui/confirm'
 import { AppModal } from '../ui/AppModal'
 import { DataTable } from '../ui/DataTable'
+import { StatStrip } from '../ui/StatStrip'
 import { PageHeader } from '../ui/PageHeader'
 import type { Network } from '../types'
 
@@ -133,6 +134,13 @@ export function Networks() {
             </Button>
           </>
         }
+      />
+
+      <StatStrip
+        ariaLabel="代理概况"
+        loading={loading}
+        className="mb-4 lg:grid-cols-3"
+        items={[{ label: '代理网络', value: rows.length }]}
       />
 
       <DataTable

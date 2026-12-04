@@ -6,6 +6,7 @@ import { Login } from './ui/Login'
 import { Networks, networksLoader } from './pages/Networks'
 const UsageStats = lazy(() => import('./pages/UsageStats').then((m) => ({ default: m.UsageStats })))
 const Overview = lazy(() => import('./pages/Overview').then((m) => ({ default: m.Overview })))
+const Connections = lazy(() => import('./pages/Connections').then((m) => ({ default: m.Connections })))
 const Models = lazy(() => import('./pages/Models').then((m) => ({ default: m.Models })))
 const Providers = lazy(() => import('./pages/Providers').then((m) => ({ default: m.Providers })))
 const Routes = lazy(() => import('./pages/Routes').then((m) => ({ default: m.Routes })))
@@ -84,6 +85,12 @@ export const router = createHashRouter([
         index: true,
         element: <Overview />,
         handle: { title: '总览' },
+        loader: authedLoader(false),
+      },
+      {
+        path: '/connections',
+        element: <Connections />,
+        handle: { title: '连接' },
         loader: authedLoader(false),
       },
       {

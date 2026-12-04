@@ -21,6 +21,7 @@ import { NETWORK_DIRECT_ID, useNetworks } from '../useNetworks'
 import { PROTOCOL_OPTIONS, protocolLabel } from '../protocols'
 import { PageHeader } from '../ui/PageHeader'
 import { DataTable } from '../ui/DataTable'
+import { StatStrip } from '../ui/StatStrip'
 import { AppModal } from '../ui/AppModal'
 import { SectionCard } from '../ui/SectionCard'
 import { StatusChip } from '../ui/StatusChip'
@@ -241,6 +242,17 @@ export function Providers() {
             </Button>
           </>
         }
+      />
+
+      <StatStrip
+        ariaLabel="供应商概况"
+        loading={loading}
+        className="mb-4 lg:grid-cols-3"
+        items={[
+          { label: '供应商数', value: providers.length },
+          { label: '启用中', value: providers.filter((p) => p.enabled).length },
+          { label: '已导入模型', value: providers.reduce((sum, p) => sum + (p.model_count ?? 0), 0) },
+        ]}
       />
 
       <div className="mb-4 flex flex-wrap items-center gap-3">

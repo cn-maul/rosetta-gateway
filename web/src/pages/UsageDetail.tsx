@@ -569,13 +569,13 @@ export function UsageDetail({
             >
               <Table.Header>
                 <Table.Column isRowHeader className="min-w-[104px] whitespace-nowrap">请求时间</Table.Column>
-                <Table.Column className="min-w-[150px]">模型</Table.Column>
                 <Table.Column className="whitespace-nowrap">状态</Table.Column>
-                {admin ? <Table.Column className="min-w-[96px] whitespace-nowrap">上游</Table.Column> : null}
+                <Table.Column className="min-w-[150px]">模型</Table.Column>
+                <Table.Column className="min-w-[112px] whitespace-nowrap">Token 用量</Table.Column>
                 <Table.Column className="whitespace-nowrap">耗时</Table.Column>
+                {admin ? <Table.Column className="min-w-[96px] whitespace-nowrap">上游</Table.Column> : null}
                 {admin ? <Table.Column className="whitespace-nowrap">用户</Table.Column> : null}
                 {showKey ? <Table.Column className="whitespace-nowrap">密钥</Table.Column> : null}
-                <Table.Column className="min-w-[112px] whitespace-nowrap">Token 用量</Table.Column>
                 {showXl ? <Table.Column className="whitespace-nowrap">模式</Table.Column> : null}
                 {showLg ? <Table.Column className="whitespace-nowrap">协议</Table.Column> : null}
                 {show2xl ? <Table.Column className="whitespace-nowrap">速度</Table.Column> : null}
@@ -586,16 +586,6 @@ export function UsageDetail({
                   <Table.Row key={h.ts + ':' + i}>
                     <Table.Cell className="whitespace-nowrap">
                       <TimeCell text={fmtTimeFull(h.ts)} />
-                    </Table.Cell>
-                    <Table.Cell className="min-w-0">
-                      <span className="flex min-w-0 flex-col">
-                        <span className="truncate font-mono" title={h.public_model || '—'}>{h.public_model || '—'}</span>
-                        {admin ? (
-                          <span className="truncate font-mono text-[11.5px] text-muted" title={h.upstream_model || '实际模型未记录'}>
-                            {h.upstream_model || '实际模型未记录'}
-                          </span>
-                        ) : null}
-                      </span>
                     </Table.Cell>
                     <Table.Cell>
                       {h.status === 'ok' ? (
@@ -617,6 +607,38 @@ export function UsageDetail({
                         </Button>
                       )}
                     </Table.Cell>
+                    <Table.Cell className="min-w-0">
+                      <span className="flex min-w-0 flex-col">
+                        <span className="truncate font-mono" title={h.public_model || '—'}>{h.public_model || '—'}</span>
+                        {admin ? (
+                          <span className="truncate font-mono text-[11.5px] text-muted" title={h.upstream_model || '实际模型未记录'}>
+                            {h.upstream_model || '实际模型未记录'}
+                          </span>
+                        ) : null}
+                      </span>
+                    </Table.Cell>
+                    <Table.Cell>
+                      <span title={tokenTitle(h)} className="flex flex-col">
+                        <span className="tabular-nums">
+                          <span aria-hidden="true" className="text-muted">↑</span>
+                          <span className="sr-only">输入</span> {fmtTokens(newInputTokens(h))}{' '}
+                          <span aria-hidden="true" className="text-muted">↓</span>
+                          <span className="sr-only">输出</span> {fmtTokens(h.output_tokens)}
+                        </span>
+                        <span className="text-[11px] text-muted">缓存命中 {fmtTokens(h.cached_tokens)}</span>
+                      </span>
+                    </Table.Cell>
+                    <Table.Cell>
+                      <span title={timingTitle(h)} className="flex items-center gap-1.5 tabular-nums">
+                        <span className={h.ttfb_ms <= 0 ? 'text-muted' : h.ttfb_ms <= 5000 ? 'text-success' : h.ttfb_ms <= 10000 ? 'text-warning' : 'text-danger'}>
+                          {h.ttfb_ms > 0 ? fmtSec(h.ttfb_ms) : '—'}
+                        </span>
+                        <span className="text-muted">/</span>
+                        <span className={totalTimeTone(h)}>
+                          {h.latency_ms > 0 ? fmtSec(h.latency_ms) : '—'}
+                        </span>
+                      </span>
+                    </Table.Cell>
                     {admin ? (
                       <Table.Cell className="whitespace-nowrap">
                         {parseRouteTrace(h.route_trace).length ? (
@@ -633,17 +655,6 @@ export function UsageDetail({
                         )}
                       </Table.Cell>
                     ) : null}
-                    <Table.Cell>
-                      <span title={timingTitle(h)} className="flex items-center gap-1.5 tabular-nums">
-                        <span className={h.ttfb_ms <= 0 ? 'text-muted' : h.ttfb_ms <= 5000 ? 'text-success' : h.ttfb_ms <= 10000 ? 'text-warning' : 'text-danger'}>
-                          {h.ttfb_ms > 0 ? fmtSec(h.ttfb_ms) : '—'}
-                        </span>
-                        <span className="text-muted">/</span>
-                        <span className={totalTimeTone(h)}>
-                          {h.latency_ms > 0 ? fmtSec(h.latency_ms) : '—'}
-                        </span>
-                      </span>
-                    </Table.Cell>
                     {admin ? (
                       <Table.Cell>
                         <span title={h.user_id || '这条记录没有归属用户'}>
@@ -658,17 +669,6 @@ export function UsageDetail({
                         </span>
                       </Table.Cell>
                     ) : null}
-                    <Table.Cell>
-                      <span title={tokenTitle(h)} className="flex flex-col">
-                        <span className="tabular-nums">
-                          <span aria-hidden="true" className="text-muted">↑</span>
-                          <span className="sr-only">输入</span> {fmtTokens(newInputTokens(h))}{' '}
-                          <span aria-hidden="true" className="text-muted">↓</span>
-                          <span className="sr-only">输出</span> {fmtTokens(h.output_tokens)}
-                        </span>
-                        <span className="text-[11px] text-muted">缓存命中 {fmtTokens(h.cached_tokens)}</span>
-                      </span>
-                    </Table.Cell>
                     {showXl ? (
                       <Table.Cell>
                         <span className="flex flex-col items-start gap-1">

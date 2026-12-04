@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { Button, ListBox, ListBoxItem, Select, SelectIndicator, SelectPopover, SelectTrigger, SelectValue, toast } from '@heroui/react'
 import { api, isAdmin, session } from '../api'
 import { confirmBox } from '../ui/confirm'
-import { copyText } from '../fmt'
+import { copyText, fmtTokens } from '../fmt'
+import { StatStrip } from '../ui/StatStrip'
 import { KeysTable } from './keys/KeysTable'
 import { KeyCreateModal, KeyEditModal } from './keys/KeyFormModals'
 import { PlainKeyModal, type PlainKeyBox } from './keys/PlainKeyModal'
@@ -299,6 +300,16 @@ export function Keys() {
             </Button>
           ) : undefined
         }
+      />
+      <StatStrip
+        items={[
+          { label: '密钥数', value: keys.length },
+          { label: '启用中', value: keys.filter((k) => k.enabled).length },
+          { label: '累计已用 Token', value: fmtTokens(keys.reduce((sum, k) => sum + k.used_tokens, 0)) },
+        ]}
+        loading={loading}
+        ariaLabel="密钥概况"
+        className="mb-4 lg:grid-cols-3"
       />
       <KeysTable
         visibleKeys={visibleKeys}

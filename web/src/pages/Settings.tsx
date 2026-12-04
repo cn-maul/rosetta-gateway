@@ -46,9 +46,9 @@ import type { PruneResult } from '../types'
 type TabKey = 'site' | 'model' | 'runtime'
 
 const TABS: { key: TabKey; label: string }[] = [
-  { key: 'site', label: '站点' },
-  { key: 'model', label: '模型默认' },
   { key: 'runtime', label: '运行时' },
+  { key: 'model', label: '模型默认' },
+  { key: 'site', label: '站点' },
   // 这里曾有一个「安全」页，放的是独立于 users 表的管理密码（另有一份凭据文件兜底）。
   // 统一认证后管理密码就是 users 表里某个用户的密码，已由「我的账号」（自助改）
   // 与「用户管理」（管理员重置）各自承担，所以整块删除 —— 不要在这里加回跳转提示之类的残件。
@@ -148,9 +148,9 @@ function fmtDur(ms: number): string {
 export function Settings() {
   const [searchParams, setSearchParams] = useSearchParams()
   const rawTab = searchParams.get('tab')
-  // 没带 ?tab= 时落在第一个页签（站点）。其它页（用量统计、用户与权限）
-  // 的默认值也都是各自列表的第一项；这里原来写死 'model'，于是点「设置」永远先
-  // 看到模型默认值，用户在地址栏里也看不出「站点」这一页存在。
+  // 没带 ?tab= 时落在第一个页签（运行时）。其它页（用量统计、用户与权限）
+  // 的默认值也都是各自列表的第一项；运行时是最高频的排障入口，放在最前，
+  // 站点标识退到最后。
   const tab: TabKey = TABS.some((t) => t.key === rawTab) ? (rawTab as TabKey) : TABS[0].key
   const setTab = (key: string) => {
     const next = new URLSearchParams(searchParams)

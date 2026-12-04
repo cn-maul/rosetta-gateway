@@ -71,6 +71,7 @@ export function AccountSettings() {
   return (
     <div>
       <PageHeader title="账号设置" />
+      <div className="flex flex-col gap-4">
       <SectionCard title="Token 配额" description="按 token 计量；0 表示不限">
         <div className="flex flex-wrap items-baseline gap-2.5 text-[13px]">
           <span className="text-muted">已用</span>
@@ -127,6 +128,7 @@ export function AccountSettings() {
           </div>
         </form>
       </SectionCard>
+      </div>
     </div>
   )
 }

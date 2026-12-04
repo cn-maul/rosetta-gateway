@@ -52,7 +52,7 @@ test('每个 Tabs 都包了 ListContainer，每个 Tab 都带 Indicator', () => 
   assert.deepEqual(problems, [], problems.join('\n'))
 })
 
-test('设置页默认落在第一个页签（站点），不是模型默认', () => {
+test('设置页默认落在第一个页签（运行时），不是模型默认', () => {
   const src = readFileSync(join(SRC, 'pages/Settings.tsx'), 'utf8')
   // 形如：TABS.some((t) => t.key === rawTab) ? (rawTab as TabKey) : TABS[0].key
   const line = src.split('\n').find((l) => l.includes('const tab: TabKey'))
@@ -65,7 +65,7 @@ test('设置页默认落在第一个页签（站点），不是模型默认', ()
     /:\s*TABS\[0\]\.key\s*$/.test(line.trim()),
     `设置页默认页签应取 TABS[0].key：${line.trim()}`,
   )
-  // 首项必须是站点，否则「默认第一个」与用户预期不符。
+  // 首项必须是运行时，否则「默认第一个」与用户预期不符。
   const firstKey = src.match(/\{\s*key:\s*'([a-z]+)'\s*,\s*label:/)?.[1]
-  assert.equal(firstKey, 'site', `TABS 首项应是站点，实际 ${firstKey}`)
+  assert.equal(firstKey, 'runtime', `TABS 首项应是运行时，实际 ${firstKey}`)
 })

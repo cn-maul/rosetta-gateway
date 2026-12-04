@@ -9,10 +9,11 @@ import {
   Server,
   Settings,
   Users,
+  Waypoints,
   type LucideIcon,
 } from 'lucide-react'
 
-// 侧栏导航：按使用频率组织（P1 登录即答案——高频入口排前面，组名是任务
+// 侧栏导航：按监控优先组织（总览与用量/日志等高频监控入口排最前，组名是任务
 // 语义不是页面类型）。/users 与 /keys 共用同一组件，高亮、标题、h1 必须
 // 跟当前页签走（见 Shell 的 activeNavTo）。
 export interface NavItem {
@@ -31,8 +32,9 @@ export const ADMIN_NAV: NavGroup[] = [
     label: '监控',
     items: [
       { to: '/', label: '总览', icon: LayoutDashboard },
-      { to: '/history', label: '调用日志', icon: FileText },
+      { to: '/connections', label: '连接', icon: Waypoints },
       { to: '/usage', label: '用量统计', icon: ChartColumn },
+      { to: '/history', label: '调用日志', icon: FileText },
     ],
   },
   {
@@ -47,8 +49,8 @@ export const ADMIN_NAV: NavGroup[] = [
   {
     label: '访问与权限',
     items: [
-      { to: '/users', label: '用户与权限', icon: Users },
       { to: '/keys', label: 'API 密钥', icon: KeyRound },
+      { to: '/users', label: '用户与权限', icon: Users },
     ],
   },
   {
@@ -63,11 +65,12 @@ export const USER_NAV: NavGroup[] = [
   {
     label: '我的工作台',
     items: [
-      { to: '/', label: '我的总览', icon: LayoutDashboard },
-      { to: '/models', label: '可用模型', icon: Box },
+      { to: '/', label: '总览', icon: LayoutDashboard },
+      { to: '/connections', label: '连接', icon: Waypoints },
       { to: '/keys', label: 'API 密钥', icon: KeyRound },
-      { to: '/history', label: '调用日志', icon: FileText },
+      { to: '/models', label: '可用模型', icon: Box },
       { to: '/usage', label: '用量统计', icon: ChartColumn },
+      { to: '/history', label: '调用日志', icon: FileText },
     ],
   },
 ]

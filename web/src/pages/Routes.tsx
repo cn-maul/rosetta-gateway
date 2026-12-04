@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
+import { ChevronRight } from 'lucide-react'
 import {
   Button,
   Input,
@@ -16,13 +17,21 @@ import {
   TextField,
   toast,
 } from '@heroui/react'
+import { Button as AriaButton } from 'react-aria-components'
 import { api } from '../api'
 import { PageHeader } from '../ui/PageHeader'
 import { DataTable } from '../ui/DataTable'
+import { StatStrip } from '../ui/StatStrip'
 import { AppModal } from '../ui/AppModal'
 import { StatusChip } from '../ui/StatusChip'
 import { confirmBox } from '../ui/confirm'
-import type { RouteCatalogEntry, RouteCatalogProvider, RouteTargetInput, UpstreamModel } from '../types'
+import type {
+  RouteCatalogEntry,
+  RouteCatalogProvider,
+  RouteTargetInput,
+  UpstreamModel,
+  UsageHistoryEntry,
+} from '../types'
 
 const is401 = (e: unknown): boolean => (e as { status?: number }).status === 401
 
@@ -48,6 +57,83 @@ function blankTarget(init?: Partial<TargetRow>): TargetRow {
   return { provider_id: '', upstream_model_id: '', enabled: true, ...init }
 }
 
+interface TargetStat {
+  calls: number
+  ok: number
+  lastTs: number
+  lastOkTs: number
+}
+
+function targetStatKey(publicName: string, providerId: string, modelId: string): string {
+  return publicName + '\0' + providerId + '\0' + modelId
+}
+
+/** 最近 24h 调用按 (公开名, 上游, 实际模型) 聚合；成功指 status === 'ok'。 */
+function aggregateTargetStats(rows: UsageHistoryEntry[]): Map<string, TargetStat> {
+  const stats = new Map<string, TargetStat>()
+  for (const h of rows) {
+    const key = targetStatKey(h.public_model, h.provider_id, h.upstream_model)
+    let s = stats.get(key)
+    if (!s) {
+      s = { calls: 0, ok: 0, lastTs: 0, lastOkTs: 0 }
+      stats.set(key, s)
+    }
+    s.calls += 1
+    if (h.ts > s.lastTs) s.lastTs = h.ts
+    if (h.status === 'ok') {
+      s.ok += 1
+      if (h.ts > s.lastOkTs) s.lastOkTs = h.ts
+    }
+  }
+  return stats
+}
+
+/** 与 Connections 页同口径：近期用相对时间；正常只有 24h 数据，不会走到更远的分支。 */
+function relativeTime(ts: number, now: number): string {
+  if (!ts) return '—'
+  const diff = Math.max(0, now - ts)
+  const minute = 60_000
+  if (diff < minute) return '刚刚'
+  if (diff < 60 * minute) return `${Math.floor(diff / minute)} 分钟前`
+  if (diff < 24 * 60 * minute) return `${Math.floor(diff / (60 * minute))} 小时前`
+  return `${Math.floor(diff / (24 * 60 * minute))} 天前`
+}
+
+/**
+ * 当前目标：启用目标中 lastOkTs 最大者；都没有成功记录时取第一个启用目标，
+ * 再退到链首。返回 undefined 只发生在目标链为空时。
+ */
+function currentTargetId(
+  targets: RouteCatalogEntry['targets'],
+  publicName: string,
+  mmap: Record<string, UpstreamModel>,
+  stats: Map<string, TargetStat>,
+): string | undefined {
+  const enabled = targets.filter((t) => t.enabled)
+  const pool = enabled.length ? enabled : targets
+  let best: (typeof targets)[number] | undefined
+  let bestTs = 0
+  for (const t of pool) {
+    const modelId = mmap[t.upstream_model_id]?.model_id
+    if (!modelId) continue
+    const s = stats.get(targetStatKey(publicName, t.provider_id, modelId))
+    if (s && s.lastOkTs > bestTs) {
+      bestTs = s.lastOkTs
+      best = t
+    }
+  }
+  if (best) return best.id
+  return (enabled[0] ?? targets[0])?.id
+}
+
+// 新建/编辑路由时的常用链路预设：只调整目标行数与故障转移开关，
+// 不改动已选好的 provider/model，也不影响保存请求的结构。
+const CHAIN_PRESETS = [
+  { key: 'single', label: '单目标', hint: '1 个目标，不用切换', minTargets: 1, failover: false },
+  { key: 'primary-backup', label: '主备', hint: '2 个目标，坏了换下一个', minTargets: 2, failover: true },
+  { key: 'chain', label: '链式', hint: '3 个目标，按顺序依次尝试', minTargets: 3, failover: true },
+] as const
+
 export function Routes() {
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
@@ -58,7 +144,16 @@ export function Routes() {
   const [providers, setProviders] = useState<RouteCatalogProvider[]>([])
   // upstream_models.id（短哈希外键）→ 模型对象；Resolve 时拿的是这个外键
   const [mmap, setMmap] = useState<Record<string, UpstreamModel>>({})
+  // 最近 24h 调用聚合，仅用于推断「当前」目标；拉取失败时保持空表，不影响路由列表。
+  const [targetStats, setTargetStats] = useState<Map<string, TargetStat>>(new Map())
   const [pending, setPending] = useState<Set<string>>(new Set())
+  // 手动切换首选后的本地「当前」覆盖：routeId → target 稳定键
+  // （provider_id + '\0' + upstream_model_id）。保存后目标行会被重建、id 变化，
+  // 因此不能记 targetId。刷新/重进页面后自然回到基于最近成功调用的推断，符合
+  // 「切换后立即高亮、之后以实际流量为准」的预期。
+  const [manualCurrent, setManualCurrent] = useState<Record<string, string>>({})
+  // 与启停/删除的 pending 分开：切换走的是目标链整体替换，二者不应互相干扰。
+  const [switching, setSwitching] = useState<Set<string>>(new Set())
   const [editor, setEditor] = useState<{
     open: boolean
     route?: RouteCatalogEntry
@@ -178,6 +273,20 @@ export function Routes() {
       setRoutes(catalog.routes)
       setProviders(catalog.providers)
       setMmap(Object.fromEntries(catalog.models.map((m) => [m.id, m])))
+
+      // 额外拉一次最近 24h 调用历史，用来推断每条链路当前实际命中的目标。
+      // 失败静默：统计只是强调信息，不能把已经加载好的路由列表带进错误态。
+      try {
+        const now = Date.now()
+        const page = await api.usageHistory(1, 1000, 0, undefined, {
+          from: now - 24 * 3600_000,
+          to: now,
+        })
+        if (seq !== loadSeqRef.current) return
+        setTargetStats(aggregateTargetStats(page.records))
+      } catch {
+        if (seq === loadSeqRef.current) setTargetStats(new Map())
+      }
     } catch (e) {
       if (seq !== loadSeqRef.current) return
       if (is401(e)) return
@@ -203,6 +312,44 @@ export function Routes() {
       else next.delete(id)
       return next
     })
+  }
+
+  const setSwitchingId = (id: string, on: boolean) => {
+    setSwitching((prev) => {
+      const next = new Set(prev)
+      if (on) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }
+
+  // 点击链上某个目标 → 把它挪到链首（position 1），其余目标保持相对顺序。
+  const switchPrimary = async (r: RouteCatalogEntry, t: RouteCatalogEntry['targets'][number]) => {
+    if (switching.has(r.id) || pending.has(r.id)) return
+    const chain = [...r.targets].toSorted((a, b) => a.position - b.position)
+    if (chain[0]?.id === t.id) return
+    const ok = await confirmBox({
+      title: `切换「${r.public_name}」的首选上游？`,
+      body: `后续请求将先走「${t.provider_name} / ${t.model_id}」；它失败时仍按链转移到其他目标。`,
+      confirmLabel: '切换',
+    })
+    if (!ok || switching.has(r.id)) return
+    setSwitchingId(r.id, true)
+    try {
+      const next: RouteTargetInput[] = [t, ...chain.filter((x) => x.id !== t.id)].map((x) => ({
+        provider_id: x.provider_id,
+        upstream_model_id: x.upstream_model_id,
+        enabled: x.enabled,
+      }))
+      await api.saveRouteTargets(r.id, next)
+      toast.success('已切换首选上游')
+      await load()
+      setManualCurrent((prev) => ({ ...prev, [r.id]: t.provider_id + '\u0000' + t.upstream_model_id }))
+    } catch (e) {
+      if (!is401(e)) toast.danger('切换失败：' + (e as Error).message)
+    } finally {
+      setSwitchingId(r.id, false)
+    }
   }
 
   const toggleRoute = async (r: RouteCatalogEntry) => {
@@ -275,6 +422,17 @@ export function Routes() {
         }
       />
 
+      <StatStrip
+        ariaLabel="路由概况"
+        loading={loading}
+        className="mb-4 lg:grid-cols-3"
+        items={[
+          { label: '路由数', value: routes.length },
+          { label: '启用中', value: routes.filter((r) => r.enabled).length },
+          { label: '故障转移', value: routes.filter((r) => r.failover_enabled).length },
+        ]}
+      />
+
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <TextField aria-label="搜索路由" value={searchDraft} onChange={setSearchDraft} className="min-w-[220px] flex-1">
           <Input type="search" placeholder="搜索路由名、当前模型或上游" autoComplete="off" />
@@ -312,6 +470,10 @@ export function Routes() {
         </span>
       </div>
 
+      <p className="text-muted mb-3 text-xs">
+        “当前”按最近 24h 最近一次成功调用判定；目标熔断 60 秒后会自动回试，期间流量落到下一个可用目标。
+      </p>
+
       <DataTable
         label="路由列表"
         loading={loading}
@@ -336,80 +498,163 @@ export function Routes() {
           )
         }
       >
-        <Table aria-label="路由列表">
-          <Table.ScrollContainer>
-            <Table.Content className="min-w-[880px]">
-              <Table.Header>
-                <Table.Column isRowHeader>路由名</Table.Column>
-                <Table.Column>首选目标</Table.Column>
-                <Table.Column>上游数</Table.Column>
-                <Table.Column>故障转移</Table.Column>
-                <Table.Column>启用</Table.Column>
-                <Table.Column>操作</Table.Column>
-              </Table.Header>
-              <Table.Body>
-                {filtered.map((r) => {
-                  const issue = targetIssue(providerMap, mmap, r.provider_id, r.upstream_model_id)
-                  return (
-                    <Table.Row key={r.id}>
-                      <Table.Cell>
-                        <span className="font-mono text-[13px]">{r.public_name}</span>
-                      </Table.Cell>
-                      <Table.Cell>
-                        <div>{providerMap[r.provider_id]?.name ?? r.provider_id}</div>
-                        <div className="text-muted font-mono text-xs">{modelLabel(r)}</div>
-                        {issue ? (
-                          <p className="bg-warning-soft text-warning-soft-foreground mt-1 rounded px-2 py-1 text-xs">
-                            {issue}
-                          </p>
-                        ) : null}
-                      </Table.Cell>
-                      <Table.Cell className="text-right">{r.chain.total} 个</Table.Cell>
-                      <Table.Cell>
-                        <Switch
-                          isSelected={r.failover_enabled}
-                          isDisabled={pending.has(r.id)}
-                          aria-label={`${r.failover_enabled ? '关闭' : '开启'} ${r.public_name} 的故障转移`}
-                          onChange={() => void toggleFailover(r)}
-                        >
-                          <Switch.Content>
-                            <Switch.Control>
-                              <Switch.Thumb />
-                            </Switch.Control>
-                          </Switch.Content>
-                        </Switch>
-                      </Table.Cell>
-                      <Table.Cell>
-                        <Switch
-                          isSelected={r.enabled}
-                          isDisabled={pending.has(r.id)}
-                          aria-label={`${r.enabled ? '停用' : '启用'} ${r.public_name}`}
-                          onChange={() => void toggleRoute(r)}
-                        >
-                          <Switch.Content>
-                            <Switch.Control>
-                              <Switch.Thumb />
-                            </Switch.Control>
-                          </Switch.Content>
-                        </Switch>
-                      </Table.Cell>
-                      <Table.Cell>
-                        <div className="flex items-center gap-1">
-                          <Button variant="tertiary" size="sm" onPress={() => setEditor({ open: true, route: r })}>
-                            编辑
-                          </Button>
-                          <Button variant="ghost" size="sm" isDisabled={pending.has(r.id)} onPress={() => void removeRoute(r)}>
-                            删除
-                          </Button>
-                        </div>
-                      </Table.Cell>
-                    </Table.Row>
-                  )
-                })}
-              </Table.Body>
-            </Table.Content>
-          </Table.ScrollContainer>
-        </Table>
+        <div className="space-y-3" role="list" aria-label="路由列表">
+          {filtered.map((r) => {
+            const issue = targetIssue(providerMap, mmap, r.provider_id, r.upstream_model_id)
+            const chainTargets = [...r.targets].toSorted((a, b) => a.position - b.position)
+            const currentId = currentTargetId(chainTargets, r.public_name, mmap, targetStats)
+            const now = Date.now()
+            return (
+              <div
+                key={r.id}
+                role="listitem"
+                className="rounded-xl border border-separator bg-surface p-4"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="truncate font-mono text-[15px] font-semibold">{r.public_name}</span>
+                    <StatusChip tone={r.enabled ? 'ok' : 'dim'}>{r.enabled ? '启用' : '停用'}</StatusChip>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="flex items-center gap-1.5">
+                      <span className="text-muted text-xs">故障转移</span>
+                      <Switch
+                        isSelected={r.failover_enabled}
+                        isDisabled={pending.has(r.id)}
+                        aria-label={`${r.failover_enabled ? '关闭' : '开启'} ${r.public_name} 的故障转移`}
+                        onChange={() => void toggleFailover(r)}
+                      >
+                        <Switch.Content>
+                          <Switch.Control>
+                            <Switch.Thumb />
+                          </Switch.Control>
+                        </Switch.Content>
+                      </Switch>
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      <span className="text-muted text-xs">启用</span>
+                      <Switch
+                        isSelected={r.enabled}
+                        isDisabled={pending.has(r.id)}
+                        aria-label={`${r.enabled ? '停用' : '启用'} ${r.public_name}`}
+                        onChange={() => void toggleRoute(r)}
+                      >
+                        <Switch.Content>
+                          <Switch.Control>
+                            <Switch.Thumb />
+                          </Switch.Control>
+                        </Switch.Content>
+                      </Switch>
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Button variant="tertiary" size="sm" onPress={() => setEditor({ open: true, route: r })}>
+                        编辑
+                      </Button>
+                      <Button variant="ghost" size="sm" isDisabled={pending.has(r.id)} onPress={() => void removeRoute(r)}>
+                        删除
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-3 flex items-center gap-2 overflow-x-auto pb-1">
+                  {chainTargets.length === 0 ? (
+                    <div className="flex items-center gap-2 text-sm text-muted">
+                      尚未配置目标链
+                      <Button variant="tertiary" size="sm" onPress={() => setEditor({ open: true, route: r })}>
+                        配置目标
+                      </Button>
+                    </div>
+                  ) : (
+                    chainTargets.map((t, i) => {
+                      const standby = !r.failover_enabled && i > 0
+                      const manualKey = manualCurrent[r.id]
+                      const isCurrent = manualKey
+                        ? `${t.provider_id}\u0000${t.upstream_model_id}` === manualKey
+                        : t.id === currentId
+                      const modelId = mmap[t.upstream_model_id]?.model_id
+                      const stat = modelId
+                        ? targetStats.get(targetStatKey(r.public_name, t.provider_id, modelId))
+                        : undefined
+                      const usageText =
+                        stat && stat.calls > 0
+                          ? `已用 ${stat.calls} 次 · 最近 ${relativeTime(stat.lastTs, now)}`
+                          : '近 24h 无调用'
+                      return (
+                        <Fragment key={t.id}>
+                          {i > 0 ? (
+                            <ChevronRight
+                              aria-hidden
+                              className={`size-4 shrink-0 ${r.failover_enabled ? 'text-muted' : 'text-muted opacity-40'}`}
+                            />
+                          ) : null}
+                          <AriaButton
+                            type="button"
+                            isDisabled={
+                              switching.has(r.id) ||
+                              !t.enabled ||
+                              (i === 0 && t.enabled)
+                            }
+                            {...{
+                              title: switching.has(r.id)
+                                ? undefined
+                                : !t.enabled
+                                  ? '目标已停用，请先在编辑里启用'
+                                  : i === 0
+                                    ? '已经是首选上游'
+                                    : `将 ${t.provider_name} / ${t.model_id} 切换为 ${r.public_name} 的首选上游`,
+                            }}
+                            aria-label={`将 ${t.provider_name} / ${t.model_id} 切换为 ${r.public_name} 的首选上游`}
+                            onClick={() => void switchPrimary(r, t)}
+                            className={`flex min-w-[160px] shrink-0 cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-left hover:border-accent/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:cursor-default ${
+                              isCurrent
+                                ? 'border-accent bg-accent-soft'
+                                : 'border-separator bg-surface-secondary'
+                            } ${standby || !t.enabled ? 'opacity-50' : ''} ${
+                              switching.has(r.id) ? 'opacity-50' : ''
+                            }`}
+                          >
+                            <span
+                              className={`grid size-6 shrink-0 place-items-center rounded-md text-xs font-semibold ${
+                                isCurrent ? 'bg-accent text-accent-foreground' : 'bg-surface text-muted'
+                              }`}
+                            >
+                              {i + 1}
+                            </span>
+                            <span className="min-w-0">
+                              <span className="block truncate text-[13px] font-medium">{t.provider_name}</span>
+                              <span className="text-muted block truncate font-mono text-xs">{t.model_id}</span>
+                              <span className="text-muted block truncate text-[10.5px] leading-tight">
+                                {usageText}
+                              </span>
+                            </span>
+                            {isCurrent ? <StatusChip tone="ok">当前</StatusChip> : null}
+                            {!t.enabled ? <StatusChip tone="dim">已停用</StatusChip> : null}
+                          </AriaButton>
+                        </Fragment>
+                      )
+                    })
+                  )}
+                  {!r.failover_enabled && chainTargets.length > 1 ? (
+                    <span className="bg-surface-secondary text-muted shrink-0 rounded-full border border-separator px-2 py-0.5 text-[11px]">
+                      故障转移未启用
+                    </span>
+                  ) : null}
+                </div>
+
+                {chainTargets.length > 0 ? (
+                  <p className="text-muted mt-2 text-[11px]">
+                    点击任一上游可切换为首选；失败仍按链转移。
+                  </p>
+                ) : null}
+
+                {issue ? (
+                  <p className="bg-warning-soft text-warning-soft-foreground mt-2 rounded px-2 py-1 text-xs">{issue}</p>
+                ) : null}
+              </div>
+            )
+          })}
+        </div>
       </DataTable>
 
       <RouteEditor
@@ -588,6 +833,19 @@ function RouteEditor({
 
   const addTarget = () => setTargets((prev) => [...prev, blankTarget()])
 
+  const applyPreset = (preset: (typeof CHAIN_PRESETS)[number]) => {
+    if (chainBlocked) return
+    setFailoverEnabled(preset.failover)
+    setTargets((prev) => {
+      if (preset.minTargets === 1) return prev.length ? prev.slice(0, 1) : [blankTarget()]
+      if (prev.length >= preset.minTargets) return prev
+      return [
+        ...prev,
+        ...Array.from({ length: preset.minTargets - prev.length }, () => blankTarget()),
+      ]
+    })
+  }
+
   const removeTarget = (i: number) => {
     if (targets.length <= 1) {
       toast.danger('至少保留一个上游目标')
@@ -741,6 +999,29 @@ function RouteEditor({
             <Label>公开模型名 *</Label>
             <Input placeholder="gpt-4o" className="font-mono" autoComplete="off" disabled={chainBlocked} />
           </TextField>
+        </div>
+
+        <div className="mb-4">
+          <span className="text-muted mb-2 block text-xs">常用链路预设</span>
+          <div className="flex flex-wrap gap-2">
+            {CHAIN_PRESETS.map((preset) => (
+              <div
+                key={preset.key}
+                className="border-separator flex items-center gap-2 rounded-lg border px-2.5 py-1.5"
+              >
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  isDisabled={chainBlocked}
+                  aria-label={`应用「${preset.label}」链路预设`}
+                  onPress={() => applyPreset(preset)}
+                >
+                  {preset.label}
+                </Button>
+                <span className="text-muted text-xs">{preset.hint}</span>
+              </div>
+            ))}
+          </div>
         </div>
 
         <div>

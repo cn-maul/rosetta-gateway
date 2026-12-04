@@ -46,11 +46,11 @@ import {
 } from '../ui/chart'
 
 /**
- * 总览：先回答「走势」，再回答「稳不稳/慢在哪」，最后才给精确数字。
+ * 总览：重要数据在前——首屏先给核心指标，再回答「走势」，最后才给拆解。
  *
  * 图表是主视图而不是装饰：曲线负责形状（哪天断流、成本是否同步上涨），
- * 结果环负责质量问题，性能图把「慢在等首字」与「慢在吐字」拆开。七项指标
- * 收成底部一条紧凑读数，既保留精确值，又不让七个同尺寸大卡占掉首屏。
+ * 结果环负责质量问题，性能图把「慢在等首字」与「慢在吐字」拆开。顶部四项
+ * 核心读数先给结论，趋势与拆解负责解释，避免精确值重复出现在页面底部。
  *
  * 点击趋势桶会进入调用日志——图形发现问题，日志继续定位，这是本次重塑的核心
  * 动线。时间区间仍严格共用 range.ts，图表、指标和日志说的是同一段时间。
@@ -91,7 +91,7 @@ function successRate(s: Stats): number {
 export function Overview() {
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
-  const [lastRange, setLastRange] = usePersistedState<RangeKey>('overview.range', '3d', oneOf(RANGE_KEYS))
+  const [lastRange, setLastRange] = usePersistedState<RangeKey>('overview.range', '7d', oneOf(RANGE_KEYS))
   const [lastMetric, setLastMetric] = usePersistedState<TrendMetric>(
     'overview.metric',
     'tokens',
@@ -235,9 +235,11 @@ export function Overview() {
         </Alert>
       ) : null}
 
+      <OverviewKPI stats={stats} loading={statsLoading} />
+
       {/* 侧栏 300px 在 lg 就够放，不必等到 xl：否则 1024–1280 的笔记本上
           环形图会独占一整行，卡片里大片留白。 */}
-      <div className="grid items-stretch gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
+      <div className="mt-4 grid items-stretch gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
         <SectionCard
           title="调用趋势"
           description="点击任意时间点，带着同一区间进入调用日志"
@@ -264,7 +266,7 @@ export function Overview() {
           }
         >
           {trendLoading && !byDay ? (
-            <SkeletonBlock className="h-[300px] w-full" />
+            <SkeletonBlock className="h-[320px] w-full" />
           ) : trendErr && !byDay ? (
             <Alert status="danger">
               <Alert.Content>
@@ -300,9 +302,6 @@ export function Overview() {
         </SectionCard>
       </div>
 
-      <div className="mt-4">
-        <Metrics stats={stats} loading={statsLoading} />
-      </div>
     </>
   )
 }
@@ -342,11 +341,11 @@ function TrendChart({
   return (
     <div role="img" aria-label={`${metricLabel(metric)}趋势，共 ${buckets.length} 个时间桶`}>
       {emptyText ? (
-        <div className="flex h-[300px] items-center justify-center">
+        <div className="flex h-[320px] items-center justify-center">
           <ChartEmpty text={emptyText} />
         </div>
       ) : (
-      <ResponsiveContainer width="100%" height={300}>
+      <ResponsiveContainer width="100%" height={320}>
         <ComposedChart
           data={data}
           margin={{ top: 10, right: 8, bottom: 0, left: -10 }}
@@ -584,36 +583,34 @@ function CacheChart({ stats, loading }: { stats: Stats | null; loading: boolean 
   )
 }
 
-function Metrics({ stats, loading }: { stats: Stats | null; loading: boolean }) {
-  if (loading && !stats) {
-    return (
-      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-separator bg-separator md:grid-cols-3 lg:grid-cols-6" role="status" aria-label="正在读取指标">
-        {Array.from({ length: 6 }, (_, i) => (
-          <div key={i} className="bg-surface p-3.5">
-            <SkeletonBlock className="h-3 w-14" />
-            <SkeletonBlock className="mt-2 h-6 w-20" />
-          </div>
-        ))}
-      </div>
-    )
-  }
-  if (!stats) return null
-  const denom = stats.success_count + stats.error_count
-  const rate = successRate(stats)
+function OverviewKPI({ stats, loading }: { stats: Stats | null; loading: boolean }) {
+  const denom = stats ? stats.success_count + stats.error_count : 0
+  const rate = stats ? successRate(stats) : 0
+  const hasGen = !!stats && stats.gen_samples > 0
+  const hasTtfb = !!stats && stats.ttfb_samples > 0
   const items = [
-    { label: '请求数', value: fmtNum(stats.total_requests) },
-    { label: 'Token', value: fmtTokens(stats.total_tokens) },
+    { label: '请求数', value: stats ? fmtNum(stats.total_requests) : '—' },
+    { label: 'Token', value: stats ? fmtTokens(stats.total_tokens) : '—' },
     {
       label: '成功率',
-      value: denom > 0 ? `${fmtPercent(rate)}%` : '—',
-      tone: denom > 0 && rate < 0.95 ? ('warning' as const) : undefined,
+      value: stats && denom > 0 ? `${fmtPercent(rate)}%` : '—',
+      tone: stats && denom > 0 && rate < 0.95 ? ('warning' as const) : undefined,
     },
     {
-      label: 'TPS',
-      value: stats.throughput_samples > 0 ? `${fmtSpeed(stats.avg_tokens_per_sec)} t/s` : '—',
+      label: '平均耗时',
+      value: stats && hasGen ? `${fmtSec(stats.avg_gen_ms)}s` : '—',
+      hint: stats
+        ? `首字 ${hasTtfb ? `${fmtSec(stats.avg_ttfb_ms)}s` : '—'} · 生成 ${hasGen ? `${fmtSec(stats.avg_gen_ms)}s` : '—'}`
+        : undefined,
     },
-    { label: '首字延迟', value: stats.ttfb_samples > 0 ? `${fmtSec(stats.avg_ttfb_ms)}s` : '—' },
-    { label: '生成耗时', value: stats.gen_samples > 0 ? `${fmtSec(stats.avg_gen_ms)}s` : '—' },
   ]
-  return <StatStrip ariaLabel="总览精确指标" className="lg:grid-cols-6" items={items} />
+  return (
+    <StatStrip
+      ariaLabel="核心指标"
+      className="lg:grid-cols-4"
+      loading={loading}
+      items={items}
+    />
+  )
 }
+

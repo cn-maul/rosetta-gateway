@@ -394,7 +394,7 @@ export function ProviderDetail() {
   const editingModel = modelModal.editing
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-4">
       <PageHeader
         title={provider?.name ?? '上游详情'}
         breadcrumb={
@@ -478,7 +478,7 @@ export function ProviderDetail() {
                并排后首屏能同时看到「这个上游是谁」和「它现在用哪把 key」），
                模型表独占下一行（五列、可能几十行，占满才不用横向滚动）。
                */}
-          <div className="grid items-start gap-5">
+          <div className="grid items-start gap-4">
             <ProviderOverviewCard
               provider={provider}
               networks={networks}

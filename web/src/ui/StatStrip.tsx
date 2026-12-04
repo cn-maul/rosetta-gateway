@@ -27,7 +27,7 @@ export function StatStrip({
   return (
     <div
       className={
-        'grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-separator bg-separator md:grid-cols-4 ' +
+        'grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-separator bg-separator md:grid-cols-4 ' +
         className
       }
       role="group"
@@ -35,11 +35,11 @@ export function StatStrip({
       aria-busy={loading || undefined}
     >
       {items.map((item) => (
-        <div key={item.label} className="bg-surface px-3.5 py-3">
-          <div className="text-muted text-[11px]">{item.label}</div>
+        <div key={item.label} className="bg-surface px-4 py-3.5">
+          <div className="text-muted text-[11.5px]">{item.label}</div>
           <div
             className={
-              'mt-1 text-[17px] leading-tight font-semibold tabular-nums ' +
+              'mt-1 text-[24px] leading-none font-semibold tabular-nums ' +
               (item.tone === 'warning' ? 'text-warning ' : '') +
               (item.tone === 'danger' ? 'text-danger ' : '')
             }

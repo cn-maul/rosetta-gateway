@@ -117,13 +117,13 @@ export function Shell() {
           'flex shrink-0 flex-col border-separator border-r bg-surface transition-[width] ' +
           (narrow
             ? 'fixed inset-y-0 left-0 z-40 bg-background shadow-xl ' +
-              (narrowOpen ? 'w-56' : 'w-14')
+              (narrowOpen ? 'w-[232px]' : 'w-14')
             : '') +
           ' ' +
-          (railCollapsed ? 'w-14' : 'w-56')
+          (railCollapsed ? 'w-14' : 'w-[232px]')
         }
       >
-        <div className="flex items-center gap-2.5 px-3 py-4">
+        <div className="flex items-center gap-2.5 px-3 py-2.5">
           <BrandMark size={36} />
           {!railCollapsed && (
             <div className="min-w-0">
@@ -154,7 +154,7 @@ export function Shell() {
                       'mb-0.5 flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm ' +
                       (railCollapsed ? 'justify-center' : '') +
                       (active
-                        ? ' bg-accent-soft text-accent-soft-foreground font-semibold'
+                        ? ' bg-accent-soft text-accent-soft-foreground font-semibold shadow-[inset_3px_0_0_var(--accent)]'
                         : ' text-muted hover:bg-surface-secondary/60 hover:text-foreground')
                     }
                   >

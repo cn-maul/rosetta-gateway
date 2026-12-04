@@ -14,7 +14,7 @@
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
   /* 全站常量做成令牌，避免各页写 max-w-[1180px] 之类魔法值 */
-  --container-app: 1360px;
+  --container-app: 1440px;
   --spacing-gutter: clamp(1rem, 2.2vw, 2rem);
 
   /* 滚动条改成细轨：宽表的横向滚动条原来是一整条灰带，压在最后一行下面，
@@ -69,13 +69,13 @@ body {
   --accent: oklch(0.55 0.14 188);
   --accent-soft: color-mix(in oklab, var(--accent) 12%, transparent);
   --accent-soft-foreground: color-mix(in oklab, var(--accent) 82%, var(--foreground) 18%);
-  --background: oklch(0.975 0.006 240);
+  --background: oklch(0.972 0.005 250);
   --foreground: oklch(0.27 0.025 250);
-  --surface: oklch(0.995 0.002 240);
-  --surface-secondary: oklch(0.955 0.008 240);
-  --surface-tertiary: oklch(0.935 0.01 240);
-  --border: oklch(0.89 0.012 240);
-  --separator: oklch(0.915 0.01 240);
+  --surface: oklch(0.998 0.002 250);
+  --surface-secondary: oklch(0.958 0.007 250);
+  --surface-tertiary: oklch(0.938 0.009 250);
+  --border: oklch(0.885 0.012 250);
+  --separator: oklch(0.91 0.01 250);
   --muted: oklch(0.51 0.025 245);
   --success: oklch(0.58 0.12 166);
   --warning: oklch(0.68 0.13 70);
@@ -83,8 +83,8 @@ body {
   /* 图表语义色：速度与主用量分开。 */
   --info: oklch(0.57 0.11 250);
   --default: oklch(0.94 0.008 240);
-  --radius: 0.5rem;
-  --surface-shadow: none;
+  --radius: 0.625rem;
+  --surface-shadow: 0 1px 2px oklch(0.2 0.02 250 / 0.04), 0 10px 30px -24px oklch(0.2 0.02 250 / 0.25);
   --field-shadow: none;
   --field-background: var(--surface-secondary);
   --field-border: var(--border);
@@ -94,13 +94,14 @@ body {
   --accent: oklch(0.76 0.13 182);
   --accent-soft: color-mix(in oklab, var(--accent) 14%, transparent);
   --accent-soft-foreground: color-mix(in oklab, var(--accent) 82%, var(--foreground) 18%);
-  --background: oklch(0.17 0.014 250);
+  --background: oklch(0.165 0.014 250);
   --foreground: oklch(0.94 0.008 240);
-  --surface: oklch(0.215 0.017 250);
+  --surface: oklch(0.218 0.017 250);
   --overlay: var(--surface);
-  --surface-secondary: oklch(0.25 0.018 250);
+  --surface-secondary: oklch(0.255 0.018 250);
   --surface-tertiary: oklch(0.285 0.018 250);
-  --border: oklch(0.34 0.018 250);
+  --border: oklch(0.345 0.018 250);
+  --surface-shadow: none;
   --separator: oklch(0.3 0.018 250);
   --muted: oklch(0.7 0.018 245);
   --success: oklch(0.76 0.11 166);
