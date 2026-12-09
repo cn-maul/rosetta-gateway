@@ -68,6 +68,14 @@ export function Providers() {
   const [pending, setPending] = useState<Set<string>>(new Set())
   const [createOpen, setCreateOpen] = useState(false)
   const loadSeqRef = useRef(0)
+  // 连接协议实测：`testingAll` 是顶部「测试全部连接」，`testingConn` 是行内单测。
+  // 绿点读的是 providers.connection_health，必须真的探一次才有结论。
+  const [testingAll, setTestingAll] = useState(false)
+  const [testingConn, setTestingConn] = useState<Set<string>>(new Set())
+  // 从未测过连接的上游，进页面后自动补测一次：绿点本该是「事实」，
+  // 不该要求用户先知道去哪个按钮点。结果落库，之后不再重复。
+  const [autoProbing, setAutoProbing] = useState(false)
+  const autoProbedRef = useRef<Set<string>>(new Set())
 
   // 网络清单不参与 load() 的成败判定：它只是展示辅助（行内的网络名与
   // 新建表单的下拉），读不到时那两处退化即可，不该让整页变成错误态。
@@ -146,6 +154,54 @@ export function Providers() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  /**
+   * 自动补测「还没有连接健康记录」的上游。
+   *
+   * 为什么值得在列表页自动做：绿点的语义是「这条协议实测通过」，而用户
+   * 面对一张全灰的表并不知道要先点测试。自动测一次、结果落库，之后每次
+   * 进页面都直接是绿的，且**不会重复外呼**（有记录就不再测）。
+   *
+   * 上限 20 个、并发 2：一次性把几十个上游全打一遍既没必要，也可能把
+   * 弱上游打出 429。失败不弹 toast（后台行为），下次刷新会再试。
+   */
+  useEffect(() => {
+    if (loading || providers.length === 0) return
+    const pending = providers
+      .filter((provider) => !provider.connection_health || Object.keys(provider.connection_health).length === 0)
+      .filter((provider) => !autoProbedRef.current.has(provider.id))
+      .slice(0, 20)
+    if (pending.length === 0) return
+    // 先登记再发请求：effect 会在 load() 后重跑，不先登记会重复探测。
+    for (const provider of pending) autoProbedRef.current.add(provider.id)
+
+    let cancelled = false
+    const queue = pending.slice()
+    const worker = async () => {
+      for (;;) {
+        const provider = queue.shift()
+        if (!provider || cancelled) return
+        try {
+          await api.testProviderConnections(provider.id)
+        } catch {
+          // 后台探测失败不打扰用户：没有记录的话下次进页面会再试。
+        }
+      }
+    }
+    const run = async () => {
+      setAutoProbing(true)
+      await Promise.all([worker(), worker()])
+      if (cancelled) return
+      setAutoProbing(false)
+      await load()
+    }
+    void run()
+    return () => {
+      cancelled = true
+    }
+    // load 每次渲染都是新函数，纳入依赖会让 effect 无限重跑。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, providers])
+
   const openCreate = () => {
     setCreateOpen(true)
     void loadNetworks()
@@ -210,12 +266,92 @@ export function Providers() {
     }
   }
 
+  /**
+   * 测一个上游已配置的连接协议，并把结论落库（列表上的绿点读的就是它）。
+   *
+   * 空 body 路径探测，不产生推理计费；只验「这条协议接不接、
+   * 凭据能不能过」，不涉及模型是否可用。
+   */
+  const testConnection = async (p: Provider) => {
+    if (testingConn.has(p.id) || testingAll) return
+    setTestingConn((prev) => new Set(prev).add(p.id))
+    try {
+      const response = await api.testProviderConnections(p.id)
+      const okCount = response.results.filter((item) => item.ok).length
+      const failed = response.results.length - okCount
+      if (failed === 0) {
+        toast.success(`${p.name}：${okCount} 条连接协议可用`)
+      } else {
+        toast.danger(`${p.name}：${failed} 条连接协议不可用`)
+      }
+      // 结论已落库，重拉列表让绿点立即反映。
+      await load()
+    } catch (e) {
+      if (!is401(e)) toast.danger('测试失败：' + (e as Error).message)
+    } finally {
+      setTestingConn((prev) => {
+        const next = new Set(prev)
+        next.delete(p.id)
+        return next
+      })
+    }
+  }
+
+  /**
+   * 一键测完列表里全部上游的连接协议。
+   *
+   * 并发压到 2：一次点下去是「上游数 × 协议数」个外呼，全部并发既打上游
+   * 也打浏览器连接池；2 路串行推进已经足够快，也不会把弱上游打出 429。
+   */
+  const testAllConnections = async () => {
+    if (testingAll) return
+    const targets = filtered.slice()
+    if (targets.length === 0) return
+    setTestingAll(true)
+    let okProviders = 0
+    let badProviders = 0
+    const queue = targets.slice()
+    const worker = async () => {
+      for (;;) {
+        const provider = queue.shift()
+        if (!provider) return
+        try {
+          const response = await api.testProviderConnections(provider.id)
+          if (response.results.every((item) => item.ok)) okProviders++
+          else badProviders++
+        } catch {
+          badProviders++
+        }
+      }
+    }
+    try {
+      await Promise.all([worker(), worker()])
+      await load()
+      if (badProviders === 0) {
+        toast.success(`${okProviders} 个上游的连接协议全部可用`)
+      } else {
+        toast.danger(`${okProviders} 个可用，${badProviders} 个有不可用连接（悬停协议标签看原因）`)
+      }
+    } finally {
+      setTestingAll(false)
+    }
+  }
+
   return (
     <>
       <PageHeader
         title="上游服务"
         actions={
           <>
+            {/* 测试全部上游已配置的连接协议：一次点完，绿点全部就位。 */}
+            <Button
+              variant="secondary"
+              isDisabled={loading || testingAll || providers.length === 0}
+              aria-label="测试全部上游已配置的连接协议"
+              onPress={() => void testAllConnections()}
+            >
+              {testingAll ? '测试中…' : '测试全部连接'}
+            </Button>
             <Button variant="secondary" isDisabled={loading} onPress={() => void load()}>
               刷新
             </Button>
@@ -261,6 +397,11 @@ export function Providers() {
         <span className="text-xs text-muted">
           {filtered.length} / {providers.length} 个上游
         </span>
+        {autoProbing ? (
+          <span className="text-muted text-xs" role="status">
+            正在检测连接协议…
+          </span>
+        ) : null}
       </div>
 
       <DataTable
@@ -283,12 +424,12 @@ export function Providers() {
       >
         <Table aria-label="上游列表">
           <Table.ScrollContainer>
-            <Table.Content className="min-w-[700px] [&_td]:px-2 [&_th]:px-2">
+            <Table.Content className="min-w-[780px] [&_td]:px-2 [&_th]:px-2">
               <Table.Header>
                 <Table.Column isRowHeader className="whitespace-nowrap">上游 / Endpoint</Table.Column>
                 <Table.Column className="w-[96px] whitespace-nowrap">网络状态</Table.Column>
                 <Table.Column className="min-w-[210px] whitespace-nowrap">凭据状态</Table.Column>
-                <Table.Column className="w-[128px] whitespace-nowrap">操作</Table.Column>
+                <Table.Column className="w-[190px] whitespace-nowrap">操作</Table.Column>
                 <Table.Column className="w-[64px] whitespace-nowrap">启用</Table.Column>
               </Table.Header>
               <Table.Body>
@@ -348,6 +489,17 @@ export function Providers() {
                     </Table.Cell>
                     <Table.Cell>
                       <div className="flex items-center gap-1">
+                        {/* 行内单测：只测这一个上游已配置的协议，结论落库后
+                            上面那排协议标签变绿。 */}
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          isDisabled={pending.has(p.id) || testingAll || testingConn.has(p.id)}
+                          aria-label={`测试 ${p.name} 已配置的连接协议`}
+                          onPress={() => void testConnection(p)}
+                        >
+                          {testingConn.has(p.id) ? '测试中…' : '测协议'}
+                        </Button>
                         <Button
                           variant="ghost"
                           size="sm"
