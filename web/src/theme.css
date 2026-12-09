@@ -825,3 +825,25 @@ body {
 [data-palette="hero"] .button-highlight:hover {
   background: var(--surface-secondary);
 }
+
+/* 连接协议「已测通」：绿点 + 绿字。
+ *
+ * 必须放在文件末尾、并叠加 [data-palette] 变体：hero 等调色板会把
+ * .protocol-pill 的圆点固定成 --muted、文字固定成 --foreground
+ * （见上面的 [data-palette="hero"] .protocol-pill 规则），只改 --tone
+ * 变量压不过它们 —— 那正是「测通了圆点还是灰的」的原因。
+ *
+ * 选择器故意比调色板规则多一个类：
+ *   [data-palette] .protocol-pill.tone-ok        (0,3,0) > (0,2,0)
+ *   [data-palette] .protocol-pill.tone-ok .tone-dot (0,4,0) > (0,3,0)
+ */
+.protocol-pill.tone-ok,
+[data-palette] .protocol-pill.tone-ok {
+  border-color: color-mix(in oklab, var(--success) 36%, transparent);
+  background: color-mix(in oklab, var(--success) 12%, transparent);
+  color: var(--success);
+}
+.protocol-pill.tone-ok .tone-dot,
+[data-palette] .protocol-pill.tone-ok .tone-dot {
+  background: var(--success);
+}
