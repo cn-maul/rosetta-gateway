@@ -10,13 +10,20 @@ import (
 )
 
 type UpstreamModel struct {
-	ID               string
-	ProviderID       string
-	ModelID          string
-	DisplayName      string
-	ContextWindow    int
-	MaxOutputTokens  int
-	SupportsThinking *bool
+	ID                 string
+	ProviderID         string
+	ModelID            string
+	DisplayName        string
+	ContextWindow      int
+	MaxOutputTokens    int
+	SupportsThinking   *bool
+	Protocol           string
+	Endpoint           string
+	ConnectionProtocol string
+	// CredentialID 是该模型指定使用的共享凭据。空串 = 使用上游默认凭据。
+	CredentialID           string
+	NativeResponsesCompact bool
+	NativeProtocol         bool
 
 	// EffortLevels 是该模型**真实支持**的思考挡位，按强度升序。
 	// nil = 未配置（网关不干预思考强度，完全沿用本功能落地前的行为）。
@@ -44,7 +51,7 @@ type UpstreamModel struct {
 }
 
 // modelColumns 是 upstream_models 读路径共用的列清单。
-const modelColumns = `um.id, um.provider_id, um.model_id, um.display_name, um.context_window, um.max_output_tokens, um.supports_thinking, um.effort_levels, um.thinking_dialect, um.can_disable_thinking`
+const modelColumns = `um.id, um.provider_id, um.model_id, um.display_name, um.context_window, um.max_output_tokens, um.supports_thinking, um.effort_levels, um.thinking_dialect, um.can_disable_thinking, um.protocol, um.endpoint, um.native_responses_compact, um.native_protocol, um.connection_protocol, um.credential_id`
 
 // nullIfZeroInt 把 0 写回 NULL。
 // context_window / max_output_tokens 是可空列，0 与"未知"语义不同，
@@ -97,13 +104,15 @@ func scanModel(sc scanner) (UpstreamModel, error) {
 	var dialectCSV sql.NullString
 	var canDisable sql.NullBool
 
+	var credentialID sql.NullString
 	err := sc.Scan(&m.ID, &m.ProviderID, &m.ModelID, &displayName,
-		&ctxWindow, &maxOut, &thinking, &effortCSV, &dialectCSV, &canDisable)
+		&ctxWindow, &maxOut, &thinking, &effortCSV, &dialectCSV, &canDisable, &m.Protocol, &m.Endpoint, &m.NativeResponsesCompact, &m.NativeProtocol, &m.ConnectionProtocol, &credentialID)
 	if err != nil {
 		return m, err
 	}
 
 	m.DisplayName = displayName.String
+	m.CredentialID = credentialID.String
 	m.ContextWindow = int(ctxWindow.Int64)
 	m.MaxOutputTokens = int(maxOut.Int64)
 	if thinking.Valid {
@@ -188,6 +197,9 @@ func getUpstreamModel(ctx context.Context, q execer, id string) (*UpstreamModel,
 }
 
 func (s *Store) CreateUpstreamModel(ctx context.Context, m *UpstreamModel) error {
+	if m.ConnectionProtocol != "" {
+		return s.RunTx(ctx, func(ctx context.Context, tx Tx) error { return createUpstreamModel(ctx, tx, m) })
+	}
 	return createUpstreamModel(ctx, s.db, m)
 }
 
@@ -198,11 +210,14 @@ func (s *Store) CreateUpstreamModelTx(ctx context.Context, tx Tx, m *UpstreamMod
 
 // createUpstreamModel 接受 execer，供事务内复用（见 ImportUpstreamModels）。
 func createUpstreamModel(ctx context.Context, ex execer, m *UpstreamModel) error {
+	if err := validateModelConnection(ctx, ex, m); err != nil {
+		return err
+	}
 	_, err := ex.ExecContext(ctx,
-		`INSERT INTO upstream_models (id, provider_id, model_id, display_name, context_window, max_output_tokens, supports_thinking, effort_levels, thinking_dialect, can_disable_thinking) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO upstream_models (id, provider_id, model_id, display_name, context_window, max_output_tokens, supports_thinking, effort_levels, thinking_dialect, can_disable_thinking, protocol, endpoint, native_responses_compact, native_protocol, connection_protocol, credential_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.ID, m.ProviderID, m.ModelID, nullIfEmpty(m.DisplayName),
 		nullIfZeroInt(m.ContextWindow), nullIfZeroInt(m.MaxOutputTokens), m.SupportsThinking,
-		effortColumnValue(m), dialectColumnValue(m), m.CanDisableThinking)
+		effortColumnValue(m), dialectColumnValue(m), m.CanDisableThinking, m.Protocol, m.Endpoint, m.NativeResponsesCompact, m.NativeProtocol, m.ConnectionProtocol, m.CredentialID)
 	return err
 }
 
@@ -220,11 +235,14 @@ func (s *Store) UpdateUpstreamModel(ctx context.Context, id string, m *UpstreamM
 	if old == nil {
 		return ErrNotFound
 	}
+	if err := validateModelConnection(ctx, tx, m); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE upstream_models SET model_id = ?, display_name = ?, context_window = ?, max_output_tokens = ?, supports_thinking = ?, effort_levels = ?, thinking_dialect = ?, can_disable_thinking = ? WHERE id = ?`,
+		`UPDATE upstream_models SET model_id = ?, display_name = ?, context_window = ?, max_output_tokens = ?, supports_thinking = ?, effort_levels = ?, thinking_dialect = ?, can_disable_thinking = ?, protocol = ?, endpoint = ?, native_responses_compact = ?, native_protocol = ?, connection_protocol = ?, credential_id = ? WHERE id = ?`,
 		m.ModelID, nullIfEmpty(m.DisplayName),
 		nullIfZeroInt(m.ContextWindow), nullIfZeroInt(m.MaxOutputTokens), m.SupportsThinking,
-		effortColumnValue(m), dialectColumnValue(m), m.CanDisableThinking,
+		effortColumnValue(m), dialectColumnValue(m), m.CanDisableThinking, m.Protocol, m.Endpoint, m.NativeResponsesCompact, m.NativeProtocol, m.ConnectionProtocol, m.CredentialID,
 		id); err != nil {
 		return err
 	}

@@ -18,7 +18,7 @@ import (
 // Get() 返回的 *Snapshot 会被并发请求 handler 无锁读取（Routes 的 RouteIndex、
 // Keys map 等）。因此 Snapshot 及其内部结构在构建完成后**必须保持不可变**：
 //   - 只允许通过 Init / Swap 整体替换（atomic.Pointer），绝不允许原地修改
-//     已发布的 Snapshot（例如调用 RouteIndex.AddRoute / 往 Keys map 写值）。
+//     已发布的 Snapshot（例如往 Keys map 写值）。
 //   - 新增字段/方法时，若会修改已发布快照的内容，必须先复制一份再改，再 Swap。
 //
 // 违反该契约会引入数据竞争。当前所有写路径（RebuildFromDB、buildSnapshotFromConfig）
@@ -254,7 +254,7 @@ func Get() *Snapshot {
 	s := current.Load()
 	if s == nil {
 		return &Snapshot{
-			Routes:     routing.NewRouteIndex(),
+			Routes:     &routing.RouteIndex{},
 			Providers:  make(map[string]*ProviderSnapshot),
 			KeysByHash: make(map[string]*KeySnapshot),
 			UsersByID:  make(map[string]*UserSnapshot),

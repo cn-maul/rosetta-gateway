@@ -1,9 +1,9 @@
 package inwire
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -190,34 +190,10 @@ type OpenAIFuncDef struct {
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
 }
 
-// defaultMaxBodyBytes 是未显式指定上限时的兜底（32 MiB，与 config.Defaults 的默认值一致）。
-const defaultMaxBodyBytes = 32 * 1024 * 1024
-
-// DecodeOpenAIChatRequest 读取并解析请求体。
-//
-// maxBytes <= 0 时用内置兜底。调用方应当传入 cfg.Defaults.MaxRequestBodyBytes，
-// 与外层 RequestSizeLimit 中间件保持同一来源。
-//
-// 超限必须以 *http.MaxBytesError 报出（调用方据此映射 413），因此这里读
-// maxBytes+1 再显式判长度：LimitReader 到点即停、不报错，只读 maxBytes 会让
-// 超限 body 被静默截断、json 报出「unexpected end of JSON input」（400），
-// 调用方的 413 分支永远走不到。外层 MaxBytesReader 在读越限时也会先行报出
-// 同类错误，两条路汇到同一个 413。
 func DecodeOpenAIChatRequest(r *http.Request, maxBytes int64) (*OpenAIChatRequest, error) {
-	if maxBytes <= 0 {
-		maxBytes = defaultMaxBodyBytes
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read body: %w", err)
-	}
-	if int64(len(body)) > maxBytes {
-		return nil, &http.MaxBytesError{Limit: maxBytes}
-	}
-
 	var req OpenAIChatRequest
-	if err := decodeTopLevelObject(body, &req); err != nil {
-		return nil, fmt.Errorf("decode body: %w", err)
+	if err := decodeRequestBody(r, maxBytes, &req); err != nil {
+		return nil, err
 	}
 
 	if req.Model == "" {
@@ -632,9 +608,14 @@ func extractUserContent(raw json.RawMessage) userContent {
 		return userContent{}
 	}
 
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return userContent{Text: s}
+	// 先看首字节再决定解成字符串：数组/对象形态的内容走下面的 parts 分支，
+	// 旧实现会先做一次注定失败的 Unmarshal（并分配一个 error），每条消息
+	// 都白付一次。
+	if trimmed := bytes.TrimLeft(raw, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return userContent{Text: s}
+		}
 	}
 
 	var parts []openAIContentPart

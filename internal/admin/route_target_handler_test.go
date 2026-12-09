@@ -8,10 +8,92 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
+	"github.com/cn-maul/rosetta-gateway/internal/snapshot"
 	"github.com/cn-maul/rosetta-gateway/internal/store"
 )
+
+func TestPreferredRouteModel(t *testing.T) {
+	database := newTestStore(t)
+	ctx := context.Background()
+	handler := NewRouteHandler(database)
+	chain := []store.RouteTarget{
+		{ProviderID: "p1", UpstreamModelID: "m1", Enabled: true},
+		{ProviderID: "p2", UpstreamModelID: "m2", Enabled: true},
+		{ProviderID: "p2", UpstreamModelID: "m3", Enabled: true},
+	}
+	if err := database.CreateUpstreamModel(ctx, &store.UpstreamModel{ID: "m3", ProviderID: "p2", ModelID: "beta-fast"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.ReplaceRouteTargets(ctx, "r1", chain); err != nil {
+		t.Fatal(err)
+	}
+	before, err := database.ListRouteTargets(ctx, "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(body string, admin bool, expected int) {
+		t.Helper()
+		request := jsonRequest(http.MethodPut, "/admin/api/routes/r1/preferred-model", bytes.NewBufferString(body))
+		request.SetPathValue("id", "r1")
+		if admin {
+			request = asAdmin(request)
+		} else {
+			request = asUser(request, "reader")
+		}
+		response := httptest.NewRecorder()
+		handler.SetPreferredModel(response, request)
+		if response.Code != expected {
+			t.Fatalf("status = %d, want %d: %s", response.Code, expected, response.Body)
+		}
+	}
+	assertOrder := func(expected []string) {
+		t.Helper()
+		snap, err := snapshot.RebuildFromDB(ctx, database, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := snap.Routes.Resolve("flash")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var order []string
+		for index := range result.Len() {
+			order = append(order, result.Candidate(index).UpstreamModel.ID)
+		}
+		if !reflect.DeepEqual(order, expected) {
+			t.Fatalf("candidate order = %v, want %v", order, expected)
+		}
+	}
+	send(`{"model_id":"m3"}`, false, http.StatusForbidden)
+	send(`{"model_id":"m3"}`, true, http.StatusNoContent)
+	send(`{"model_id":"missing"}`, true, http.StatusConflict)
+	assertOrder([]string{"m3", "m1", "m2"})
+	after, err := database.ListRouteTargets(ctx, "r1")
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("manual switch changed stored targets: %v, %v", after, err)
+	}
+	send(`{"model_id":""}`, true, http.StatusNoContent)
+	assertOrder([]string{"m1", "m2", "m3"})
+	send(`{"model_id":"m3"}`, true, http.StatusNoContent)
+	chain[0], chain[1] = chain[1], chain[0]
+	if err := database.ReplaceRouteTargets(ctx, "r1", chain); err != nil {
+		t.Fatal(err)
+	}
+	assertOrder([]string{"m3", "m2", "m1"})
+	chain[2].Enabled = false
+	if err := database.ReplaceRouteTargets(ctx, "r1", chain); err != nil {
+		t.Fatal(err)
+	}
+	assertOrder([]string{"m2", "m1"})
+	send(`{"model_id":"m3"}`, true, http.StatusConflict)
+	route, err := database.GetRoute(ctx, "r1")
+	if err != nil || route.PreferredModelID != "" {
+		t.Fatalf("expected automatic selection after disabling preferred target: %+v, %v", route, err)
+	}
+}
 
 func newTestStore(t *testing.T) *store.Store {
 	t.Helper()

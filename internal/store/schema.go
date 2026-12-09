@@ -97,6 +97,12 @@ func (s *Store) ensureCompatibleSchema(ctx context.Context) error {
 	)`); err != nil {
 		return fmt.Errorf("ensure quota reservation lease table: %w", err)
 	}
+	// 租约清扫按 (released, lease_until) 过滤；主键是 request_id 前缀，
+	// 对这两个谓词无能为力，没有索引时每 10 分钟一次全表扫。
+	if _, err := s.db.ExecContext(ctx,
+		`CREATE INDEX IF NOT EXISTS idx_quota_lease_state ON quota_reservation_leases(released, lease_until)`); err != nil {
+		return fmt.Errorf("ensure quota reservation lease index: %w", err)
+	}
 	// 密钥级每日用量计数（2026-11-17）。
 	//
 	// 纯新增表，老库可以原地补 —— 与配额租约表同一类对象。计数按本地日界
@@ -131,6 +137,15 @@ func (s *Store) ensureCompatibleSchema(ctx context.Context) error {
 		column string
 		decl   string
 	}{
+		{"routes", "preferred_model_id", "TEXT REFERENCES upstream_models(id) ON DELETE SET NULL"},
+		{"providers", "connections", "TEXT NOT NULL DEFAULT '[]'"},
+		{"providers", "default_credential_id", "TEXT NOT NULL DEFAULT ''"},
+		{"upstream_models", "connection_protocol", "TEXT NOT NULL DEFAULT ''"},
+		{"upstream_models", "credential_id", "TEXT NOT NULL DEFAULT ''"},
+		{"upstream_models", "protocol", "TEXT NOT NULL DEFAULT ''"},
+		{"upstream_models", "endpoint", "TEXT NOT NULL DEFAULT ''"},
+		{"upstream_models", "native_responses_compact", "INTEGER NOT NULL DEFAULT 0"},
+		{"upstream_models", "native_protocol", "INTEGER NOT NULL DEFAULT 0"},
 		{"usage_records", "cached_creation_tokens", "INTEGER NOT NULL DEFAULT 0"},
 		{"usage_daily_rollups", "cached_creation_tokens", "INTEGER NOT NULL DEFAULT 0"},
 		// 2026-10-23：调用历史要回答「实际是谁接的、上下游各是什么协议」。
@@ -229,6 +244,30 @@ func (s *Store) ensureCompatibleSchema(ctx context.Context) error {
 		}
 		if _, err := s.db.ExecContext(ctx, idx.create); err != nil {
 			return fmt.Errorf("ensure rollup composite index: %w", err)
+		}
+	}
+	// 外键列索引（2026-12 性能审计）。
+	//
+	// SQLite 在父表 DELETE/UPDATE 时会对每个引用子表做一次「有没有
+	// 匹配行」的检查；子表没有对应索引时就是全表扫描。provider 被
+	// 四张表引用（凭据、模型、路由、路由目标），删一个 provider 等于
+	// 扫四遍全表，且这是管理面最常用的删除操作之一。
+	//
+	// 这些索引同时服务于按 provider 列举子资源的查询（凭据列表、
+	// 模型列表、路由目标列表）。
+	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_provider_credentials_provider ON provider_credentials(provider_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_upstream_models_provider ON upstream_models(provider_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_routes_provider ON routes(provider_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_routes_model ON routes(upstream_model_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_route_targets_provider ON route_targets(provider_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_route_targets_model ON route_targets(upstream_model_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_access_keys_group ON access_keys(group_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_routes_preferred_model ON routes(preferred_model_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_providers_network ON providers(network_id)`,
+	} {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("ensure foreign-key index: %w", err)
 		}
 	}
 	// 旧库的 trg_update_usage_totals 不包含新列，DROP + CREATE 让新增列
@@ -802,6 +841,12 @@ func v3TableDDL(name, original string) (string, error) {
 			effort_levels     TEXT,
 			thinking_dialect  TEXT,
 			can_disable_thinking INTEGER,
+			protocol          TEXT NOT NULL DEFAULT '',
+			endpoint          TEXT NOT NULL DEFAULT '',
+			native_responses_compact INTEGER NOT NULL DEFAULT 0,
+			native_protocol   INTEGER NOT NULL DEFAULT 0,
+			connection_protocol TEXT NOT NULL DEFAULT '',
+			credential_id     TEXT NOT NULL DEFAULT '',
 			UNIQUE (provider_id, model_id)
 		)`, name), nil
 	case "users":
@@ -998,7 +1043,9 @@ var canonicalSchemaStatements = []string{
 		max_retries        INTEGER NOT NULL DEFAULT 2,
 		network_id         TEXT REFERENCES networks(id) ON DELETE SET NULL,
 		created_at         INTEGER NOT NULL,
-		updated_at         INTEGER NOT NULL
+		updated_at         INTEGER NOT NULL,
+		connections        TEXT NOT NULL DEFAULT '[]',
+		default_credential_id TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE TABLE provider_credentials (
 		id             TEXT PRIMARY KEY,
@@ -1020,6 +1067,12 @@ var canonicalSchemaStatements = []string{
 		max_output_tokens INTEGER,
 		supports_thinking INTEGER,
 		effort_levels     TEXT,
+		protocol          TEXT NOT NULL DEFAULT '',
+		endpoint          TEXT NOT NULL DEFAULT '',
+		native_responses_compact INTEGER NOT NULL DEFAULT 0,
+		native_protocol   INTEGER NOT NULL DEFAULT 0,
+		connection_protocol TEXT NOT NULL DEFAULT '',
+		credential_id     TEXT NOT NULL DEFAULT '',
 		UNIQUE (provider_id, model_id)
 	)`,
 	`CREATE TABLE groups (
@@ -1078,6 +1131,7 @@ var canonicalSchemaStatements = []string{
 		upstream_model_id TEXT NOT NULL REFERENCES upstream_models(id) ON DELETE RESTRICT,
 		enabled           INTEGER NOT NULL DEFAULT 1,
 		failover_enabled  INTEGER NOT NULL DEFAULT 0,
+		preferred_model_id TEXT REFERENCES upstream_models(id) ON DELETE SET NULL,
 		created_at        INTEGER NOT NULL
 	)`,
 	`CREATE TABLE route_targets (
@@ -1171,6 +1225,15 @@ var canonicalSchemaStatements = []string{
 	`CREATE INDEX idx_usage_user_ts ON usage_records(user_id, ts)`,
 	`CREATE INDEX idx_access_keys_user ON access_keys(user_id)`,
 	`CREATE INDEX idx_users_group ON users(group_id)`,
+	`CREATE INDEX idx_provider_credentials_provider ON provider_credentials(provider_id)`,
+	`CREATE INDEX idx_upstream_models_provider ON upstream_models(provider_id)`,
+	`CREATE INDEX idx_routes_provider ON routes(provider_id)`,
+	`CREATE INDEX idx_routes_model ON routes(upstream_model_id)`,
+	`CREATE INDEX idx_route_targets_provider ON route_targets(provider_id)`,
+	`CREATE INDEX idx_route_targets_model ON route_targets(upstream_model_id)`,
+	`CREATE INDEX idx_access_keys_group ON access_keys(group_id)`,
+	`CREATE INDEX idx_routes_preferred_model ON routes(preferred_model_id)`,
+	`CREATE INDEX idx_providers_network ON providers(network_id)`,
 	`CREATE INDEX idx_route_targets_route ON route_targets(route_id, position)`,
 	`CREATE UNIQUE INDEX idx_route_targets_unique
 		ON route_targets(route_id, provider_id, upstream_model_id)`,
@@ -1182,6 +1245,7 @@ var canonicalSchemaStatements = []string{
 	`CREATE INDEX idx_rollup_user_day ON usage_daily_rollups(user_id, day)`,
 	`CREATE INDEX idx_rollup_key_day ON usage_daily_rollups(access_key_id, day)`,
 	`CREATE INDEX idx_audit_ts ON audit_log(ts)`,
+	`CREATE INDEX idx_quota_lease_state ON quota_reservation_leases(released, lease_until)`,
 	`INSERT INTO usage_totals (id) VALUES (1)`,
 
 	`CREATE TRIGGER trg_update_used_tokens

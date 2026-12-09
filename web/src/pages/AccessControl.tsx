@@ -36,14 +36,12 @@ export function AccessControl() {
     : [{ key: 'keys', label: 'API 密钥' }]
 
   const heading = tab === 'keys' ? 'API 密钥' : '用户与权限'
-  const sub =
-    tab === 'keys' ? '创建与管理数据面访问凭据' : '管理用户、角色与模型可见范围'
 
   return (
     <div>
       {/* 页头不放刷新按钮：三个面板进入即拉数，写操作后各自重载自己的数据；
           手动刷新只会让人怀疑「刚才那次保存是不是没生效」。要强制重取就切页签。 */}
-      <PageHeader title={heading} sub={sub} />
+      <PageHeader title={heading} />
       {isAdmin() && tab !== 'keys' ? (
         <Tabs
           aria-label="用户与分组"

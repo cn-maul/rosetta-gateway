@@ -3,18 +3,24 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"time"
 )
 
 type Provider struct {
-	ID         string
-	Slug       string
-	Name       string
-	Protocol   string
-	Endpoint   string
-	Enabled    bool
-	TimeoutMs  int
-	MaxRetries int
+	ID          string
+	Slug        string
+	Name        string
+	Protocol    string
+	Endpoint    string
+	Connections []ProviderConnection
+	// DefaultCredentialID 是该上游默认使用的共享凭据。
+	// 空串 = 自动选择最早添加的启用凭据。
+	DefaultCredentialID string
+	Enabled             bool
+	TimeoutMs           int
+	MaxRetries          int
 	// NetworkID 是该 provider 走的出站网络（指向 networks.id）。
 	// 空串 = 直连（等价于 store.NetworkDirectID）。
 	//
@@ -63,7 +69,7 @@ const proxyExpr = `COALESCE(n.proxy_url, '')`
 // 列顺序必须与 scanProvider 的 Scan 顺序**逐字对应**：派生出来的代理地址
 // 在 providerColumns 之后、两个派生计数之前被扫 —— 那正是 providerSelect
 // 里 proxy_expr 写在那里的原因，不是随手排的。
-const providerColumns = `providers.id, providers.slug, providers.name, providers.protocol, providers.endpoint, providers.enabled, providers.timeout_ms, providers.max_retries, providers.network_id, providers.created_at, providers.updated_at`
+const providerColumns = `providers.id, providers.slug, providers.name, providers.protocol, providers.endpoint, providers.enabled, providers.timeout_ms, providers.max_retries, providers.network_id, providers.created_at, providers.updated_at, providers.connections, providers.default_credential_id`
 
 // providerCounts 是两个派生计数（见 Provider.ModelCount 的注释）。
 const providerCounts = `
@@ -77,9 +83,12 @@ func scanProvider(sc scanner) (Provider, error) {
 	var enabled int
 	var networkID sql.NullString
 	var proxyURL string
+	var connections string
 	// 派生计数来自 COALESCE 出来的非空值，扫进 int 即可。
+	var defaultCredentialID sql.NullString
 	err := sc.Scan(&p.ID, &p.Slug, &p.Name, &p.Protocol, &p.Endpoint, &enabled,
-		&p.TimeoutMs, &p.MaxRetries, &networkID, &p.CreatedAt, &p.UpdatedAt,
+		&p.TimeoutMs, &p.MaxRetries, &networkID, &p.CreatedAt, &p.UpdatedAt, &connections,
+		&defaultCredentialID,
 		&proxyURL,
 		&p.ModelCount, &p.CredCount)
 	if err != nil {
@@ -88,6 +97,11 @@ func scanProvider(sc scanner) (Provider, error) {
 	p.Enabled = enabled == 1
 	p.NetworkID = networkID.String
 	p.ProxyURL = proxyURL
+	p.DefaultCredentialID = defaultCredentialID.String
+	if err := json.Unmarshal([]byte(connections), &p.Connections); err != nil {
+		return p, err
+	}
+	normalizeProviderConnections(&p)
 	return p, nil
 }
 
@@ -150,15 +164,19 @@ func (s *Store) CreateProviderTx(ctx context.Context, tx Tx, p *Provider) error 
 
 // createProvider 接受 execer，供事务内复用（见 CreateProviderWithCredential）。
 func createProvider(ctx context.Context, ex execer, p *Provider) error {
+	connections, err := encodeProviderConnections(p.Connections)
+	if err != nil {
+		return err
+	}
 	now := time.Now().UnixMilli()
 	enabled := 0
 	if p.Enabled {
 		enabled = 1
 	}
-	_, err := ex.ExecContext(ctx,
-		`INSERT INTO providers (id, slug, name, protocol, endpoint, enabled, timeout_ms, max_retries, network_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err = ex.ExecContext(ctx,
+		`INSERT INTO providers (id, slug, name, protocol, endpoint, enabled, timeout_ms, max_retries, network_id, created_at, updated_at, connections, default_credential_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.Slug, p.Name, p.Protocol, p.Endpoint, enabled, p.TimeoutMs, p.MaxRetries,
-		nullIfEmpty(normalizeNetworkID(p.NetworkID)), now, now)
+		nullIfEmpty(normalizeNetworkID(p.NetworkID)), now, now, connections, p.DefaultCredentialID)
 	// 回写时间戳，否则创建响应里的 created_at/updated_at 是 0，与库里不一致。
 	if err == nil {
 		p.CreatedAt, p.UpdatedAt = now, now
@@ -167,16 +185,43 @@ func createProvider(ctx context.Context, ex execer, p *Provider) error {
 }
 
 func (s *Store) UpdateProvider(ctx context.Context, id string, p *Provider) error {
+	connections, err := encodeProviderConnections(p.Connections)
+	if err != nil {
+		return err
+	}
 	enabled := 0
 	if p.Enabled {
 		enabled = 1
 	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE providers SET slug = ?, name = ?, protocol = ?, endpoint = ?, enabled = ?, timeout_ms = ?, max_retries = ?, network_id = ?, updated_at = ? WHERE id = ?`,
-		p.Slug, p.Name, p.Protocol, p.Endpoint, enabled, p.TimeoutMs, p.MaxRetries,
-		nullIfEmpty(normalizeNetworkID(p.NetworkID)),
-		time.Now().UnixMilli(), id)
-	return checkAffected(res, err)
+	return s.RunTx(ctx, func(ctx context.Context, tx Tx) error {
+		var referenced string
+		err := tx.QueryRowContext(ctx, `SELECT connection_protocol FROM upstream_models WHERE provider_id = ? AND connection_protocol <> ''
+			AND connection_protocol NOT IN (SELECT json_extract(value, '$.protocol') FROM json_each(?)) LIMIT 1`, id, connections).Scan(&referenced)
+		if err == nil {
+			return &ProviderConnectionInUseError{Protocol: referenced}
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		res, err := tx.ExecContext(ctx,
+			`UPDATE providers SET slug = ?, name = ?, protocol = ?, endpoint = ?, enabled = ?, timeout_ms = ?, max_retries = ?, network_id = ?, updated_at = ?, connections = ?, default_credential_id = ? WHERE id = ?`,
+			p.Slug, p.Name, p.Protocol, p.Endpoint, enabled, p.TimeoutMs, p.MaxRetries,
+			nullIfEmpty(normalizeNetworkID(p.NetworkID)), time.Now().UnixMilli(), connections, p.DefaultCredentialID, id)
+		return checkAffected(res, err)
+	})
+}
+
+// EnsureProviderDefaultCredential 只在该上游还没有默认凭据时补上，
+// 且始终选最早添加的启用凭据 —— 启用一把新 Key 不应悄悄改变默认 Key。
+func (s *Store) EnsureProviderDefaultCredential(ctx context.Context, providerID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE providers SET default_credential_id = COALESCE((
+			SELECT id FROM provider_credentials
+			WHERE provider_id = ? AND enabled = 1
+			ORDER BY created_at, id LIMIT 1
+		), ''), updated_at = ? WHERE id = ? AND default_credential_id = ''`,
+		providerID, time.Now().UnixMilli(), providerID)
+	return err
 }
 
 // DeleteProvider 删除一个上游；id 不存在时返回 ErrNotFound。

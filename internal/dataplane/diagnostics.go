@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cn-maul/rosetta"
 	"github.com/cn-maul/rosetta-gateway/internal/ingress"
@@ -28,6 +30,9 @@ type requestDiagnostics struct {
 	mu sync.Mutex
 	diagnosticsState
 	attempts []attemptDiagnostics
+	// debug 为 false 时跳过只服务 debug 日志的形状统计（遍历所有消息、
+	// 逐块数 token）。effort/stream 仍会记 —— 落库需要它们。
+	debug bool
 }
 
 // diagnosticsState contains only copyable, lock-free values. Keep the mutex
@@ -174,6 +179,9 @@ type attemptDiagnostics struct {
 func newRequestDiagnostics(r *http.Request) *requestDiagnostics {
 	traceparent := strings.TrimSpace(r.Header.Get("traceparent"))
 	return &requestDiagnostics{
+		// 默认开启：测试与直接使用者拿到的行为与旧实现一致。
+		// 生产 handler 会在构造后按日志级别关掉它（见 setDebug）。
+		debug:       true,
 		startedAt:   time.Now(),
 		requestID:   "",
 		traceparent: traceparent,
@@ -182,6 +190,21 @@ func newRequestDiagnostics(r *http.Request) *requestDiagnostics {
 		path:        r.URL.Path,
 		bodyBytes:   maxInt64(r.ContentLength, 0),
 	}
+}
+
+// setDebug 控制是否统计只服务 debug 日志的请求形状。
+func (d *requestDiagnostics) setDebug(enabled bool) {
+	d.mu.Lock()
+	d.debug = enabled
+	d.mu.Unlock()
+}
+
+// debugEnabled 报告是否统计/输出请求形状。只读一次，供收尾路径决定
+// 是否需要为一条失败请求重建 Rosetta 视图。
+func (d *requestDiagnostics) debugEnabled() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.debug
 }
 
 func (d *requestDiagnostics) setRemote(remote string) {
@@ -251,7 +274,7 @@ func (d *requestDiagnostics) setSelected(cand routing.Candidate, credentialID, p
 		if d.upstreamProtocol == "" {
 			d.upstreamProtocol = cand.Provider.Protocol
 		}
-		d.endpointHost = upstream.EndpointHost(cand.Provider.Endpoint)
+		d.endpointHost = providerEndpointHost(cand)
 		d.networkID = cand.Provider.NetworkID
 		d.proxyConfigured = cand.Provider.ProxyConfigured
 	}
@@ -357,6 +380,13 @@ func (d *requestDiagnostics) setTerminal(clientGone, gatewayTimeout bool) {
 }
 
 func (d *requestDiagnostics) setIngressRequest(ing *rosetta.ChatRequest, stream bool) {
+	if !d.debug {
+		d.mu.Lock()
+		d.stream = stream
+		d.effort = ingress.EffortLabel(ing.Thinking)
+		d.mu.Unlock()
+		return
+	}
 	snapshot := inspectRequest(ing)
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -790,12 +820,12 @@ func inspectRequest(req *rosetta.ChatRequest) ingressSnapshot {
 		for _, b := range m.Blocks {
 			switch b.Type {
 			case rosetta.BlockText:
-				s.inputChars += len([]rune(b.Text))
+				s.inputChars += utf8.RuneCountInString(b.Text)
 			case rosetta.BlockToolResult:
 				s.toolResults++
-				s.inputChars += len([]rune(b.Content))
+				s.inputChars += utf8.RuneCountInString(b.Content)
 			case rosetta.BlockToolCall:
-				s.inputChars += len([]rune(b.Arguments))
+				s.inputChars += utf8.RuneCountInString(b.Arguments)
 			}
 		}
 	}
@@ -807,67 +837,91 @@ func inspectRequest(req *rosetta.ChatRequest) ingressSnapshot {
 // Unwrap so ResponseController can still reach the real net.Conn.
 type responseObserver struct {
 	http.ResponseWriter
-	mu          sync.Mutex
-	status      int
-	wroteHeader bool
-	bytes       int64
-	writes      int64
-	writeMs     int64
-	writeMax    int64
-	flushes     int64
-	flushMs     int64
-	flushMax    int64
+	// 用原子量而不是互斥锁：Write/Flush 在 SSE 流上每片都走一次，
+	// 心跳 goroutine 又会并发写同一个 ResponseWriter，锁在这里是纯开销。
+	// status 为 0 表示尚未显式 WriteHeader（语义上等价于 200）。
+	status   atomic.Int32
+	wrote    atomic.Bool
+	bytes    atomic.Int64
+	writes   atomic.Int64
+	writeMs  atomic.Int64
+	writeMax atomic.Int64
+	flushes  atomic.Int64
+	flushMs  atomic.Int64
+	flushMax atomic.Int64
+	// timing 控制是否测量每次写/刷的耗时。只有 debug 诊断会读这些值，
+	// 默认级别下省掉每片两次 time.Now。
+	timing bool
 }
 
 func observeResponse(w http.ResponseWriter) *responseObserver {
-	return &responseObserver{ResponseWriter: w, status: http.StatusOK}
+	return &responseObserver{ResponseWriter: w}
 }
 
 func (w *responseObserver) WriteHeader(code int) {
-	w.mu.Lock()
-	if !w.wroteHeader {
-		w.status = code
-		w.wroteHeader = true
+	if w.status.CompareAndSwap(0, int32(code)) {
+		w.wrote.Store(true)
 	}
-	w.mu.Unlock()
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *responseObserver) statusCode() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.status
+	if status := w.status.Load(); status != 0 {
+		return int(status)
+	}
+	return http.StatusOK
 }
 
 func (w *responseObserver) Write(b []byte) (int, error) {
-	start := time.Now()
-	n, err := w.ResponseWriter.Write(b)
-	ms := time.Since(start).Milliseconds()
-	w.mu.Lock()
-	w.wroteHeader = true
-	w.bytes += int64(n)
-	w.writes++
-	w.writeMs += ms
-	if ms > w.writeMax {
-		w.writeMax = ms
+	var start time.Time
+	if w.timing {
+		start = time.Now()
 	}
-	w.mu.Unlock()
+	n, err := w.ResponseWriter.Write(b)
+	if w.timing {
+		w.observeWrite(time.Since(start).Milliseconds())
+	}
+	w.wrote.Store(true)
+	w.bytes.Add(int64(n))
+	w.writes.Add(1)
+	if w.status.Load() == 0 {
+		w.status.CompareAndSwap(0, http.StatusOK)
+	}
 	return n, err
 }
 
 func (w *responseObserver) Flush() {
-	start := time.Now()
+	var start time.Time
+	if w.timing {
+		start = time.Now()
+	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
-	ms := time.Since(start).Milliseconds()
-	w.mu.Lock()
-	w.flushes++
-	w.flushMs += ms
-	if ms > w.flushMax {
-		w.flushMax = ms
+	w.flushes.Add(1)
+	if w.timing {
+		w.observeFlush(time.Since(start).Milliseconds())
 	}
-	w.mu.Unlock()
+}
+
+func (w *responseObserver) observeWrite(ms int64) {
+	w.writeMs.Add(ms)
+	for {
+		current := w.writeMax.Load()
+		if ms <= current || w.writeMax.CompareAndSwap(current, ms) {
+			return
+		}
+	}
+}
+
+func (w *responseObserver) observeFlush(ms int64) {
+	w.flushMs.Add(ms)
+	for {
+		current := w.flushMax.Load()
+		if ms <= current || w.flushMax.CompareAndSwap(current, ms) {
+			return
+		}
+	}
 }
 
 func (w *responseObserver) Unwrap() http.ResponseWriter {
@@ -886,12 +940,10 @@ type responseStats struct {
 }
 
 func (w *responseObserver) snapshot() responseStats {
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	return responseStats{
-		status: w.status, bytes: w.bytes,
-		writes: w.writes, writeMs: w.writeMs, writeMax: w.writeMax,
-		flushes: w.flushes, flushMs: w.flushMs, flushMax: w.flushMax,
+		status: w.statusCode(), bytes: w.bytes.Load(),
+		writes: w.writes.Load(), writeMs: w.writeMs.Load(), writeMax: w.writeMax.Load(),
+		flushes: w.flushes.Load(), flushMs: w.flushMs.Load(), flushMax: w.flushMax.Load(),
 	}
 }
 
@@ -1229,7 +1281,7 @@ func attemptFromCandidate(index int, cand routing.Candidate, trace *upstream.Att
 		a.ProviderName = cand.Provider.Name
 		a.ProviderSlug = cand.Provider.Slug
 		a.Protocol = cand.Provider.Protocol
-		a.EndpointHost = upstream.EndpointHost(cand.Provider.Endpoint)
+		a.EndpointHost = providerEndpointHost(cand)
 		a.NetworkID = cand.Provider.NetworkID
 		a.ProxyConfigured = cand.Provider.ProxyConfigured
 	}
@@ -1283,7 +1335,7 @@ func providerEndpointHost(cand routing.Candidate) string {
 	if cand.Provider == nil {
 		return ""
 	}
-	return upstream.EndpointHost(cand.Provider.Endpoint)
+	return upstream.EndpointHost(cand.Endpoint())
 }
 
 func providerNetworkID(cand routing.Candidate) string {

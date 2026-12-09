@@ -17,7 +17,7 @@ import { readFile } from 'node:fs/promises'
 
 const read = (rel) => readFile(new URL('../src/' + rel, import.meta.url), 'utf8')
 
-test('后端：密钥名优先取落库固化的 key_name，并用 EXISTS 报 deleted', async () => {
+test('后端：密钥名优先取落库固化的 key_name，并用 JOIN 到的空行报 deleted', async () => {
   const go = await readFile(
     new URL('../../internal/admin/usage_handler.go', import.meta.url),
     'utf8',
@@ -31,9 +31,16 @@ test('后端：密钥名优先取落库固化的 key_name，并用 EXISTS 报 de
     go.includes("CASE WHEN COALESCE(u.access_key_id, '') <> '' AND a.id IS NULL THEN 1 ELSE 0 END"),
     '缺少 key_deleted 判定：前端无法区分「旧记录没名字」与「密钥被删了」',
   )
+  // provider_deleted 原先用 NOT EXISTS 子查询，现在改成 LEFT JOIN providers
+  // （每行一次主键查找 → 整页一次 JOIN）。判定必须仍然存在，且必须落在
+  // JOIN 出来的 p.id 上；只改写法不改语义。
   assert.ok(
-    go.includes('NOT EXISTS (SELECT 1 FROM providers p WHERE p.id = u.provider_id)'),
+    go.includes("CASE WHEN COALESCE(u.provider_id, '') <> '' AND p.id IS NULL THEN 1 ELSE 0 END"),
     '缺少 provider_deleted 判定',
+  )
+  assert.ok(
+    go.includes('LEFT JOIN providers p ON p.id = u.provider_id'),
+    'provider_deleted 的判定引用了 p，但没有 LEFT JOIN providers —— 查询跑不起来',
   )
   assert.ok(go.includes('`json:"key_deleted"`') && go.includes('`json:"provider_deleted"`'),
     '两个 deleted 标志没有下发到 JSON')

@@ -63,7 +63,14 @@ var userAccessibleRoutes = map[string]bool{
 	"GET /admin/api/usage/by-day":      true,
 	"GET /admin/api/usage/history":     true,
 	"GET /admin/api/usage/history.csv": true,
-	"GET /admin/api/stats":             true,
+	// 用量统计页（普通用户侧栏可见）的趋势图走这里。少这一行就是
+	// 「打开用量统计 → 加载用量趋势失败：需要管理员权限」—— 而 handler
+	// 本身早就用 callerScope 收窄过作用域了，缺的只是网关层这行放行。
+	//
+	// 精确匹配的代价：**新增的普通用户端点默认 403**，必须显式加进来。
+	// 前端加接口时，同步检查本表是必做项（见 web/tests/usage-endpoints.test.mjs）。
+	"GET /admin/api/usage/timeseries": true,
+	"GET /admin/api/stats":            true,
 
 	// 身份与自助改密。
 	"GET /admin/api/me":           true,

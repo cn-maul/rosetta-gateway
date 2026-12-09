@@ -12,12 +12,18 @@ const (
 
 type continuationKey struct {
 	userID, keyID, publicModel, responseID string
+	compact                                bool
 }
 
 type continuationBinding struct {
 	targetID, providerID, endpoint, modelID, credentialID string
 	credentialVersion                                     [32]byte
 	expires                                               time.Time
+}
+
+func (binding continuationBinding) sameTarget(other continuationBinding) bool {
+	binding.expires, other.expires = time.Time{}, time.Time{}
+	return binding == other
 }
 
 type continuationIndex struct {

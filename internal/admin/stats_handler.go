@@ -80,12 +80,12 @@ type statsResponse struct {
 
 // lifetimeResponse 是终身累计视图（值全为 0 表示无数据）。
 type lifetimeResponse struct {
-	RequestCount  int64   `json:"request_count"`
-	SuccessCount  int64   `json:"success_count"`
+	RequestCount  int64  `json:"request_count"`
+	SuccessCount  int64  `json:"success_count"`
 	ErrorCount    int64  `json:"error_count"`
 	TotalTokens   int64  `json:"total_tokens"`
 	FirstRecordAt int64  `json:"first_record_at"` // 毫秒；0 = 从未有过记录
-	PrunedThrough string  `json:"pruned_through_day"`
+	PrunedThrough string `json:"pruned_through_day"`
 }
 
 func (h *StatsHandler) Get(w http.ResponseWriter, r *http.Request) { // from/to 为毫秒时间戳；两者都不传（from=0）表示统计全部历史（总览「全部」档）。

@@ -2,12 +2,14 @@ import { Button, Table } from '@heroui/react'
 import { Waypoints } from 'lucide-react'
 import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { DataTable } from '../ui/DataTable'
-import { CHART_COLORS, ChartEmpty, ChartTooltipBox, TooltipRow } from '../ui/chart'
+import { CHART_COLORS, ChartTooltipBox, TooltipRow } from '../ui/chart'
 import { StatusChip, type StatusTone } from '../ui/StatusChip'
 import { fmtSpeed, fmtSec, fmtPercent, fmtTokens } from '../fmt'
 import { effortTone } from '../effortTone'
 import { thinkingDialectLabel } from '../thinkingDialect'
-import type { UpstreamModel } from '../types'
+import type { ModelProtocolTestResult, UpstreamModel } from '../types'
+
+const protocolLabels: Record<string, string> = { chat: 'Chat', response: 'Responses', anthropic: 'Messages' }
 
 /**
  * 上游模型面板：某个上游下声明的模型列表（详情页下半部分）。
@@ -108,8 +110,11 @@ function thinkingCell(m: UpstreamModel) {  const supported =
 
 interface UpstreamModelPanelProps {
   models: UpstreamModel[]
+  /** 提供商默认连接的协议，用于模型未显式选择连接时的展示。 */
+  defaultProtocol: string
   /** 正在探测的 model id 集合。 */
   testing: Set<string>
+  protocolResults: Record<string, ModelProtocolTestResult[]>
   error?: string
   onRetry?: () => void
   onAdd: () => void
@@ -121,7 +126,9 @@ interface UpstreamModelPanelProps {
 
 export function UpstreamModelPanel({
   models,
+  defaultProtocol,
   testing,
+  protocolResults,
   error,
   onRetry,
   onAdd,
@@ -144,7 +151,7 @@ export function UpstreamModelPanel({
         error={error}
         hasData={models.length > 0}
         onRetry={onRetry}
-        emptyText="无模型 —— 路由必须指向一个上游模型"
+        emptyText="无模型"
       >
         <Table aria-label="上游模型">
           <Table.ScrollContainer>
@@ -153,7 +160,9 @@ export function UpstreamModelPanel({
               <Table.Header>
               <Table.Column isRowHeader className="w-[172px] min-w-[172px] whitespace-nowrap">模型</Table.Column>
               <Table.Column>上下文 / 最大输出</Table.Column>
-              <Table.Column className="w-[112px] whitespace-nowrap">思考</Table.Column>
+              {/* 三档挡位（low/medium/high）必须能横着排在一行：
+                  112px 只够一个 chip，三档会竖排成三行，整张表被拉高一倍。 */}
+              <Table.Column className="w-[160px] whitespace-nowrap">思考</Table.Column>
               <Table.Column className="w-[76px] whitespace-nowrap">性能</Table.Column>
               <Table.Column className="w-[172px] whitespace-nowrap">操作</Table.Column>
               </Table.Header>
@@ -170,6 +179,18 @@ export function UpstreamModelPanel({
                             {m.display_name}
                           </span>
                         ) : null}
+                        <div className="text-muted mt-1 text-[11px]" title={m.endpoint || undefined}>
+                          {protocolLabels[m.connection_protocol || m.protocol || defaultProtocol] ?? '默认连接'}{m.native_protocol ? ' · 原生' : ''}{m.native_responses_compact ? ' · 压缩' : ''}
+                        </div>
+                        <div className="mt-1 flex flex-col gap-1" role="status">
+                          {protocolResults[m.id]?.map((result) => (
+                            <span key={result.protocol} title={[result.message, result.hint].filter(Boolean).join(' · ')}>
+                              <StatusChip tone={result.status === 'ok' ? 'ok' : 'err'}>
+                                {protocolLabels[result.protocol] ?? '默认协议'} {result.status === 'ok' ? `${result.latency_ms} ms` : '失败'}
+                              </StatusChip>
+                            </span>
+                          ))}
+                        </div>
                       </div>
                     </Table.Cell>
                     <Table.Cell>{capacityCell(m)}</Table.Cell>
@@ -202,10 +223,10 @@ export function UpstreamModelPanel({
                           variant="outline"
                           size="sm"
                           isDisabled={testing.has(m.id)}
-                          aria-label="真实调用一次（max_tokens=1）验证该模型可用"
+                          aria-label={`测试 ${m.model_id} 的协议连接，会产生少量上游用量`}
                           onPress={() => onTest(m)}
                         >
-                          {testing.has(m.id) ? '测试中…' : '测试'}
+                          {testing.has(m.id) ? '测试中…' : '测协议'}
                         </Button>
                         <Button variant="outline" size="sm" onPress={() => onEdit(m)}>
                           编辑

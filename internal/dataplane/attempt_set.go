@@ -1,6 +1,8 @@
 package dataplane
 
 import (
+	"strings"
+
 	"github.com/cn-maul/rosetta-gateway/internal/ingress"
 	"github.com/cn-maul/rosetta-gateway/internal/protocol"
 	"github.com/cn-maul/rosetta-gateway/internal/routing"
@@ -8,53 +10,60 @@ import (
 	"github.com/cn-maul/rosetta-gateway/internal/upstream"
 )
 
-func (h *Handler) selectAttemptCandidates(res *routing.Resolution, clients *upstream.ClientView, req *ingress.Request, binding continuationBinding, bound bool, limit int) []routing.Candidate {
-	candidates := res.Candidates
-	if !res.Route.FailoverEnabled {
-		candidates = preflightCandidates(false, 1, candidates)
-	}
-	if req.PreviousResponseID != "" || req.OutputFormat == "json_object" {
-		compatible := make([]routing.Candidate, 0, len(candidates))
-		for _, candidate := range candidates {
-			wire := effectiveProviderProtocol(clients, candidate)
-			if req.PreviousResponseID != "" && (!bound || wire != protocol.Response ||
-				candidate.TargetID != binding.targetID || candidate.Provider.ID != binding.providerID ||
-				candidate.Provider.Endpoint != binding.endpoint || candidate.UpstreamModel.ModelID != binding.modelID) {
-				continue
-			}
-			if req.OutputFormat != "" && req.OutputFormat != "json_schema" && wire == protocol.Anthropic {
-				continue
-			}
-			compatible = append(compatible, candidate)
+func (h *Handler) selectAttemptCandidates(dst []routing.Candidate, resolution routing.Resolution, clients *upstream.ClientView, req *ingress.Request, binding continuationBinding, bound bool, limit int) []routing.Candidate {
+	dst = dst[:0]
+	failover := resolution.Route.FailoverEnabled
+	count := resolution.Len()
+	if req.PreviousResponseID != "" || req.Native != nil && len(req.Native.CompactionRefs) != 0 {
+		if !bound {
+			return dst
 		}
-		candidates = compatible
-	}
-	if res.Route.FailoverEnabled && req.PreviousResponseID == "" {
-		var available []routing.Candidate
-		for _, candidate := range candidates {
-			if h.pool.TargetAvailable(candidate.TargetID) {
-				available = append(available, candidate)
+		for index := range count {
+			candidate := resolution.Candidate(index)
+			if candidate.TargetID == binding.targetID && candidate.Provider.ID == binding.providerID &&
+				strings.TrimSpace(candidate.Endpoint()) == binding.endpoint && candidate.UpstreamModel.ModelID == binding.modelID &&
+				effectiveProviderProtocol(clients, candidate) == protocol.Response && compatibleCandidate(req, candidate, protocol.Response) {
+				return append(dst, candidate)
 			}
 		}
-		if len(available) > 0 {
-			candidates = available
+		return dst
+	}
+	if !failover {
+		count = min(count, 1)
+	}
+
+	if limit <= 0 || limit > count {
+		limit = count
+	}
+	foundAvailable := false
+	for index := range count {
+		candidate := resolution.Candidate(index)
+		if (req.OutputFormat == "json_object" || req.Native != nil) && !compatibleCandidate(req, candidate, effectiveProviderProtocol(clients, candidate)) {
+			continue
+		}
+		if failover && !h.pool.TargetAvailable(candidate.TargetID) {
+			if !foundAvailable && len(dst) < limit {
+				dst = append(dst, candidate)
+			}
+			continue
+		}
+		if !foundAvailable {
+			dst = dst[:0]
+			foundAvailable = true
+		}
+		dst = append(dst, candidate)
+		if len(dst) == limit {
+			break
 		}
 	}
-	return preflightCandidates(res.Route.FailoverEnabled, limit, candidates)
+	return dst
 }
 
-// preflightCandidates returns the exact candidate set the request lane may
-// attempt. Output reservations must use this set, not the full resolved route:
-// a disabled failover or an attempt budget can make a more expensive tail
-// target unreachable.
-func preflightCandidates(failoverEnabled bool, limit int, cands []routing.Candidate) []routing.Candidate {
-	if limit <= 0 || limit > len(cands) {
-		limit = len(cands)
+func compatibleCandidate(request *ingress.Request, candidate routing.Candidate, wire string) bool {
+	if request.Native != nil && (request.Native.Compact || request.Native.DecodeError != nil || len(request.Native.CompactionRefs) != 0) {
+		return request.UseNative(candidate.UpstreamModel, wire)
 	}
-	if !failoverEnabled && limit > 1 {
-		limit = 1
-	}
-	return cands[:limit]
+	return request.OutputFormat != "json_object" || wire != protocol.Anthropic
 }
 
 // recordCommittedOutcome applies the terminal attempt to target/credential

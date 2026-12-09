@@ -61,7 +61,7 @@ func TestModelInfosForProvider_三态映射(t *testing.T) {
 	addModel(t, st, pid, "m2", "denies", &no, nil)
 	addModel(t, st, pid, "m3", "unknown", nil, nil)
 
-	infos := modelInfosForProvider(context.Background(), st, pid, slog.Default())
+	_, infos := loadProviderModels(context.Background(), st, pid, slog.Default())
 	byID := map[string]rosetta.ModelInfo{}
 	for _, i := range infos {
 		byID[i.ID] = i
@@ -91,7 +91,7 @@ func TestModelInfosForProvider_挡位透传(t *testing.T) {
 	yes := true
 	addModel(t, st, pid, "m1", "gpt-5", &yes, []string{"low", "xhigh"})
 
-	infos := modelInfosForProvider(context.Background(), st, pid, slog.Default())
+	_, infos := loadProviderModels(context.Background(), st, pid, slog.Default())
 	if len(infos) != 1 {
 		t.Fatalf("期望 1 条档案，实际 %d", len(infos))
 	}
@@ -118,7 +118,7 @@ func TestModelInfosForProvider_只带思考能力(t *testing.T) {
 	if err := st.CreateUpstreamModel(ctx, m); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	infos := modelInfosForProvider(ctx, st, pid, slog.Default())
+	_, infos := loadProviderModels(ctx, st, pid, slog.Default())
 	if len(infos) != 1 {
 		t.Fatalf("期望 1 条，实际 %d", len(infos))
 	}
@@ -137,8 +137,9 @@ func TestBuildClient_思考闸门因注入而生效(t *testing.T) {
 	addModel(t, st, pid, "m1", "gpt-4o", &no, nil)
 	addModel(t, st, pid, "m2", "o3", &yes, nil)
 
+	_, infos := loadProviderModels(context.Background(), st, pid, slog.Default())
 	c, err := buildClient(context.Background(), &ProviderEntry{Protocol: "chat", Endpoint: "https://example.test"},
-		"sk-x", nil, modelInfosForProvider(context.Background(), st, pid, slog.Default())...)
+		"sk-x", nil, infos...)
 	if err != nil {
 		t.Fatalf("buildClient: %v", err)
 	}

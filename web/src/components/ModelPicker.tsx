@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Button, Checkbox, Label, Radio, RadioGroup, SearchField } from '@heroui/react'
 import { unionSelection } from '../modelSelection'
+import { StatusChip } from '../ui/StatusChip'
 
 /**
  * 模型白名单选择器（语义对齐旧 ModelPicker.vue）。
@@ -96,11 +97,7 @@ export function ModelPicker({ value, onChange, options, restricted = false, onVa
           </Radio.Content>
         </Radio>
       </RadioGroup>
-      {!limited ? (
-        <p className="text-muted px-1 text-xs">
-          {restricted ? '使用分组允许的全部模型。' : '使用当前全部可用模型。'}
-        </p>
-      ) : (
+      {!limited ? null : (
         <>
       <div className="mb-1.5 flex items-center justify-between gap-2">
         <span className="text-muted text-xs">
@@ -117,7 +114,7 @@ export function ModelPicker({ value, onChange, options, restricted = false, onVa
       </div>
 
       {options.length === 0 ? (
-        <div className="text-muted px-1 py-2.5 text-xs">当前没有可用的公开模型。请先到「上游与模型 / 路由」里建好路由。</div>
+        <div className="text-muted px-1 py-2.5 text-xs">当前没有可用的公开模型</div>
       ) : (
         <>
           {/* 搜索只在大清单时出现；它只做过滤，绝不「匹配就选中」——
@@ -146,18 +143,12 @@ export function ModelPicker({ value, onChange, options, restricted = false, onVa
             ))}
             {visible.length === 0 ? <div className="text-muted px-1 py-2.5 text-xs">没有匹配「{query}」的模型。</div> : null}
           </div>
-          {showSearch && query ? (
-            <div className="mt-1 text-[11.5px] opacity-70">
-              已按「{query}」过滤，显示 {visible.length} / {options.length} 个。勾选状态不受影响。
-            </div>
-          ) : null}
         </>
       )}
 
         </>
       )}
-      {restricted ? <div className="mt-1.5 text-[11.5px] opacity-70">选项已按分组收窄</div> : null}
-      <div className="mt-1.5 text-[11.5px] opacity-70">最终范围与分组限制取交集</div>
+      {restricted ? <div className="mt-1.5"><StatusChip tone="dim">分组范围</StatusChip></div> : null}
     </div>
   )
 }

@@ -11,15 +11,15 @@ import { readFileSync } from 'node:fs'
 // ②调用点不许再写非空断言。
 const src = (p) => readFileSync(new URL(p, import.meta.url), 'utf8')
 
-test('ProviderEditModal 允许 provider 为 null 并在 render 期短路', () => {
-  const modal = src('../src/components/provider/ProviderEditModal.tsx')
-  assert.match(modal, /provider: Provider \| null/, 'ProviderEditModal 的 provider 必须可空')
-  assert.match(modal, /if \(!provider\) return null/, 'ProviderEditModal 必须在 render 期短路')
-  // effect 里也要判：open 变 true 与 provider 到达不是同一帧。
-  assert.match(modal, /if \(!open \|\| !provider\) return/)
+test('ProviderFormModal 用 null 表示新建，且不读空实体字段', () => {
+  const modal = src('../src/components/provider/ProviderFormModal.tsx')
+  assert.match(modal, /provider: Provider \| null/, 'ProviderFormModal 的 provider 必须可空')
+  assert.match(modal, /const isEdit = provider !== null/, 'null 必须是新建模式')
+  assert.match(modal, /provider\?\.name/, '新建模式只能通过可选链读 provider 字段')
+  assert.match(modal, /if \(!open\) return/, '弹窗关闭时不应重置/读取表单')
 })
 
-test('ProviderDetail 不用非空断言喂 ProviderEditModal', () => {
+test('ProviderDetail 不用非空断言喂 ProviderFormModal', () => {
   const page = src('../src/pages/ProviderDetail.tsx')
   assert.match(page, /provider=\{provider\}/)
   assert.doesNotMatch(page, /provider=\{provider!\}/)

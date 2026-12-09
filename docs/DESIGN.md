@@ -348,32 +348,19 @@ CREATE INDEX idx_usage_prov_ts   ON usage_records(provider_id, ts);
 
 ### 5.1 解析规则
 
-输入：下游请求里的 `model` 字符串。输出：`(provider, upstream_model, route)` 或错误。
-
-```
-resolve(model):
-  1. 查内存快照的 routes 索引:
-       若 public_name == model 且 enabled → 命中（轨道一）
-  2. 否则若 model 含 "/":
-       slug = model 到第一个 "/" 之前的部分
-       若存在 enabled 的 provider 且 slug 匹配:
-           rest = model 中第一个 "/" 之后的部分
-           若该 provider 下存在 (model_id == rest) 且 enabled 的 upstream_model → 命中（轨道二）
-       未命中则继续
-  3. 返回 404 model_not_found
-```
+快照发布前编译具名路由索引与直连索引。请求按 `model` 原名查表，命中具名路由（轨道一）时使用已编译的候选链，禁用路由和空链返回 404 `model_not_found`。未命中具名路由时查 `providerSlug/modelID`（轨道二），成功时返回单目标链。
 
 **关键细节**：
 
 - **轨道一优先于轨道二。** 若虚拟名恰好含 `/`，仍然优先按虚拟名精确匹配，保证可控性。
-- **只切第一个 `/`。** 上游模型名本身可能带斜杠（OpenRouter 风格 `anthropic/claude-3.5-sonnet`），写法是 `openrouter/anthropic/claude-3.5-sonnet`。
-- **轨道二零配置。** 只要 provider 和模型在库里 enabled，就能直接用 `slug/model` 调用，不需要建 route。
+- **保留模型名的斜杠。** 上游模型名本身可能带斜杠（OpenRouter 风格 `anthropic/claude-3.5-sonnet`），写法是 `openrouter/anthropic/claude-3.5-sonnet`。
+- **轨道二零配置。** 已启用上游的已登记模型可直接用 `slug/model` 调用。
 - **撞名校验。** 管理界面在创建 `public_name` 时，若其与任一 provider 的 `slug` 相同则给出警告（不阻断，但明确提示该名字的无斜杠请求会走轨道一）。
 - 解析结果进快照，O(1) 查表。
 
-**命中之后：怎么选上游。** `Resolve` 返回的是 `(Route, []Candidate)`，候选链来自 `route_targets`：
+`Resolve` 返回路由与已编译的候选链。链来自 `route_targets`，最大输出 token 上限随链计算，供请求准入估算使用。
 
-- 按 `position` 升序逐个尝试，过滤掉 provider/model 缺失或禁用的成员。
+- 编译时按 `position` 升序，过滤禁用的目标、缺失或禁用的上游、缺失或归属不匹配的模型。手动选择将有效目标放在运行时链首，数据库的 `position` 和其余目标的相对顺序保持原样。
 - **只要这条 route 有目标行，就以链为准**，绝不回落到 `routes` 的主目标列 —— 否则等于
   无视运维对链的显式禁用、把死目标复活。仅当一条目标行都没有（从未配置过链的老 route）
   才用主目标列合成单元素链兜底（零回归）。
@@ -677,9 +664,7 @@ POST   /admin/api/models/batch-price              批量改价：同一组价格
                                                  nil=不改 不同（model_handler.batchPriceRequest）
 PATCH  /admin/api/models/{id}
 DELETE /admin/api/models/{id}
-GET    /admin/api/upstream-models                 全部上游模型扁平列表（含 provider_id，
-                                                  供 Routes/Settings 一次拉全，替代逐 provider 的 N+1；
-                                                  不挂吞吐重查询）
+GET    /admin/api/route-catalog                   路由、上游与模型目录
 
 POST   /admin/api/routes
 PATCH  /admin/api/routes/{id}
@@ -1329,7 +1314,7 @@ Responses 流按 SDK 的输出项和正文块编号分别累计。`v1.3.3` 未�
   记在该目标名下。只有候选链本身为空时才允许 `provider_id / upstream_model`
   为空；这样按上游、按模型统计不会把正常的配置失败伪装成“未知上游 / 未命名”。
 
-**主目标列与链的一致性**：`routes.provider_id / upstream_model_id` 是链首（position 0）的兼容视图，但运行时解析以 `route_targets` 为准（一旦有目标行就不再回看主目标列）。因此 `PATCH /admin/api/routes/{id}` 改这两列时，`SyncHeadTarget` 会把改动落到链首，避免「DB 列变了、响应回显新值、实际流量仍打旧目标」的静默分叉；链为空则补一条 position 0。整体换链走 `PUT .../targets`，其内部再用链首反向同步主目标列。
+`routes.provider_id / upstream_model_id` 镜像 `route_targets` 的链首。`PATCH /admin/api/routes/{id}` 通过 `UpdateRouteWithHeadTarget` 在同一事务里更新镜像列和链首，链为空时补入链首。`PUT .../targets` 整体替换目标链并同步这两列。
 
 **健康态与池重建**：`upstream.Pool` 的目标熔断表与凭据冷却在每次重建池（`BuildFromStore` / `BuildFromConfig`，即每个管理写操作触发的 reload）时一并清零——两层语义一致，配置变更本就是重新探测的正当理由（代价：管理员改配置会重置 ≤60s 的冷却/熔断）。这也堵住「每次保存链重生成 `target_id` → 旧熔断条目在表里单调堆积」的泄漏。重建是**先完整构建、后原子替换**（`PrepareFromStore` 构建局部表 → `Install` 锁内换入）：构建失败时旧池/旧快照原样保留，绝不出现「清空后查库失败」留下的空池——那会让全站 /v1 选不到上游，直到下一次成功的 reload。
 

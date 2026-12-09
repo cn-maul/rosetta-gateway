@@ -25,19 +25,18 @@ import (
 // newEffortSnapshot 装一份含指定挡位的单模型快照。
 func newEffortSnapshot(t *testing.T, publicName, modelID string, levels []effort.Level) {
 	t.Helper()
-	ri := routing.NewRouteIndex()
-	ri.AddProvider(&routing.ProviderRef{ID: "p1", Slug: "prov", Protocol: "chat", Enabled: true})
-	ri.AddUpstreamModel(&routing.UpstreamModel{
-		ID: "m1", ProviderID: "p1", ModelID: modelID, EffortLevels: levels,
+	index := routing.Compile(routing.Graph{
+		Providers: []routing.ProviderRef{{ID: "p1", Slug: "prov", Protocol: "chat", Enabled: true}},
+		Models:    []routing.UpstreamModel{{ID: "m1", ProviderID: "p1", ModelID: modelID, EffortLevels: levels}},
+		Routes:    []routing.Route{{ID: "r1", PublicName: publicName, ProviderID: "p1", UpstreamModelID: "m1", Enabled: true}},
 	})
-	ri.AddRoute(&routing.Route{ID: "r1", PublicName: publicName, ProviderID: "p1", UpstreamModelID: "m1", Enabled: true})
 	snapshot.Init(&snapshot.Snapshot{
-		Routes: ri, Providers: map[string]*snapshot.ProviderSnapshot{},
+		Routes: index, Providers: map[string]*snapshot.ProviderSnapshot{},
 		KeysByHash: snapshotKeysForTest(), UsersByID: snapshotUsersForTest(),
 	})
 	t.Cleanup(func() {
 		snapshot.Init(&snapshot.Snapshot{
-			Routes: routing.NewRouteIndex(), Providers: map[string]*snapshot.ProviderSnapshot{},
+			Routes: &routing.RouteIndex{}, Providers: map[string]*snapshot.ProviderSnapshot{},
 			KeysByHash: map[string]*snapshot.KeySnapshot{}, UsersByID: map[string]*snapshot.UserSnapshot{},
 		})
 	})
@@ -502,19 +501,18 @@ func TestListModels_披露思考开关(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			ri := routing.NewRouteIndex()
-			ri.AddProvider(&routing.ProviderRef{ID: "p1", Slug: "prov", Protocol: "chat", Enabled: true})
-			ri.AddUpstreamModel(&routing.UpstreamModel{
-				ID: "m1", ProviderID: "p1", ModelID: "gpt-4o", SupportsThinking: c.sup,
+			index := routing.Compile(routing.Graph{
+				Providers: []routing.ProviderRef{{ID: "p1", Slug: "prov", Protocol: "chat", Enabled: true}},
+				Models:    []routing.UpstreamModel{{ID: "m1", ProviderID: "p1", ModelID: "gpt-4o", SupportsThinking: c.sup}},
+				Routes:    []routing.Route{{ID: "r1", PublicName: "flash", ProviderID: "p1", UpstreamModelID: "m1", Enabled: true}},
 			})
-			ri.AddRoute(&routing.Route{ID: "r1", PublicName: "flash", ProviderID: "p1", UpstreamModelID: "m1", Enabled: true})
 			snapshot.Init(&snapshot.Snapshot{
-				Routes: ri, Providers: map[string]*snapshot.ProviderSnapshot{},
+				Routes: index, Providers: map[string]*snapshot.ProviderSnapshot{},
 				KeysByHash: snapshotKeysForTest(), UsersByID: snapshotUsersForTest(),
 			})
 			t.Cleanup(func() {
 				snapshot.Init(&snapshot.Snapshot{
-					Routes: routing.NewRouteIndex(), Providers: map[string]*snapshot.ProviderSnapshot{},
+					Routes: &routing.RouteIndex{}, Providers: map[string]*snapshot.ProviderSnapshot{},
 					KeysByHash: map[string]*snapshot.KeySnapshot{}, UsersByID: map[string]*snapshot.UserSnapshot{},
 				})
 			})

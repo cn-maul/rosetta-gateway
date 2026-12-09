@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cn-maul/rosetta-gateway/internal/guard"
@@ -54,7 +54,7 @@ func Middleware(next http.Handler, logger *slog.Logger) http.Handler {
 
 		w.Header().Set("X-Request-Id", reqID)
 
-		wrapped := &statusResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+		wrapped := &statusResponseWriter{ResponseWriter: w}
 		next.ServeHTTP(wrapped, r)
 
 		logger.Info("request",
@@ -70,44 +70,40 @@ func Middleware(next http.Handler, logger *slog.Logger) http.Handler {
 
 type statusResponseWriter struct {
 	http.ResponseWriter
-	// mu 保护 statusCode/written。流式路径上心跳 goroutine 与主事件循环都会
-	// 走到 Write，两个字段是共享可变状态。
-	mu         sync.Mutex
-	statusCode int
-	written    bool
+	// 用原子量而不是互斥锁：流式路径上每一片 Write 都会经过这里，而心跳
+	// goroutine 与主事件循环又并发写同一个 ResponseWriter。锁在热路径上是
+	// 纯开销，原子量足够（两个字段各自独立，不需要跨字段一致性）。
+	// statusCode 为 0 表示尚未显式 WriteHeader，语义等价于 200。
+	statusCode atomic.Int32
+	written    atomic.Bool
 }
 
 func (w *statusResponseWriter) WriteHeader(code int) {
-	w.mu.Lock()
-	if !w.written {
-		w.statusCode = code
-		w.written = true
+	if w.statusCode.CompareAndSwap(0, int32(code)) {
+		w.written.Store(true)
 	}
-	w.mu.Unlock()
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *statusResponseWriter) Write(b []byte) (int, error) {
-	w.mu.Lock()
-	if !w.written {
-		w.written = true
+	w.written.Store(true)
+	if w.statusCode.Load() == 0 {
+		w.statusCode.CompareAndSwap(0, http.StatusOK)
 	}
-	w.mu.Unlock()
 	return w.ResponseWriter.Write(b)
 }
 
 // Committed 报告响应是否已开始下发（状态码或 body 写过至少一次）。
 func (w *statusResponseWriter) Committed() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.written
+	return w.written.Load()
 }
 
 // StatusCode 返回已下发的状态码（默认 200）。
 func (w *statusResponseWriter) StatusCode() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.statusCode
+	if code := w.statusCode.Load(); code != 0 {
+		return int(code)
+	}
+	return http.StatusOK
 }
 
 // Flush 必须显式转发给底层 ResponseWriter：中间件把 w 包进 statusResponseWriter 后，
@@ -144,7 +140,18 @@ func CORS(next http.Handler) http.Handler {
 		if !strings.HasPrefix(r.URL.Path, "/admin") {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Api-Key, X-OpenCode-Session")
+			// 数据面是给任意客户端（含浏览器里的 Anthropic/OpenAI SDK）直接
+			// 调用的，预检必须放行它们实际会发的头：只列 Authorization 会让
+			// 浏览器端 x-api-key / anthropic-version 的请求直接卡在预检。
+			// 会话亲和头也一并放行 —— 它们只影响上游缓存路由，不携带凭据。
+			w.Header().Set("Access-Control-Allow-Headers",
+				"Content-Type, Authorization, X-Api-Key, X-OpenCode-Session, "+
+					"Anthropic-Version, Anthropic-Beta, Anthropic-Dangerous-Direct-Browser-Access, "+
+					"X-Session-Affinity, X-Client-Request-Id, X-Deepseek-Harness-Session-Id")
+			// 预检结果缓存一天：高频调用的浏览器端 SDK 不必每次多一个往返。
+			w.Header().Set("Access-Control-Max-Age", "86400")
+			// 让浏览器端能读到重试提示与请求 id，便于排障与退避。
+			w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id, Retry-After")
 
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)

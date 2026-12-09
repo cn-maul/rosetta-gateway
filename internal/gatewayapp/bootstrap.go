@@ -241,10 +241,10 @@ func verifyLegacyBootstrapGraph(ctx context.Context, db *store.Store, cfg *confi
 
 func buildSnapshotFromConfig(cfg *config.Config) *snapshot.Snapshot {
 	snap := &snapshot.Snapshot{
-		Routes:     routing.NewRouteIndex(),
 		Providers:  make(map[string]*snapshot.ProviderSnapshot),
 		KeysByHash: make(map[string]*snapshot.KeySnapshot),
 	}
+	var graph routing.Graph
 	modelIDs := make(map[string]string)
 
 	for _, bp := range cfg.Bootstrap.Providers {
@@ -255,7 +255,7 @@ func buildSnapshotFromConfig(cfg *config.Config) *snapshot.Snapshot {
 			Endpoint: bp.Endpoint,
 			Enabled:  true,
 		}
-		snap.Routes.AddProvider(&routing.ProviderRef{
+		graph.Providers = append(graph.Providers, routing.ProviderRef{
 			ID:              bp.Slug,
 			Slug:            bp.Slug,
 			Name:            bp.Name,
@@ -267,7 +267,7 @@ func buildSnapshotFromConfig(cfg *config.Config) *snapshot.Snapshot {
 		for _, modelID := range bp.Models {
 			id := cfgModelID(bp.Slug, modelID)
 			modelIDs[bp.Slug+"/"+modelID] = id
-			snap.Routes.AddUpstreamModel(&routing.UpstreamModel{
+			graph.Models = append(graph.Models, routing.UpstreamModel{
 				ID:         id,
 				ProviderID: bp.Slug,
 				ModelID:    modelID,
@@ -280,7 +280,7 @@ func buildSnapshotFromConfig(cfg *config.Config) *snapshot.Snapshot {
 		if !ok {
 			continue
 		}
-		snap.Routes.AddRoute(&routing.Route{
+		graph.Routes = append(graph.Routes, routing.Route{
 			ID:              br.PublicName,
 			PublicName:      br.PublicName,
 			ProviderID:      br.Provider,
@@ -288,6 +288,7 @@ func buildSnapshotFromConfig(cfg *config.Config) *snapshot.Snapshot {
 			Enabled:         true,
 		})
 	}
+	snap.Routes = routing.Compile(graph)
 	return snap
 }
 

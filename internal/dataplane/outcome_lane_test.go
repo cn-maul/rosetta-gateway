@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/cn-maul/rosetta"
-	"github.com/cn-maul/rosetta-gateway/internal/routing"
 	"github.com/cn-maul/rosetta-gateway/internal/store"
 	"github.com/cn-maul/rosetta-gateway/internal/upstream"
 )
@@ -199,29 +198,6 @@ func TestR5_ClientCancellationWinsOverWrappedUpstreamError(t *testing.T) {
 	}
 	if got := out.LaneDecision().UsageStatus; got != store.UsageStatusCanceled {
 		t.Fatalf("usage status = %q, want canceled", got)
-	}
-}
-
-func TestR5_BalancePreflightUsesAttemptSet(t *testing.T) {
-	cheap := routing.Candidate{
-		TargetID:      "cheap#t0",
-		Provider:      &routing.ProviderRef{ID: "cheap", Slug: "cheap"},
-		UpstreamModel: &routing.UpstreamModel{ID: "cheap/m"},
-	}
-	expensive := routing.Candidate{
-		TargetID:      "expensive#t1",
-		Provider:      &routing.ProviderRef{ID: "expensive", Slug: "expensive"},
-		UpstreamModel: &routing.UpstreamModel{ID: "expensive/m"},
-	}
-
-	if got := preflightCandidates(false, 1, []routing.Candidate{cheap, expensive}); len(got) != 1 || got[0].Provider.ID != "cheap" {
-		t.Fatalf("disabled failover candidates = %+v, want only the head target", got)
-	}
-	if got := preflightCandidates(true, 1, []routing.Candidate{cheap, expensive}); len(got) != 1 || got[0].Provider.ID != "cheap" {
-		t.Fatalf("attempt budget candidates = %+v, want only the attempted head target", got)
-	}
-	if got := preflightCandidates(true, 2, []routing.Candidate{cheap, expensive}); len(got) != 2 {
-		t.Fatalf("enabled failover candidates = %+v, want the full attempted set", got)
 	}
 }
 

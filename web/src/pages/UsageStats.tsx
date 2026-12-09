@@ -309,16 +309,10 @@ export function UsageStats() {
             {
               label: '请求数',
               value: summary ? fmtNum(summary.total_requests) : '—',
-              hint: summary
-                ? `成功 ${fmtNum(summary.success_count)} · 失败 ${fmtNum(summary.error_count)} · 取消 ${fmtNum(summary.canceled_count)}`
-                : undefined,
             },
             {
               label: 'Token',
               value: summary ? fmtTokens(summary.total_tokens) : '—',
-              hint: summary
-                ? `输入 ${fmtTokens(summary.input_tokens)} · 输出 ${fmtTokens(summary.output_tokens)} · 缓存 ${fmtTokens(summary.cached_tokens)}`
-                : undefined,
             },
             {
               label: '缓存命中率',
@@ -448,7 +442,7 @@ export function UsageStats() {
       {logs ? (
         <UsageDetail days={days} span={span} />
       ) : (
-        <SectionCard title="分组明细" description="按模型 / 上游 / 用户 / 密钥聚合">
+        <SectionCard title="分组明细">
           <Tabs
             aria-label="用量分析维度"
             selectedKey={tab}

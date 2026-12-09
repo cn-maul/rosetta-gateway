@@ -35,10 +35,15 @@ type providerCreateRequest struct {
 	Name     string `json:"name"`
 	Protocol string `json:"protocol"`
 	Endpoint string `json:"endpoint"`
+	// 0 / 缺省 = 使用全局默认。与 PATCH 的 0 语义一致，只是创建时没有
+	// 「保持原值」可继承。
+	TimeoutMs  int `json:"timeout_ms"`
+	MaxRetries int `json:"max_retries"`
 	// NetworkID 指向 networks 表里的一条出站网络（代理配置）。
 	// 空串或 store.NetworkDirectID = 直连（默认），见 createProviderNetwork。
-	NetworkID string `json:"network_id"`
-	APIKey    string `json:"api_key"`
+	NetworkID   string                    `json:"network_id"`
+	APIKey      string                    `json:"api_key"`
+	Connections []providerConnectionInput `json:"connections"`
 }
 
 // providerUpdateRequest 是上游的 PATCH 输入。
@@ -60,19 +65,26 @@ type providerUpdateRequest struct {
 	// NetworkID 是**指针**而非 string：空串是合法值（= 回到直连，清掉已选的
 	// 网络）。用 string 的话，未提供时会被序列化成 ""，与「显式清空」不可分辨，
 	// 于是「只想改个名字」会把网络悄悄抹掉。
-	NetworkID *string `json:"network_id"`
+	NetworkID   *string                    `json:"network_id"`
+	Connections *[]providerConnectionInput `json:"connections"`
+	// DefaultCredentialID 是提供商默认 Key。空串 = 自动使用最早添加的启用 Key；
+	// 非空必须属于该提供商。
+	DefaultCredentialID *string `json:"default_credential_id"`
 }
 
 // @ts-type Provider
 type providerResponse struct {
-	ID         string `json:"id"`
-	Slug       string `json:"slug"`
-	Name       string `json:"name"`
-	Protocol   string `json:"protocol"`
-	Endpoint   string `json:"endpoint"`
-	Enabled    bool   `json:"enabled"`
-	TimeoutMs  int    `json:"timeout_ms"`
-	MaxRetries int    `json:"max_retries"`
+	ID          string                       `json:"id"`
+	Slug        string                       `json:"slug"`
+	Name        string                       `json:"name"`
+	Protocol    string                       `json:"protocol"`
+	Endpoint    string                       `json:"endpoint"`
+	Connections []providerConnectionResponse `json:"connections"`
+	// DefaultCredentialID 为空表示自动：运行时取最早添加的启用 Key。
+	DefaultCredentialID string `json:"default_credential_id"`
+	Enabled             bool   `json:"enabled"`
+	TimeoutMs           int    `json:"timeout_ms"`
+	MaxRetries          int    `json:"max_retries"`
 	// NetworkID 是该上游选择的出站网络。空串 = 直连。
 	//
 	// 响应同时带上 ProxyURL（派生值，即所选网络的地址）—— 那是**只读**的
@@ -114,6 +126,11 @@ func normalizeProtocol(value string) (string, error) {
 
 // writeProviderWriteError 把 providers 写操作的失败映射成合适的状态码。
 func writeProviderWriteError(w http.ResponseWriter, action string, err error) {
+	var inUse *store.ProviderConnectionInUseError
+	if errors.As(err, &inUse) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "上游不存在（可能已被并发删除）")
 		return
@@ -177,8 +194,26 @@ func (h *ProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	endpoint := strings.TrimSpace(req.Endpoint)
+	protocol := strings.TrimSpace(req.Protocol)
+	// 新表单以 connections 为唯一输入源；旧客户端仍可只传 protocol/endpoint。
+	// 两套入口在这里归一到同一个 provider 上。
+	if len(req.Connections) > 0 {
+		if endpoint == "" {
+			endpoint = strings.TrimSpace(req.Connections[0].Endpoint)
+		}
+		if protocol == "" {
+			protocol = req.Connections[0].Protocol
+		}
+	}
 	if endpoint == "" {
 		writeError(w, http.StatusBadRequest, "endpoint is required")
+		return
+	}
+	// 旧客户端（只传 protocol/endpoint，不带 connections）也必须走同一套
+	// 校验：否则 file:// 这类非 HTTP 端点能落库，直到数据面第一次转发才
+	// 以难懂的错误暴露。
+	if err := validateProbeEndpoint(endpoint); err != nil {
+		writeError(w, http.StatusBadRequest, "endpoint: "+err.Error())
 		return
 	}
 
@@ -186,7 +221,6 @@ func (h *ProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = endpoint
 	}
-	protocol := strings.TrimSpace(req.Protocol)
 	if protocol == "" {
 		protocol = wireproto.Chat
 	}
@@ -207,6 +241,14 @@ func (h *ProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, "resolve unique slug", err)
 		return
 	}
+	timeoutMs := h.cfg.Defaults.UpstreamTimeoutMs
+	if req.TimeoutMs > 0 {
+		timeoutMs = req.TimeoutMs
+	}
+	maxRetries := h.cfg.Defaults.MaxRetries
+	if req.MaxRetries > 0 {
+		maxRetries = req.MaxRetries
+	}
 	p := &store.Provider{
 		ID:         generateID(),
 		Slug:       slug,
@@ -214,11 +256,21 @@ func (h *ProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 		Protocol:   protocol,
 		Endpoint:   endpoint,
 		Enabled:    true,
-		TimeoutMs:  h.cfg.Defaults.UpstreamTimeoutMs,
-		MaxRetries: h.cfg.Defaults.MaxRetries,
+		TimeoutMs:  timeoutMs,
+		MaxRetries: maxRetries,
 		NetworkID:  networkID,
 		CreatedAt:  now,
 		UpdatedAt:  now,
+	}
+	// 旧客户端不传 connections；显式空数组也按“未提供”处理，
+	// 继续使用 protocol/endpoint 这条兼容路径。
+	var connectionInput *[]providerConnectionInput
+	if len(req.Connections) > 0 {
+		connectionInput = &req.Connections
+	}
+	if err := h.applyProviderConnections(p, connectionInput); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	// 表单填了 api_key 就一并创建首条凭据。两半必须原子落库：
@@ -240,6 +292,7 @@ func (h *ProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 			Weight:     1,
 			Status:     "healthy",
 		}
+		p.DefaultCredentialID = cred.ID
 	}
 
 	if err := h.store.CreateProviderWithCredential(r.Context(), p, cred); err != nil {
@@ -306,6 +359,10 @@ func (h *ProviderHandler) Update(w http.ResponseWriter, r *http.Request, id stri
 			writeError(w, http.StatusBadRequest, "endpoint cannot be empty")
 			return
 		}
+		if err := validateProbeEndpoint(endpoint); err != nil {
+			writeError(w, http.StatusBadRequest, "endpoint: "+err.Error())
+			return
+		}
 		existing.Endpoint = endpoint
 	}
 	if req.Enabled != nil {
@@ -347,6 +404,25 @@ func (h *ProviderHandler) Update(w http.ResponseWriter, r *http.Request, id stri
 			return
 		}
 		existing.NetworkID = networkID
+	}
+	if req.DefaultCredentialID != nil {
+		credentialID := strings.TrimSpace(*req.DefaultCredentialID)
+		if credentialID != "" {
+			credential, err := h.store.GetCredential(r.Context(), credentialID)
+			if err != nil {
+				writeServerError(w, "read default credential", err)
+				return
+			}
+			if credential == nil || credential.ProviderID != existing.ID {
+				writeError(w, http.StatusBadRequest, "default_credential_id 不属于该上游，请刷新后重新选择")
+				return
+			}
+		}
+		existing.DefaultCredentialID = credentialID
+	}
+	if err := h.applyProviderConnections(existing, req.Connections); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	if err := h.store.UpdateProvider(r.Context(), id, existing); err != nil {
 		writeProviderWriteError(w, "update provider", err)
@@ -432,21 +508,27 @@ func slugify(s string) string {
 }
 
 func toProviderResponse(p store.Provider) providerResponse {
+	connections := make([]providerConnectionResponse, 0, len(p.Connections))
+	for _, connection := range p.Connections {
+		connections = append(connections, providerConnectionResponse{Protocol: connection.Protocol, Endpoint: connection.Endpoint})
+	}
 	return providerResponse{
-		ID:         p.ID,
-		Slug:       p.Slug,
-		Name:       p.Name,
-		Protocol:   p.Protocol,
-		Endpoint:   p.Endpoint,
-		Enabled:    p.Enabled,
-		TimeoutMs:  p.TimeoutMs,
-		MaxRetries: p.MaxRetries,
-		NetworkID:  p.NetworkID,
-		ProxyURL:   p.ProxyURL,
-		CreatedAt:  p.CreatedAt,
-		UpdatedAt:  p.UpdatedAt,
-		ModelCount: p.ModelCount,
-		CredCount:  p.CredCount,
+		ID:                  p.ID,
+		Slug:                p.Slug,
+		Name:                p.Name,
+		Protocol:            p.Protocol,
+		Endpoint:            p.Endpoint,
+		Connections:         connections,
+		DefaultCredentialID: p.DefaultCredentialID,
+		Enabled:             p.Enabled,
+		TimeoutMs:           p.TimeoutMs,
+		MaxRetries:          p.MaxRetries,
+		NetworkID:           p.NetworkID,
+		ProxyURL:            p.ProxyURL,
+		CreatedAt:           p.CreatedAt,
+		UpdatedAt:           p.UpdatedAt,
+		ModelCount:          p.ModelCount,
+		CredCount:           p.CredCount,
 	}
 }
 

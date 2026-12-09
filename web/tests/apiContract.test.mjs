@@ -353,14 +353,29 @@ test('模型白名单按组写入用 PUT 到 models 子路径', async () => {
   assert.equal(call.url, '/admin/api/groups/g1/models')
 })
 
+test('切换与恢复路由优先目标只发送模型 ID', async () => {
+  installGlobals()
+  const { api } = await freshApi()
+  await api.setPreferredRouteModel('r1', 'm2')
+  await api.setPreferredRouteModel('r1', '')
+  for (const [index, modelId] of ['m2', ''].entries()) {
+    const call = globalThis.__calls[index]
+    assert.equal(call.init.method, 'PUT')
+    assert.equal(call.url, '/admin/api/routes/r1/preferred-model')
+    assert.deepEqual(JSON.parse(call.init.body), { model_id: modelId })
+  }
+})
+
 test('生产路由快照完整且免鉴权端点集合固定', () => {
-  // 84 = 在移除模型探测、模型归组、重算/概览/代理测试/审计读/失败原因聚合之后，
+  // 在移除模型探测、模型归组、重算/概览/代理测试/审计读/失败原因聚合之后，
   // 再删掉旧的 /usage 聚合、/reload、/routes 列表、providers 手动连通性测试、
   // 配置导入导出、dashboard/org 额度查询兼容层、一次性设密链接、上游余额查询，
   // 以及计价/扣费/充值相关的批量改价、余额调整与充值流水三条路由；
-  // 再新增用量分组时间序列 /usage/timeseries。
-  assert.equal(API_ROUTES.length, 84, '路由增删必须同步承认契约变化')
-  assert.equal(new Set(API_ROUTES.map((r) => r.pattern)).size, 84, '路由 pattern 不得重复')
+  // 新增用量分组时间序列、手动选择路由目标端点，以及路由目标最近活动聚合
+  // （GET /admin/api/usage/targets，取代路由页拉 1000 条 history 再前端分组），
+  // 移除旧模型总表。
+  assert.equal(API_ROUTES.length, 88, '路由增删必须同步承认契约变化')
+  assert.equal(new Set(API_ROUTES.map((r) => r.pattern)).size, API_ROUTES.length, '路由 pattern 不得重复')
 
   const publicRoutes = API_ROUTES
     .filter((r) => r.public)
@@ -378,11 +393,16 @@ test('生产路由快照完整且免鉴权端点集合固定', () => {
   const patterns = new Set(API_ROUTES.map((r) => r.pattern))
   for (const pattern of [
     'POST /v1/chat/completions',
+    'POST /v1/responses/compact',
+    'POST /admin/api/models/{id}/protocols/test',
+    'POST /admin/api/models/{id}/capabilities',
     'GET /v1/models',
     'GET /healthz',
     'GET /admin/',
     'PUT /admin/api/routes/{id}/targets',
+    'PUT /admin/api/routes/{id}/preferred-model',
     'GET /admin/api/usage/history.csv',
+    'GET /admin/api/usage/targets',
   ]) {
     assert.ok(patterns.has(pattern), `缺少生产路由 ${pattern}`)
   }

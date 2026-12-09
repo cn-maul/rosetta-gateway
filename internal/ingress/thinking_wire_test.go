@@ -14,13 +14,6 @@ import (
 	"github.com/cn-maul/rosetta-gateway/internal/routing"
 )
 
-// probeWire decodes an ingress body, applies the same per-attempt steps the
-// data plane does, and returns what the fake upstream actually received.
-func probeWire(t *testing.T, codec Codec, body string, proto rosetta.Protocol, path string) map[string]any {
-	t.Helper()
-	return probeWireModel(t, codec, body, proto, path, &routing.UpstreamModel{ModelID: "m"})
-}
-
 func probeWireModel(t *testing.T, codec Codec, body string, proto rosetta.Protocol, path string, m *routing.UpstreamModel) map[string]any {
 	t.Helper()
 	var got map[string]any

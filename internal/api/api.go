@@ -234,6 +234,7 @@ func BuildApp(d Deps) *App {
 		{Pattern: "POST /v1/chat/completions", Handler: dataPlane.Handle(ingress.NewOpenAIChat()), Scope: routeRoot},
 		{Pattern: "POST /v1/messages", Handler: dataPlane.Handle(ingress.NewAnthropicMessages()), Scope: routeRoot},
 		{Pattern: "POST /v1/responses", Handler: dataPlane.Handle(ingress.NewResponses()), Scope: routeRoot},
+		{Pattern: "POST /v1/responses/compact", Handler: dataPlane.HandleResponsesCompact(), Scope: routeRoot},
 		// D9：/v1/models 在两种协议下路径相同、响应形状不同 —— 按认证头分流，
 		// 显式别名路径永远优先。
 		{Pattern: "GET /v1/models", Handler: catalog.List(""), Scope: routeRoot},
@@ -292,7 +293,8 @@ func BuildApp(d Deps) *App {
 		// 「这个 model_id 现在真的能推理」—— 仅凭 /models 列表无法区分
 		// 模型下架、账号无权限、名字写错。见 upstream.TestUpstreamModel。
 		{Pattern: "POST /admin/api/models/{id}/test", Handler: func(w http.ResponseWriter, r *http.Request) { modelHandler.Test(w, r, r.PathValue("id")) }, Public: false},
-		{Pattern: "GET /admin/api/upstream-models", Handler: modelHandler.ListAll, Public: false},
+		{Pattern: "POST /admin/api/models/{id}/protocols/test", Handler: func(w http.ResponseWriter, r *http.Request) { modelHandler.TestProtocols(w, r, r.PathValue("id")) }, Public: false},
+		{Pattern: "POST /admin/api/models/{id}/capabilities", Handler: func(w http.ResponseWriter, r *http.Request) { modelHandler.Capabilities(w, r, r.PathValue("id")) }, Public: false},
 
 		{Pattern: "GET /admin/api/route-catalog", Handler: routeHandler.Catalog, Public: false},
 		{Pattern: "POST /admin/api/routes", Handler: routeHandler.Create, Public: false},
@@ -300,6 +302,7 @@ func BuildApp(d Deps) *App {
 		{Pattern: "DELETE /admin/api/routes/{id}", Handler: func(w http.ResponseWriter, r *http.Request) { routeHandler.Delete(w, r, r.PathValue("id")) }, Public: false},
 		{Pattern: "GET /admin/api/routes/{id}/targets", Handler: func(w http.ResponseWriter, r *http.Request) { routeTargetHandler.List(w, r, r.PathValue("id")) }, Public: false},
 		{Pattern: "PUT /admin/api/routes/{id}/targets", Handler: func(w http.ResponseWriter, r *http.Request) { routeTargetHandler.Replace(w, r, r.PathValue("id")) }, Public: false},
+		{Pattern: "PUT /admin/api/routes/{id}/preferred-model", Handler: routeHandler.SetPreferredModel, Public: false},
 
 		{Pattern: "GET /admin/api/keys", Handler: keyHandler.List, Public: false},
 		// 管理员不能建 key（2026-10 控制面/数据面分离）：普通用户自助建，
@@ -316,12 +319,16 @@ func BuildApp(d Deps) *App {
 		{Pattern: "GET /admin/api/usage/by-provider", Handler: usageHandler.GroupByProvider, Public: false},
 		{Pattern: "GET /admin/api/usage/by-day", Handler: usageHandler.GroupByDay, Public: false},
 		// 用量分组时间序列（Magpie 风格「用量-请求」页）：按天/小时 × 维度下钻。
-		// 同样落在普通用户可访问的 /admin/api/usage 前缀下，作用域由 callerScope 收窄。
+		// 作用域由 callerScope 收窄，普通用户能进 —— 但 AdminGateGuard 用的是
+		// **精确路由匹配**，所以这一条必须同时出现在 internal/access 的白名单里，
+		// 否则普通用户打开「用量统计」会被网关层 403。
 		{Pattern: "GET /admin/api/usage/timeseries", Handler: usageHandler.TimeSeries, Public: false},
+		// 路由目标最近活动：按 (公开模型, 上游, 实际模型) 在 SQL 里聚合。
+		// 取代路由页原先「拉 1000 条完整 history 再前端 GROUP BY」的做法。
+		{Pattern: "GET /admin/api/usage/targets", Handler: usageHandler.Targets, Public: false},
 		// 按用户汇总消费（钱包页「消费汇总」一表一行一个用户）。
-		// **admin-only 由 handler 内的 requireAdmin 把关** —— 路径在普通用户可
-		// 访问的 /admin/api/usage 前缀下，AdminGateGuard 的前缀白名单会整体放行，
-		// 管不到名单内部的单个端点。而这是全站口径（每个用户的消费金额 + 用户名），
+		// **admin-only**：网关层（白名单里没有这一条）与 handler 内的
+		// requireAdmin 各拦一道。这是全站口径（每个用户的消费金额 + 用户名），
 		// 普通用户拿到就等于看到同事的账单。与上面的 prune 是同一个坑。
 		{Pattern: "GET /admin/api/usage/by-user", Handler: usageHandler.GroupByUser, Public: false},
 		// 手动触发用量归档。admin-only 由 handler 内的 requireAdmin 把关 ——
@@ -386,7 +393,6 @@ func BuildApp(d Deps) *App {
 	// SPA 产物在 embed FS 的 dist/ 子目录下；剥掉 /admin 前缀后交给 FileServer。
 	// hash 路由下路径只有 /admin/（入口）与 /admin/assets/*（静态资源）两类。
 	webuiFS, _ := fs.Sub(webui.StaticFS, "dist")
-	fileServer := http.FileServer(http.FS(webuiFS))
 	webHandler := func(w http.ResponseWriter, r *http.Request) {
 		// 只服务已知的几类路径，其余一律 404。虽然 http.FileServer + embed FS
 		// 本身已防路径穿越，显式白名单能避免把未知路径静默回退成 index.html
@@ -394,41 +400,30 @@ func BuildApp(d Deps) *App {
 		p := strings.TrimPrefix(r.URL.Path, "/admin")
 		switch {
 		case p == "" || p == "/":
-			// 入口页：直接读 index.html 内容并写出，**不能**把路径改写成
+			// 入口页：直接提供 index.html，**不能**把路径改写成
 			// "/index.html" 再交给 http.FileServer —— 后者对任何以
 			// "/index.html" 结尾的路径都会 301 重定向到 "./"（浏览器解析成
 			// /admin/），于是 /admin/ → /index.html → ./ → /admin/ 无限循环，
 			// 表现为「127.0.0.1 将您重定向的次数过多」。
-			data, err := fs.ReadFile(webuiFS, "index.html")
-			if err != nil {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			// index.html 不缓存：它引用的是带 hash 的资源文件名，网关升级后
 			// 浏览器若启发式缓存了旧 index.html，会去请求已不存在的旧 hash 资源，
 			// 表现为「打开管理后台白屏」。no-cache 允许缓存但强制回源校验。
-			w.Header().Set("Cache-Control", "no-cache")
-			w.Write(data)
+			// ServeFile 同时负责 ETag 与 gzip：二次打开走 304，首次传输
+			// 也能被压缩（管理面所有文本资源都适用）。
+			webui.ServeFile(w, r, webuiFS, "index.html", "no-cache")
 		case p == "/theme-init.js":
 			// 主题防闪脚本。不走 FileServer 是为了拿到明确的缓存策略 ——
 			// 文件名不带 hash，内容变了必须让浏览器立刻看到。
-			data, err := fs.ReadFile(webuiFS, "theme-init.js")
-			if err != nil {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.Write(data)
+			webui.ServeFile(w, r, webuiFS, "theme-init.js", "no-cache")
 		case strings.HasPrefix(p, "/assets/") && p != "/assets/" && !strings.HasSuffix(p, "/"):
 			// 静态资源。**排除 "/assets/" 本身**：http.FileServer 对以 / 结尾
 			// 且解析为目录的路径会生成 HTML 目录列表，把构建产物文件名全部
 			// 列出来。embed FS 下无敏感文件，但白名单既然存在就把这条堵上。
 			// 文件名带内容 hash，可以放心 immutable 长缓存。
-			r.URL.Path = p
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-			fileServer.ServeHTTP(w, r)
+			// ServeFile 用 fs.ReadFile + 白名单路径，本身不存在目录列表或
+			// 路径穿越（fs.FS 会拒绝 ".."）。
+			webui.ServeFile(w, r, webuiFS, strings.TrimPrefix(p, "/"),
+				"public, max-age=31536000, immutable")
 		default:
 			http.NotFound(w, r)
 		}
@@ -450,13 +445,9 @@ func BuildApp(d Deps) *App {
 	// SQLite 的错误字符串可以含数据库路径、驱动内部信息、文件系统错误。
 	// 同网段的主动探测者能拿它做环境枚举。现在只返回稳定的
 	// error_code，完整错误只进服务端日志。
-	healthzHandler := HealthzHandler(db, reloader, logger)
-	if d.Lifecycle != nil {
-		healthzHandler = HealthzReadinessHandler(d.Lifecycle, logger)
-	}
 	routeSpecs = append(routeSpecs,
 		routeSpec{Pattern: "GET /admin/", Handler: webHandler, Scope: routeRoot},
-		routeSpec{Pattern: "GET /healthz", Handler: healthzHandler, Scope: routeRoot},
+		routeSpec{Pattern: "GET /healthz", Handler: HealthzReadinessHandler(d.Lifecycle, logger), Scope: routeRoot},
 	)
 	registerRoutes(mux, adminMux, publicAdminMux, routeSpecs)
 

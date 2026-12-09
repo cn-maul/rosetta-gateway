@@ -6,6 +6,9 @@ export interface Provider {
   name: string
   protocol: string
   endpoint: string
+  connections: ProviderConnection[]
+  /** 提供商默认 Key；空串 = 自动使用最早添加的启用 Key。 */
+  default_credential_id: string
   enabled: boolean
   timeout_ms: number
   max_retries: number
@@ -47,11 +50,25 @@ export interface Provider {
   cred_count?: number
 }
 
+export interface ProviderConnectionInput {
+  protocol: string
+  endpoint: string
+}
+
+export interface ProviderConnection {
+  protocol: string
+  endpoint: string
+}
+
 // 新增上游只需这三项 + 可选 api_key；slug、启用、超时、重试由后端决定。
 export interface ProviderCreatePayload {
   name: string
   protocol: string
   endpoint: string
+  connections?: ProviderConnectionInput[]
+  /** 0 / 缺省 = 使用设置里的全局默认。 */
+  timeout_ms?: number
+  max_retries?: number
   /** 出站网络（networks.id）；留空或 "direct" = 直连（新建的默认值）。 */
   network_id?: string
   api_key?: string
@@ -65,7 +82,10 @@ export interface ProviderUpdatePayload {
   name?: string
   protocol?: string
   endpoint?: string
+  connections?: ProviderConnectionInput[]
   enabled?: boolean
+  /** 空串 = 回到自动选择（最早添加的启用 Key）。 */
+  default_credential_id?: string
   timeout_ms?: number
   max_retries?: number
   /**
@@ -116,6 +136,29 @@ export interface ModelImportItem {
   can_disable_thinking?: boolean
 }
 
+/** 编辑模型时按所选协议/Key 拉取能力元数据。 */
+export interface ModelCapabilityPayload {
+  /** 编辑框里的模型名；空串 = 用已保存的 model_id。 */
+  model_id?: string
+  /** 空串 = 上游默认连接；缺省 = 用模型已保存的选择。 */
+  connection_protocol?: string
+  /** 空串 = 上游默认 Key；缺省 = 用模型已保存的选择。 */
+  credential_id?: string
+}
+
+export interface ModelCapability {
+  status: 'ok' | 'error'
+  message?: string
+  model_id: string
+  context_window: number
+  max_output_tokens: number
+  /** 上游自报挡位，逗号分隔；空串 = 没报。 */
+  effort_levels: string
+  /** 缺席 = 上游没报。 */
+  supports_thinking?: boolean
+  thinking_dialect?: string
+}
+
 // 全局设置（与 internal/admin/settings_handler.go 对应）。
 // Get 返回的是**生效值**：DB 未配置时回显 config.json 的值。
 export interface Settings {
@@ -142,6 +185,13 @@ export interface Credential {
 }
 
 export interface UpstreamModel {
+  protocol: string
+  connection_protocol: string
+  /** 该模型指定使用的共享 Key；空串 = 使用提供商默认 Key。 */
+  credential_id: string
+  endpoint?: string
+  native_protocol: boolean
+  native_responses_compact: boolean
   id: string
   provider_id: string
   model_id: string
@@ -265,6 +315,10 @@ export interface ModelTestResult {
   hint?: string
 }
 
+export interface ModelProtocolTestResult extends ModelTestResult {
+  protocol: string
+}
+
 /**
  * PATCH /models/{id} 的载荷。
  *
@@ -276,6 +330,12 @@ export interface ModelTestResult {
  * 其余字段是 Partial：未出现的字段保持原值，空串 / 0 是合法的显式值。
  */
 export interface UpstreamModelUpdate {
+  connection_protocol?: string
+  credential_id?: string
+  protocol?: string
+  endpoint?: string
+  native_protocol?: boolean
+  native_responses_compact?: boolean
   model_id?: string
   display_name?: string
   context_window?: number
@@ -313,9 +373,10 @@ export interface Route {
   // 是否启用自动故障转移。链成员与顺序见 route_targets。
   // 策略参数（尝试预算/熔断阈值/超时）是全局的，在「设置」页配置。
   failover_enabled: boolean
+  preferred_model_id: string
 }
 
-// 一条 route 的有序上游目标（position 越小越先尝试）
+// 模型路由的目标，position 是配置顺序。
 export interface RouteTarget {
   id: string
   route_id: string
@@ -880,6 +941,28 @@ export interface UsageHistoryEntry {
 // 调用历史的分页结果：当页明细 + 过滤后的总条数（用于计算总页数）
 export interface UsageHistoryPage {
   records: UsageHistoryEntry[]
+  total: number
+}
+
+/**
+ * 路由目标最近活动（GET /usage/targets）。
+ *
+ * 服务端按 (公开模型, 上游, 实际模型) 聚合，响应大小只跟目标数有关，
+ * 不跟请求数有关。last_ts / last_ok_ts 来自明细，已归档的旧窗口不会返回。
+ */
+export interface UsageTargetStat {
+  public_model: string
+  provider_id: string
+  provider_name: string
+  upstream_model: string
+  calls: number
+  ok: number
+  last_ts: number
+  last_ok_ts: number
+}
+
+export interface UsageTargetsPage {
+  records: UsageTargetStat[]
   total: number
 }
 

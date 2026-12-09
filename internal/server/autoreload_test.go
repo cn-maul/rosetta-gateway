@@ -41,7 +41,7 @@ func TestAutoReload_TriggersOnSuccessfulWrite(t *testing.T) {
 		rec := httptest.NewRecorder()
 		// 经 statusResponseWriter 包装才有状态码可见 —— 与生产链路一致
 		//（Middleware 在 AutoReload 外侧）。
-		sw := &statusResponseWriter{ResponseWriter: rec, statusCode: http.StatusOK}
+		sw := &statusResponseWriter{ResponseWriter: rec}
 		h.ServeHTTP(sw, httptest.NewRequest(method, path, nil))
 	}
 
@@ -93,7 +93,7 @@ func TestAutoReload_AuditCapturesFieldNames(t *testing.T) {
 	h := AutoReload(base, reload, audit, newTestLogger(), nil)
 
 	rec := httptest.NewRecorder()
-	sw := &statusResponseWriter{ResponseWriter: rec, statusCode: http.StatusOK}
+	sw := &statusResponseWriter{ResponseWriter: rec}
 	req := httptest.NewRequest(http.MethodPost, "/admin/api/keys", strings.NewReader(`{"name":"a","quota_tokens":100}`))
 	req = req.WithContext(identity.WithUser(req.Context(), &store.User{ID: "u1", Username: "alice"}))
 	h.ServeHTTP(sw, req)
@@ -108,7 +108,7 @@ func TestAutoReload_AuditCapturesFieldNames(t *testing.T) {
 
 	// GET 不审计。
 	rec = httptest.NewRecorder()
-	sw = &statusResponseWriter{ResponseWriter: rec, statusCode: http.StatusOK}
+	sw = &statusResponseWriter{ResponseWriter: rec}
 	h.ServeHTTP(sw, httptest.NewRequest(http.MethodGet, "/admin/api/keys", nil))
 	if len(audited) != 1 {
 		t.Fatalf("GET must not be audited, got %v", audited)
@@ -127,7 +127,7 @@ func TestAutoReload_AuditCapturesKeepDaysQueryValue(t *testing.T) {
 	h := AutoReload(base, reload, audit, newTestLogger(), nil)
 
 	rec := httptest.NewRecorder()
-	sw := &statusResponseWriter{ResponseWriter: rec, statusCode: http.StatusOK}
+	sw := &statusResponseWriter{ResponseWriter: rec}
 	req := httptest.NewRequest(http.MethodPost,
 		"/admin/api/usage/prune?keep_days=45&token=should-not-be-audited", nil)
 	h.ServeHTTP(sw, req)
@@ -186,7 +186,7 @@ func TestAutoReload_ReloadFailureIsLoggedNotPanicked(t *testing.T) {
 	h := AutoReload(base, reload, nil, newTestLogger(), nil)
 
 	rec := httptest.NewRecorder()
-	sw := &statusResponseWriter{ResponseWriter: rec, statusCode: http.StatusOK}
+	sw := &statusResponseWriter{ResponseWriter: rec}
 	h.ServeHTTP(sw, httptest.NewRequest(http.MethodPost, "/admin/api/keys", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("reload failure must not alter the response, code=%d", rec.Code)

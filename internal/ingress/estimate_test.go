@@ -47,7 +47,7 @@ func TestR4_OutputCeilingUsesResolvedChainWhenClientOmitsCap(t *testing.T) {
 	req := &rosetta.ChatRequest{
 		Messages: []rosetta.Message{rosetta.User("hello")},
 	}
-	got := RequestOutputCeiling(req, []int{1024, 8192, 4096})
+	got := RequestOutputCeiling(req, 8192)
 	if got != 8192 {
 		t.Fatalf("output ceiling = %d, want chain maximum 8192", got)
 	}
@@ -58,7 +58,7 @@ func TestR4_OutputCeilingUsesResolvedChainWhenClientOmitsCap(t *testing.T) {
 
 func TestR4_ClientOutputCapWinsOverChainCeiling(t *testing.T) {
 	req := &rosetta.ChatRequest{MaxOutputTokens: 128}
-	if got := RequestOutputCeiling(req, []int{8192}); got != 128 {
+	if got := RequestOutputCeiling(req, 8192); got != 128 {
 		t.Fatalf("output ceiling = %d, want client cap 128", got)
 	}
 }

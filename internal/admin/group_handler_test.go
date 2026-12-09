@@ -25,19 +25,20 @@ func initRouteSnapshot(t *testing.T, names ...string) {
 
 func initSnapshotWithUsers(t *testing.T, names []string, users map[string]*snapshot.UserSnapshot) {
 	t.Helper()
-	ri := routing.NewRouteIndex()
-	ri.AddProvider(&routing.ProviderRef{ID: "p1", Slug: "good", Protocol: "chat", Enabled: true})
-	ri.AddUpstreamModel(&routing.UpstreamModel{ID: "good/m", ProviderID: "p1", ModelID: "good-model"})
-	for _, n := range names {
-		ri.AddRoute(&routing.Route{
-			ID: "r-" + n, PublicName: n,
+	graph := routing.Graph{
+		Providers: []routing.ProviderRef{{ID: "p1", Slug: "good", Protocol: "chat", Enabled: true}},
+		Models:    []routing.UpstreamModel{{ID: "good/m", ProviderID: "p1", ModelID: "good-model"}},
+	}
+	for _, name := range names {
+		graph.Routes = append(graph.Routes, routing.Route{
+			ID: "r-" + name, PublicName: name,
 			ProviderID: "p1", UpstreamModelID: "good/m", Enabled: true})
 	}
 	if users == nil {
 		users = map[string]*snapshot.UserSnapshot{}
 	}
 	snapshot.Init(&snapshot.Snapshot{
-		Routes: ri, Providers: map[string]*snapshot.ProviderSnapshot{},
+		Routes: routing.Compile(graph), Providers: map[string]*snapshot.ProviderSnapshot{},
 		KeysByHash: map[string]*snapshot.KeySnapshot{},
 		UsersByID:  users,
 	})

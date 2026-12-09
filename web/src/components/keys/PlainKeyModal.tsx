@@ -63,9 +63,6 @@ export function PlainKeyModal({
         </div>
       }
     >
-      <p className="text-[13px] leading-relaxed">
-        「{box.name}」的完整密钥如下。密钥已加密保存，之后仍可在列表里点「复制」再次获取：
-      </p>
       <div className="bg-default-soft mt-3 rounded-lg p-3">
         <div className="font-mono text-[13px] break-all">{box.key}</div>
         <div className="text-warning mt-2 text-xs">请立即复制并妥善保管，不要提交到代码仓库。</div>

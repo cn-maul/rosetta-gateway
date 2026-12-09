@@ -207,23 +207,10 @@ export function UsageByGroup({
                 value: truncated
                   ? `${fmtNum(rows.length)} / ${fmtNum(total ?? 0)}`
                   : fmtNum(rows.length),
-                hint: truncated ? "合计只覆盖当前展示的行" : unit,
               },
             ]}
           />
         </div>
-      }
-      footer={
-        truncated ? (
-          <div
-            className="text-muted mt-4 rounded-lg border border-separator bg-default-soft px-2.5 py-1.5 text-xs"
-            role="note"
-          >
-            按用量只显示前 {fmtNum(rows.length)} 名，共 {fmtNum(total ?? 0)}{" "}
-            {unit}；上面那排合计是这 {fmtNum(rows.length)}{" "}
-            名的合计，不是整个区间的合计。
-          </div>
-        ) : undefined
       }
     >
       <Table>

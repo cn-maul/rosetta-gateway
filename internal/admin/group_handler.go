@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 
 	"github.com/cn-maul/rosetta-gateway/internal/identity"
@@ -304,25 +303,16 @@ func (h *GroupHandler) ModelNames(w http.ResponseWriter, r *http.Request) {
 	}
 
 	all := make([]string, 0, 32)
-	seen := make(map[string]struct{}, 32)
 	// meta 与 all **逐位对应**：meta[i] 描述 all[i]。
 	//
 	// 它只带供应商显示名，供模型卡片的副标题使用；走 Candidates[0] 解析路径。
 	meta := make([]modelMeta, 0, 32)
-	routes := snapshot.Get().Routes
+	snap := snapshot.Get()
+	routes := snap.Routes
 	for _, route := range routes.ListRoutes() {
-		if _, dup := seen[route.PublicName]; dup {
-			continue
-		}
-		seen[route.PublicName] = struct{}{}
 		all = append(all, route.PublicName)
 		meta = append(meta, metaForModel(routes, route.PublicName))
 	}
-	sort.Strings(all)
-	// meta 必须**跟着一起排**：它是按 all 的下标对齐的平行数组，
-	// 不排会让 meta 留在构造顺序上 —— 而构造顺序是 ListRoutes 的
-	// map 遍历顺序（随机），供应商名会张冠李戴。
-	sort.Slice(meta, func(i, j int) bool { return meta[i].Name < meta[j].Name })
 
 	// 管理员不受分组白名单约束。
 	//
@@ -344,7 +334,7 @@ func (h *GroupHandler) ModelNames(w http.ResponseWriter, r *http.Request) {
 	// 拿不到身份信息就等于拿不到权限。零值 ModelAllow 是「不受限为假 +
 	// 白名单为空」，会自然走到下面的空交集分支（restricted=true + 空列表）。
 	var allow snapshot.ModelAllow
-	if u := snapshot.Get().UsersByID[me.ID]; u != nil {
+	if u := snap.UsersByID[me.ID]; u != nil {
 		allow = u.AllowedModels
 	}
 	if allow.Unrestricted {
@@ -388,10 +378,10 @@ type modelMeta struct {
 func metaForModel(routes *routing.RouteIndex, name string) modelMeta {
 	out := modelMeta{Name: name}
 	res, err := routes.Resolve(name)
-	if err != nil || len(res.Candidates) == 0 || res.Candidates[0].UpstreamModel == nil {
+	if err != nil {
 		return out
 	}
-	c := res.Candidates[0]
+	c := res.Candidate(0)
 	// slug 在创建上游时由后端生成且**唯一**，比人类填的 name 更适合当
 	// 稳定标识；但用户看到的往往是 name，所以这里优先 name、再 slug、
 	// 两者都空时才回退短 id（见 frontend 的同类实现）。

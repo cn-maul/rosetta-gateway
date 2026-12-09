@@ -295,7 +295,7 @@ func WriteOpenAIError(w http.ResponseWriter, statusCode int, code, message strin
 // 受影响的只是按 type 判断的那部分。
 func errorTypeFromCode(code string) string {
 	switch code {
-	case "model_not_found":
+	case "model_not_found", "previous_response_not_found", "compaction_not_found":
 		return "invalid_request_error"
 	case "invalid_api_key":
 		return "authentication_error"

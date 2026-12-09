@@ -12,6 +12,7 @@ import (
 
 	"github.com/cn-maul/rosetta-gateway/internal/api"
 	"github.com/cn-maul/rosetta-gateway/internal/config"
+	"github.com/cn-maul/rosetta-gateway/internal/lifecycle"
 	"github.com/cn-maul/rosetta-gateway/internal/runtime"
 	"github.com/cn-maul/rosetta-gateway/internal/snapshot"
 	"github.com/cn-maul/rosetta-gateway/internal/store"
@@ -56,7 +57,7 @@ func TestR0AC10_RebuildFailureMarksDirtyUntilSuccessfulRetry(t *testing.T) {
 		t.Fatal("failed rebuild replaced the published runtime view")
 	}
 
-	health := api.HealthzHandler(st, reloader, logger)
+	health := api.HealthzReadinessHandler(lifecycle.NewManager(st, reloader), logger)
 	rec := httptest.NewRecorder()
 	health(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != http.StatusServiceUnavailable {

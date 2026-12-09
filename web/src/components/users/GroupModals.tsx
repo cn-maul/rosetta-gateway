@@ -74,18 +74,13 @@ export function GroupFormModal({
       }
     >
       <TextField aria-label="组名" isRequired value={name} onChange={setName}>
-        <Label>组名 *</Label>
+        <Label>组名</Label>
         <Input placeholder="研发 / 外包 / 试用" autoComplete="off" />
       </TextField>
       <TextField aria-label="说明" value={desc} onChange={setDesc}>
         <Label>说明</Label>
-        <Input placeholder="可选" autoComplete="off" />
+        <Input autoComplete="off" />
       </TextField>
-      {!editing ? (
-        <div className="text-warning mt-2 text-[11.5px]">
-          新建的组默认<b>不限制</b>模型。建好后请到「配置模型」里勾选允许的模型。
-        </div>
-      ) : null}
       {err ? (
         <div className="text-danger mt-2 text-[12.5px]" role="alert">
           {err}
@@ -160,9 +155,7 @@ export function GroupModelsModal({
       }
     >
       {modelOptions.length === 0 ? (
-        <div className="text-warning text-[12.5px]">
-          还没有任何路由（公开模型名）。请先到「上游与模型 / 路由」里建好。
-        </div>
+        <div className="text-warning text-[12.5px]">还没有可用路由</div>
       ) : (
         <ModelPicker
           value={picked}

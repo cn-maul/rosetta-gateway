@@ -701,6 +701,7 @@ func buildRealAdminMux(h *authzHarness) *http.ServeMux {
 	mux.HandleFunc("GET /admin/api/usage/by-model", usageH.GroupByModel)
 	mux.HandleFunc("GET /admin/api/usage/by-provider", usageH.GroupByProvider)
 	mux.HandleFunc("GET /admin/api/usage/by-day", usageH.GroupByDay)
+	mux.HandleFunc("GET /admin/api/usage/timeseries", usageH.TimeSeries)
 	mux.HandleFunc("GET /admin/api/usage/by-user", usageH.GroupByUser)
 	mux.HandleFunc("GET /admin/api/usage/history", usageH.History)
 	mux.HandleFunc("GET /admin/api/usage/history.csv", usageH.ExportCSV)
@@ -928,6 +929,14 @@ func TestAuthzScope_NormalUserSeesOnlyOwnData(t *testing.T) {
 			path:           "/admin/api/usage/by-day?from=0",
 			mustNotContain: []string{idOther},
 			mustContain:    nil,
+		},
+		{
+			// 用量统计页的趋势图。它曾经不在白名单里，普通用户打开页面
+			// 直接 403「需要管理员权限」—— 这条用例保证它既放行、也收窄。
+			name:           "GET /admin/api/usage/timeseries",
+			path:           "/admin/api/usage/timeseries?from=0&bucket=day&dim=model",
+			mustNotContain: []string{idOther},
+			mustContain:    []string{"records"},
 		},
 		{
 			name:           "GET /admin/api/usage/history",

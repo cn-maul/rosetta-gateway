@@ -85,10 +85,6 @@ function RouteTrace({ steps }: { steps: TraceStep[] }) {
   return (
     <div className="mt-4">
       <h3 className="mb-1 text-xs font-semibold text-muted">失败决策轨迹</h3>
-      {/* 这段说明不能省：只给一串「跳过 / 失败」，没人知道该去查什么。 */}
-      <p className="mb-2 text-[11px] leading-relaxed text-muted">
-        按尝试顺序列出链上每个目标的结果。排在前面的目标没被采用，原因就在这里。
-      </p>
       <ol className="space-y-1.5">
         {steps.map((s, i) => {
           const tone = !s.parsed ? 'dim' : s.outcome === 'ok' ? 'ok' : s.outcome === 'skip' || s.outcome === 'fail' ? 'dim' : 'err'
@@ -240,13 +236,7 @@ function DetailContent({ entry }: { entry: UsageHistoryEntry }) {
       ) : null}
       {!ev.message && !ev.rawPretty ? (
         <p className="mt-3 rounded-lg bg-surface-tertiary px-3.5 py-2 text-xs leading-relaxed text-muted">
-          {entry.status === 'ok'
-            ? '这条请求成功了，没有错误详情。耗时与 Token 都印在列表那一行里。'
-            : entry.status === 'canceled'
-              ? '这条请求被调用方取消，上游没有返回错误正文。'
-              : trace.length > 0
-                ? '网关在本地就终止了这次请求，上游没有返回任何正文 —— 原因见上面的失败决策轨迹。'
-                : '这条请求没有可展示的上游错误正文。失败可能发生在连接阶段（连不上、证书、DNS），或上游没回错误体；错误码与「停在哪」通常已足够定位。整条请求的耗时与 Token 在列表那一行里。'}
+          暂无错误正文
         </p>
       ) : null}
     </>

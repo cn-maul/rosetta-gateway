@@ -39,17 +39,19 @@ func RebuildFromDB(ctx context.Context, st *store.Store, failures []ProviderFail
 	}
 
 	snap := &Snapshot{
-		Routes:     routing.NewRouteIndex(),
 		Providers:  make(map[string]*ProviderSnapshot),
 		KeysByHash: make(map[string]*KeySnapshot),
 		UsersByID:  make(map[string]*UserSnapshot),
 	}
+	var graph routing.Graph
+	providersByID := make(map[string]store.Provider)
 
 	providers, err := st.ListProviders(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, p := range providers {
+		providersByID[p.ID] = p
 		reason, bad := notReady[p.Slug]
 		snap.Providers[p.Slug] = &ProviderSnapshot{
 			ID:       p.ID,
@@ -61,7 +63,7 @@ func RebuildFromDB(ctx context.Context, st *store.Store, failures []ProviderFail
 			Reason:   reason,
 		}
 
-		snap.Routes.AddProvider(&routing.ProviderRef{
+		graph.Providers = append(graph.Providers, routing.ProviderRef{
 			ID:              p.ID,
 			Slug:            p.Slug,
 			Endpoint:        p.Endpoint,
@@ -78,12 +80,24 @@ func RebuildFromDB(ctx context.Context, st *store.Store, failures []ProviderFail
 		return nil, err
 	}
 	for _, m := range models {
-		snap.Routes.AddUpstreamModel(&routing.UpstreamModel{
-			ID:              m.ID,
-			ProviderID:      m.ProviderID,
-			ModelID:         m.ModelID,
-			ContextWindow:   m.ContextWindow,
-			MaxOutputTokens: m.MaxOutputTokens,
+		provider, ok := providersByID[m.ProviderID]
+		if !ok {
+			return nil, fmt.Errorf("model %q references a missing provider", m.ID)
+		}
+		connection, ok := provider.ModelConnection(m)
+		if !ok {
+			return nil, fmt.Errorf("model %q references a missing protocol connection", m.ID)
+		}
+		graph.Models = append(graph.Models, routing.UpstreamModel{
+			ID:                     m.ID,
+			ProviderID:             m.ProviderID,
+			ModelID:                m.ModelID,
+			ContextWindow:          m.ContextWindow,
+			MaxOutputTokens:        m.MaxOutputTokens,
+			Protocol:               connection.Protocol,
+			Endpoint:               connection.Endpoint,
+			NativeResponsesCompact: m.NativeResponsesCompact,
+			NativeProtocol:         m.NativeProtocol,
 			// 思考能力随快照下发：数据面按它剥掉/夹紧思考设置，
 			// /v1/models 按它向 agent 工具披露，SDK 的模型档案也由它注入。
 			SupportsThinking: m.SupportsThinking,
@@ -100,23 +114,23 @@ func RebuildFromDB(ctx context.Context, st *store.Store, failures []ProviderFail
 		return nil, err
 	}
 	for _, r := range routes {
-		snap.Routes.AddRoute(&routing.Route{
-			ID:              r.ID,
-			PublicName:      r.PublicName,
-			ProviderID:      r.ProviderID,
-			UpstreamModelID: r.UpstreamModelID,
-			Enabled:         r.Enabled,
-			FailoverEnabled: r.FailoverEnabled,
+		graph.Routes = append(graph.Routes, routing.Route{
+			ID:               r.ID,
+			PublicName:       r.PublicName,
+			ProviderID:       r.ProviderID,
+			UpstreamModelID:  r.UpstreamModelID,
+			Enabled:          r.Enabled,
+			FailoverEnabled:  r.FailoverEnabled,
+			PreferredModelID: r.PreferredModelID,
 		})
 	}
 
-	// route_targets 已按 route_id, position 升序返回，逐条 append 即为有序链。
 	targets, err := st.ListAllRouteTargets(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, t := range targets {
-		snap.Routes.AddRouteTarget(&routing.Target{
+		graph.Targets = append(graph.Targets, routing.Target{
 			ID:              t.ID,
 			RouteID:         t.RouteID,
 			ProviderID:      t.ProviderID,
@@ -125,6 +139,7 @@ func RebuildFromDB(ctx context.Context, st *store.Store, failures []ProviderFail
 			Enabled:         t.Enabled,
 		})
 	}
+	snap.Routes = routing.Compile(graph)
 
 	// 组 → 模型白名单（P1 / P2）。一次全量读，避免按用户或按 key 的 N+1 查。
 	//

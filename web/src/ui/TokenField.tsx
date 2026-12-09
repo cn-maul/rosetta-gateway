@@ -21,22 +21,18 @@ export function TokenField({
   value,
   onChange,
   placeholder,
-  hint,
 }: {
   label: string
   value: string
   onChange: (next: string) => void
   placeholder?: string
-  /** 额外说明（例如「0 = 不限」）。与「= N tokens」的回显分行展示。 */
-  hint?: string
 }) {
   const parsedHint = tokenCountHint(value)
   return (
     <TextField aria-label={label} value={value} onChange={onChange}>
       <Label>{label}</Label>
-      <Input inputMode="text" placeholder={placeholder ?? '0 = 未设置'} autoComplete="off" />
+      <Input inputMode="text" placeholder={placeholder} autoComplete="off" />
       {parsedHint ? <span className="text-muted text-[11px]">{parsedHint}</span> : null}
-      {hint ? <span className="text-muted text-[11px]">{hint}</span> : null}
     </TextField>
   )
 }

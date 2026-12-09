@@ -46,13 +46,13 @@
 | 路由 | 公开名解析、目标链、故障转移、熔断、凭据冷却 | 单链最多 64 目标 |
 | 限额 | key 终身/每日/RPM/TPM，用户终身，全局流式并发 | 日额度只按 key；无全局 token 配额 |
 | 用量 | 明细 + 日归档 + 终身累计，报表、CSV | 队列 8192、批量 50、明细保留 30 天默认 |
-| 管理面 | 用户、密钥、分组、上游、模型、路由、报表、设置、品牌 | 64 条端点：公开 5、普通用户 16、其余管理员 |
+| 管理面 | 用户、密钥、分组、上游、模型、路由、报表、设置、品牌 | 65 条端点，含 5 条公开端点 |
 | 安全 | JWT 会话、PBKDF2、AES-GCM、CSRF 三重防线、审计 | 角色仅 admin/user |
 | 存储 | schema v3、配额租约、日额度、rollup、v2→v3 迁移 | 纯 Go SQLite（`modernc.org/sqlite`） |
 | 前端 | React 19 + React Router 7 hash 路由 + HeroUI | 13 个页面 + 4 个重定向 |
 | 运维 | 单二进制、embed 前端、健康检查、优雅关停、Docker | 关停名义 22s / 上界 26s |
 
-**应用总路由 83 条的构成**（`internal/api/api.go`）：数据面端点 9 + 管理面端点 64 + 管理面方法兜底 5（`GET/POST/PATCH/DELETE/PUT /admin/api/`）+ 数据面 JSON 404 子树 3（`/v1/`、`/openai/v1/`、`/anthropic/v1/`）+ 管理前端入口 `GET /admin/` 1 + 健康检查 `GET /healthz` 1 = **83**。
+应用共 84 条路由（`internal/api/api.go`）。其中管理面端点 65 条，数据面端点 9 条，管理面方法兜底 5 条，数据面 JSON 404 子树 3 条，另有管理前端入口与健康检查各 1 条。
 
 ---
 
@@ -64,6 +64,7 @@
 |---|---|---|---|
 | `POST /v1/chat/completions` | OpenAI Chat JSON → JSON / SSE | `stream:true` | 错误信封 `{error:{...}}` |
 | `POST /v1/responses` | OpenAI Responses JSON → JSON / SSE（`response.*` 事件） | `stream:true` | 事件名以 `response.` 开头 |
+| `POST /v1/responses/compact` | 原生 Responses 压缩 | 否 | 仅转给启用原生压缩的 Responses 目标 |
 | `POST /v1/messages` | Anthropic Messages JSON → JSON / SSE（`message_start` 等） | `stream:true` | 错误信封 `{type:"error"}` |
 | `GET /v1/models` | OpenAI list 或 Anthropic list，按认证头自动选形 | 否 | `X-Api-Key` 且无 Bearer → Anthropic，否则 OpenAI（`catalog/models.go:132-140`） |
 | `GET /openai/v1/models` | 强制 OpenAI 形状 | 否 | 显式别名优先 |
@@ -73,7 +74,7 @@
 | `GET /anthropic/v1/models/{model...}` | 同上，强制 Anthropic 形状 | 否 | 别名 |
 | 未匹配的 `/v1/*`、`/openai/v1/*`、`/anthropic/v1/*` | JSON 404 `invalid_request_error` | 否 | `/anthropic/v1/` 用 Anthropic 信封（`api/notfound.go`） |
 
-**归属说明**：数据面模型目录只有上表的 `/v1/models` 系列。`/admin/api/upstream-models`、`/admin/api/model-names` 属于管理面，分别服务管理员上游视图与普通用户自助收紧白名单，与 `/v1/models` 不重叠。
+管理面通过 `/admin/api/route-catalog` 提供上游模型列表，通过 `/admin/api/model-names` 提供普通用户可选的模型名。
 
 ### 1.2 鉴权
 
@@ -150,26 +151,31 @@
 
 ---
 
+### 2.4 同协议原生转发
+
+在上游模型编辑页启用「同协议原生转发」。仅在下游与目标协议一致时保留 JSON 字段和 SSE 事件类型；模型名仍按路由映射，响应回显公开模型名，并经过网关鉴权、配额和计量。跨协议继续用 SDK。Responses 原生路径可应用已有思考挡位策略；需要现有转换器处理的方言或模型后缀继续走原转换。Kimi 工具 schema 只补充可确定的缺失类型。
+
+`previous_response_id` 仅在拥有绑定的用户、密钥和公开模型下可续接。手动切换首选目标只影响新请求：已绑定的会话仍回原端点、模型与凭据版本。原生压缩产物用密文摘要绑定签发目标。两类绑定均限时存在内存中；网关不缓存对话正文，不跨供应商重放，绑定失效时客户端须重发完整历史。
+
 ## 3. 路由与故障转移
 
 ### 3.1 选路规则
 
-1. 公开名精确命中 `routes.public_name`。
-2. 被显式禁用的路由直接 404，**不再回退直连**。
-3. 未命中时尝试 `providerSlug/modelID` 合成单目标路由（`routing/routing.go:242-290`）。
-4. 候选链来自 `route_targets`，按 `position` 升序；过滤 `target.Enabled=false`、provider 缺失/禁用、模型缺失。
-5. 无 target 行的老路由回落主目标合成（`routing.go:301-334`）。
-6. 路由成员无权重；凭据有 `weight`，无亲和时加权随机，权重全 0 退化为均匀随机（`upstream/upstream.go:931-958`）。
+快照发布前由 `internal/routing/compile.go` 建好具名路由和 `providerSlug/modelID` 直连索引，将候选链按 `position` 排序并计算整链最大输出上限。编译时排除已禁用的目标、缺失或禁用的上游，以及不存在或不属于该上游的模型。只有没有任何目标行的旧路由会从主目标合成一条候选。
+
+请求按精确名称查表。具名路由优先，命中禁用路由或空链时返回 404。手动选择的目标在编译后的候选链中靠前，配置里的 `position` 与其他候选的相对顺序保持原样。恢复自动后按链顺序选择。路由成员按顺序尝试，凭据在无亲和时按 `weight` 加权随机选择，权重全为 0 时改为均匀随机。
 
 ### 3.2 故障转移
 
 | 项 | 规则 |
 |---|---|
 | attempt 预算 | `FailoverMaxTargets`，设置页优先，默认 3（`dataplane/policy.go:13-18`）；`failover_enabled=false` 时只取 1 个 |
-| 续接绑定 | `previous_response_id` 有绑定时只保留完全匹配目标（`attempt_set.go:16-31`） |
-| 结构化输出 | `json_object` 过滤不支持它的 Anthropic 候选 |
-| 可用性优先 | 开 failover 且无续接时，优先仅在 `TargetAvailable` 的目标中选；全冷却则保留原链继续试（`attempt_set.go:32-42`） |
+| 续接绑定 | `previous_response_id` 只匹配绑定的目标、上游、端点、模型和实际 Responses 协议 |
+| 结构化输出 | `json_object` 按实际解析的上游协议排除 Anthropic 候选 |
+| 可用性优先 | 启用故障转移且无续接时，优先选择非冷却候选直到用完预算。兼容候选全部冷却时按原顺序交由尝试层处理 |
 | 同 provider 换钥 | **不**就地换同 provider 下一把，失败转下一目标（`handler.go:721-730`） |
+
+`internal/dataplane/attempt_set.go` 根据本次请求筛选候选，余额预检使用同一组目标。Chat、Responses 和 Messages 各自通过入口和出口编解码器处理协议约束。每次尝试按目标模型和实际上游协议构建独立请求。
 
 ### 3.3 可转移 / 不可转移错误
 
@@ -193,6 +199,7 @@
 | 凭据 401/403 | 冷却 30 分钟 |
 | 凭据 402 | 冷却 1 小时 |
 | 凭据 429 | 按 `Retry-After`，夹在 1s..1m |
+| 已确认的模型级权限/限流 | 仅冷却当前凭据版本下的该端点、协议和模型，不影响同凭据的其他模型 |
 | 其它错误 | 不罚凭据 |
 | 成功 | 立即清除冷却（`outwire/errors.go:425-440`、`upstream.go:646-711`） |
 | 客户端取消 / 总预算到期 | 不累计目标失败、不冷却凭据（`handler.go:814-836`） |
@@ -396,7 +403,7 @@
 | `PATCH /admin/api/networks/{id}` | A | PATCH 三态，至少一字段 |
 | `DELETE /admin/api/networks/{id}` | A | 被引用 provider 由 FK SET NULL 回直连 |
 
-**6.6 凭据 / 上游模型（12）**
+**6.6 凭据 / 上游模型（11）**
 
 | 方法 路径 | 权限 | 作用 / 关键参数 |
 |---|---|---|
@@ -411,9 +418,8 @@
 | `PATCH /admin/api/models/{id}` | A | 改模型配置；已有历史用量时禁改名（409） |
 | `DELETE /admin/api/models/{id}` | A | 非链首自动摘链；链首 409 |
 | `POST /admin/api/models/{id}/test` | A | 发一次 `max_output_tokens=1` 真实推理；恒 200；60s 上限 |
-| `GET /admin/api/upstream-models` | A | 跨 provider 扁平列表，含链首标记 |
 
-**6.7 路由与目标链（6）**
+**6.7 路由与目标链（7）**
 
 | 方法 路径 | 权限 | 作用 / 关键参数 |
 |---|---|---|
@@ -423,6 +429,7 @@
 | `DELETE /admin/api/routes/{id}` | A | 删除路由 |
 | `GET /admin/api/routes/{id}/targets` | A | 有序目标链 |
 | `PUT /admin/api/routes/{id}/targets` | A | **整体替换**，最多 64 个，禁止重复 `(provider,model)`；至少 1 个 |
+| `PUT /admin/api/routes/{id}/preferred-model` | A | 用 `model_id` 选择优先目标，空字符串恢复自动。开启故障转移时，其余可用目标按原链顺序尝试。 |
 
 **6.8 用量 / 报表（9）**
 
@@ -531,7 +538,10 @@
 | 模型发现 | `POST /admin/api/providers/{id}/models/discover` 用 provider 凭据拉 `/models`；SDK 负责 `/v1/models`→`/models` 的 404/410 回退；20s 超时、禁止重定向（`upstream.go:1188-1250`） |
 | 导入 | `POST .../models/import` 按 `(provider_id,model_id)` 幂等 upsert；可带 capacity/effort/supports_thinking/dialect。冲突时 `display_name/context_window/max_output_tokens = excluded.*`（导入项为空会写成 NULL/默认值，**会覆盖**手工配置）；`supports_thinking = COALESCE(excluded, existing)`；`effort_levels = COALESCE(existing, excluded)`（依据 `internal/store/model_dao.go:502-507`） |
 | 协议探测 | `POST /admin/api/providers/probe-protocols` 并发试 `/chat/completions`、`/responses`、`/messages`；判据“非 404/405 即存在”；单条 10s、总 15s；请求体固定 `{}`；恒 200（`admin/provider_probe.go:39-61,99-170`） |
-| 单模型测试 | `POST /admin/api/models/{id}/test` 发一次非流式 `max_output_tokens=1`、"hi" 的真实推理；超时 provider 超时且上限 60s；返回真实 usage；不写网关 usage、不扣用户额度（`upstream.go:1058-1160`） |
+| 单模型测试 | `POST /admin/api/models/{id}/test` 按配置的协议发最小推理请求 |
+| 单模型协议实测 | `POST /admin/api/models/{id}/protocols/test` 并行测试已保存的连接，各用自己的地址，统一使用模型选择的 Key（未选择则用提供商默认 Key）。尚未配置连接时在原地址尝试三个协议。测试可能消耗上游额度，不写网关用户用量，不更改配置 |
+
+同一个提供商可保存多条协议连接，每条独立配置协议与基础地址；数组顺序即优先级，第一条是默认连接。API Key 不再属于连接，而是提供商级通用 Key 列表：提供商可指定默认 Key（未指定时取最早添加的可用 Key），模型可选继承默认 Key 或固定一把（`credential_id`）。模型可继承默认连接或固定选一条协议连接（`connection_protocol`），请求不会自动改用其他协议。已使用的协议连接不能删除，须先切换相应模型。旧模型级 `protocol`、`endpoint` 覆盖保留，直到手动切换。模型发现仍用默认连接；模型探测不改配置。
 
 失败按 HTTP 状态给 `hint`：401 换 key、403 开权限、402 上游账户余额不足（给上游账号充值或更换凭据；这是上游厂商额度，网关本身无计费/余额）、429 限流、5xx 上游故障。
 
@@ -602,20 +612,20 @@ WAL 模式，`synchronous=NORMAL`；需连同 `-wal/-shm` 或停机/`VACUUM INTO
 
 ### 10.1 路由总表
 
-`web/src/router.tsx` 共 15 条显式 `path` + index + 通配 = 17 个路由条目：13 个页面 + 4 个重定向。
+`web/src/router.tsx` 包含 13 个页面与 5 个重定向条目。
 
 | # | path | 组件 | 标题 | 可见性 | loader/守卫 | 主要功能 |
 |---|---|---|---|---|---|---|
 | 1 | `/login` | `Login` | 登录 | 公开 | `loginLoader` | 登录/首次设密/离线/降级四态 |
-| 2 | `/` (index) | `Overview` | 总览（普通用户「我的总览」） | 登录 | `authedLoader(false)` | 指标带、趋势图、结果环、性能、缓存 |
+| 2 | `/` (index) | `Overview` | 总览 | 登录 | `authedLoader(false)` | 接入地址、按角色显示常用任务、调用指标与趋势 |
 | 3 | `/history` | `UsageStats`（宽布局） | 调用日志 | 登录 | `authedLoader(false)` | 明细表、筛选、分页、CSV、错误抽屉 |
 | 4 | `/usage` | `UsageStats` | 用量统计 | 登录 | `authedLoader(false)` | 按上游/模型/用户/密钥汇总 |
 | 5 | `/models` | `Models` | 可用模型 | 登录 | `authedLoader(false)` | 可用模型清单、搜索、复制 |
 | 6 | `/keys` | `AccessControl` | API 密钥 | 登录 | `authedLoader(false)` | 密钥增删改查、复制、导入、限额 |
 | 7 | `/users` | `AccessControl` | 用户与权限 | 管理员 | `authedLoader(true)` | 用户管理、分组与模型白名单 |
-| 8 | `/providers` | `Providers` | 供应商 | 管理员 | `providersLoader` | 上游列表、启停、删除、新建、负载图 |
+| 8 | `/providers` | `Providers` | 上游服务 | 管理员 | `providersLoader` | 上游列表、启停、删除、新建 |
 | 9 | `/providers/:id` | `ProviderDetail` | 上游详情 | 管理员 | `authedLoader(true)` | 概览、凭据、模型、探测 |
-| 10 | `/routes` | `Routes` | 路由 | 管理员 | `authedLoader(true)` | 公开名 → 目标链、故障转移 |
+| 10 | `/routes` | `Routes` | 模型路由 | 管理员 | `authedLoader(true)` | 公开名 → 目标链、故障转移、按模型查看调用 |
 | 11 | `/networks` | `Networks` | 代理 | 管理员 | `networksLoader` | 共享代理增删改查 |
 | 12 | `/settings` | `Settings` | 设置 | 管理员 | `authedLoader(true)` | 站点/模型默认/运行时/归档 |
 | 13 | `/account` | `AccountSettings` | 账号设置 | 登录 | `authedLoader(false)` | 配额展示、自助改密 |
@@ -623,21 +633,22 @@ WAL 模式，`synchronous=NORMAL`；需连同 `-wal/-shm` 或停机/`VACUUM INTO
 | 15 | `/wallet` | — | — | — | 重定向 | `Navigate to="/account"`（旧地址） |
 | 16 | `/profile` | — | — | — | 重定向 | `Navigate to="/account"` |
 | 17 | `*` | — | — | — | 重定向 | `Navigate to="/"` |
+| 18 | `/connections` | — | — | — | 重定向 | `/history` |
 
-补充：`authedLoader` 在 `router.tsx:35`；`/settings?tab=password` 对所有角色先重定向 `/account`（`router.tsx:43`）；普通用户撞 admin-only 页时 `/users` 回 `/keys`、其余回 `/`（`router.tsx:48`）；`/login` 的 `redirect` 只接受单斜杠开头且非 `//` 的站内路径（`router.tsx:59`）。侧栏管理员 `ADMIN_NAV` 四组（监控/接入/访问与权限/系统）；普通用户 `USER_NAV` 只有「我的工作台」五项：总览/可用模型/API 密钥/调用日志/用量统计（`ui/nav.ts:29,62`）。
+`/settings?tab=password` 跳到 `/account`，`/users?tab=keys` 跳到 `/keys`。管理员从「网关配置」管理上游、模型路由、密钥和用户权限，从账号菜单访问网关设置和出站代理。普通用户从「接入网关」进入密钥与模型清单。两种角色都能从「运行观察」打开调用日志和用量统计。宽屏显示侧栏，窄屏使用原生 Popover 导航。
 
 ### 10.2 逐页功能
 
 | 页面 | 能做什么 / 交互 |
 |---|---|
 | 登录 / 引导 | 四态互斥：`offline`（`/session` 失败）、`degraded`（`/session` 成功但 `/bootstrap` 失败，只给重试）、`setup`（`needsSetup` 设密 + 强度校验 + 二次确认）、`login`；品牌区 + 明暗主题 |
-| 总览 | 时间范围（今天/3/7/14/30 天/1 年/全部，入 URL 并记忆）；趋势图四指标（Token/请求/成功率/速度）；结果环；性能构成（首字 vs 生成）；缓存命中；6 项指标带；点时间桶带绝对 `from/to` 跳 `/history` |
+| 总览 | 复制 Base URL。管理员可进入上游、模型路由和用户权限，普通用户可管理密钥和复制模型名。调用概况展示请求数、Token 用量、成功率、平均首字延迟和请求结果。切换统计时间范围后可分享 URL，点击图表带绝对 `from/to` 打开调用日志。 |
 | 调用日志 | 按视口增删列；状态/模型/密钥/用户筛选（入 URL）；分页 20/50/100；CSV 导出；错误抽屉含失败决策轨迹与原始响应；`from/to` 时间点与「清除」 |
 | 用量统计 | 页签：按上游/模型/（管理员）用户/密钥；`days` 1/7/30；截断提示「展示前 N 名 / 共 M」；Token 构成前 8 名贡献条 |
 | 可用模型 | 只读清单（按身份收窄）；搜索模型/供应商；`restricted` 提示；复制模型名；管理员「管理路由」链接 |
-| 供应商列表 | 搜索（名称/slug/Endpoint/协议/代理，200ms 防抖）+ 状态筛选；行内启停/删除；新建弹窗含协议检测与「用第一个可用的」；近 7 天 Top 8 Token 负载图 |
-| 上游详情 | 概览/凭据/模型三面板；凭据「设为当前」原子切换；模型测试、编辑、建路由、删除；模型速度 Top 12 图；模型发现多选导入/手动添加；`?model=` 深链 |
-| 路由 | 列表 + 搜索/状态筛选；新建/编辑：公开名 + 目标链（置顶/上移/下移/删除）+ failover；链加载失败禁止保存；删除提示客户端将 404 |
+| 上游服务 | 搜索名称、slug、地址、协议或代理，按凭据状态筛选。点击上游名称进入配置，支持行内启停、删除以及带协议检测的新建流程。 |
+| 上游详情 | 概览/Key/模型三面板；多把 Key 可同时启用并可「设为默认」；模型测试、编辑、建路由、删除；模型速度 Top 12 图；模型发现多选导入/手动添加；`?model=` 深链 |
+| 路由 | 点击目标为新请求选择优先上游，链顺序保留。支持恢复自动、搜索筛选、编辑目标链和配置故障转移。 |
 | 代理 | loader 读清单；表格增删改查；删除说明引用上游回退直连；loader 错误条内重试 |
 | 密钥 | Base URL 复制；普通用户可新建，管理员不显示创建按钮；列表限制胶囊/用量配额/有效期；复制完整密钥；导入客户端；新建/编辑弹窗（模型白名单、有效期、IP、分组覆盖、配额、限额方式四选一） |
 | 用户与分组 | 用户表与安全前置（不能禁/删自己、未设密码不能升管理员）；新建/编辑/重置密码；分组表与白名单编辑；有绑定成员时前端阻止删除 |
@@ -646,14 +657,14 @@ WAL 模式，`synchronous=NORMAL`；需连同 `-wal/-shm` 或停机/`VACUUM INTO
 
 ### 10.3 交互组件
 
-`DataTable` 提供 toolbar、骨架、错误条（有旧数据时保留）、空态与空态动作、重试、footer、横向滚动；`AppModal`（支持 `dismissable=false`）、`AppDrawer`、全局唯一 `confirmBox` → `ConfirmDialog`（危险操作红色、焦点默认取消）。Toast 成功/失败/警告用 HeroUI `toast`，多数页面 401 不 toast（API 层统一处理）。图表（Recharts）含趋势组合图、结果环、性能分段条、缓存进度条、上游负载、模型速度、用量贡献条，颜色走 CSS 变量。深链接：`?range`、`?tab&days`、`?status&model&key&user&page&size&from&to`、`?q&status`、`?model`、`?tab=password`。本地偏好：总览 range/metric、history/usage days/size、侧栏折叠、主题（`usePersistedState`）。
+`DataTable` 提供工具栏、加载骨架、错误与重试、空态操作和横向滚动。业务弹窗、抽屉和通知复用 HeroUI，图表使用 Recharts 与主题令牌。顶栏可切换雾蓝与暖砂，配色和明暗模式分别记忆。总览的时间范围和图表指标、用量与日志的时间范围和分页规格也可记忆。
 
 ### 10.4 权限可见性
 
 | 层级 | 规则 |
 |---|---|
 | 路由级 | 管理员专属：`/users`、`/providers`、`/providers/:id`、`/routes`、`/networks`、`/settings`；由 loader 首次渲染前拦截 |
-| 普通用户路由 | `/`、`/history`、`/usage`、`/models`、`/keys`、`/account`；侧栏只有「我的工作台」 |
+| 普通用户路由 | `/`、`/history`、`/usage`、`/models`、`/keys`、`/account` |
 | 页内裁剪 | Usage「按用户」页签、History 上游/用户列与实际模型、Keys 配额/限额/分组覆盖、Models 管理路由链接、Settings/AccessControl 页签按角色分支 |
 | 安全边界 | 前端隐藏只是 UI 层；后端 `requireAdmin`、`DenyAdminKeyCreate`、`guardNoLoosening`、`usage/by-user` 403 兜底 |
 
@@ -663,7 +674,11 @@ WAL 模式，`synchronous=NORMAL`；需连同 `-wal/-shm` 或停机/`VACUUM INTO
 
 ### 10.6 状态与实时性
 
-无轮询/WebSocket：进入时拉取 + 手动「刷新」；写后按需重载自身数据。`ensureSession()` 模块级 Promise 只探测一次；401 watcher 处理运行中掉登录。品牌 `ui/branding.ts` 全局 store，登录页与侧栏共享一次 `GET /site`。请求竞态：Overview/Usage 用 `RequestGeneration`，History 递增序号，ProviderDetail 比对 id，Routes 链请求序号。
+总览页每 30s 静默刷新一次（「全部」区间 120s；仅页面可见时；切回标签页立即补一次），
+其余页面仍是「进入时拉取 + 手动刷新」，避免日志翻页或读数被自动重置。
+写后按需重载自身数据。`ensureSession()` 模块级 Promise 只探测一次；401 watcher 处理运行中掉登录。
+品牌 `ui/branding.ts` 全局 store，登录页与侧栏共享一次 `GET /site`。
+请求竞态：Overview/Usage 用 `RequestGeneration`，History 递增序号，ProviderDetail 比对 id，Routes 链请求序号。
 
 ---
 

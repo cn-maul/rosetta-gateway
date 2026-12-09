@@ -21,6 +21,7 @@ import (
 // so each attempt needs its own instance with its own upstream model id.
 type Request struct {
 	BuildRosetta func() *rosetta.ChatRequest
+	Native       *NativeRequest
 	Stream       bool
 	Model        string // public model name, before route resolution
 
@@ -204,6 +205,15 @@ func (r *Request) ApplyProtocolThinking(req *rosetta.ChatRequest, m *routing.Ups
 	d, source := dialect.Resolve(pinned, modelID)
 	r.warnForcedToolChoiceWithThinking(req, d, modelID)
 	r.wireThinking(req, d, source, modelID, canDisable, protocol)
+}
+
+func (request *Request) UsesKimiSchema(model *routing.UpstreamModel) bool {
+	pin := model.ThinkingDialect
+	if request.Suffix.Dialect != dialect.Auto {
+		pin = request.Suffix.Dialect
+	}
+	resolved, _ := dialect.Resolve(pin, model.ModelID)
+	return resolved == dialect.Kimi
 }
 
 // warnForcedToolChoiceWithThinking 在「开思考 + 强制调工具」同时出现时留痕。

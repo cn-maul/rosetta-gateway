@@ -68,7 +68,7 @@ test('列表行与编辑弹窗都不为空白目标行渲染告警条', () => {
   // 两处渲染都写成 `{issue ? (<p className="bg-warning-soft ...">` —— 只要
   // 它的取值来自 targetIssue，空白行拿到空串就不会出告警条。这里钉住
   // 「告警条的取值只来自 targetIssue」，防止有人另起一套判断。
-  const uses = [...src.matchAll(/const issue = targetIssue\(/g)]
+  const uses = [...src.matchAll(/\btargetIssue\(providerMap, mmap,/g)]
   assert.ok(uses.length >= 2, `告警文案应统一来自 targetIssue，实际只有 ${uses.length} 处`)
   assert.equal(
     /'上游不存在'/.test(src.replace(/\/\/.*$/gm, '')),

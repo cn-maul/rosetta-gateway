@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -158,20 +157,9 @@ func (a *AnthropicMessagesRequest) OutputFormatType() string {
 }
 
 func DecodeAnthropicMessagesRequest(r *http.Request, maxBytes int64) (*AnthropicMessagesRequest, error) {
-	if maxBytes <= 0 {
-		maxBytes = defaultMaxBodyBytes
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read body: %w", err)
-	}
-	if int64(len(body)) > maxBytes {
-		return nil, &http.MaxBytesError{Limit: maxBytes}
-	}
-
 	var req AnthropicMessagesRequest
-	if err := decodeTopLevelObject(body, &req); err != nil {
-		return nil, fmt.Errorf("decode body: %w", err)
+	if err := decodeRequestBody(r, maxBytes, &req); err != nil {
+		return nil, err
 	}
 
 	if req.Model == "" {
@@ -279,7 +267,7 @@ func DecodeAnthropicMessagesRequest(r *http.Request, maxBytes int64) (*Anthropic
 	// contentString 会静默拼出空串，指令整段丢失。
 	for index, tool := range req.Tools {
 		if tool.Type != "" && tool.Type != "custom" {
-			return nil, fmt.Errorf("tools[%d].type: unsupported Anthropic tool type %q", index, tool.Type)
+			return nil, fmt.Errorf("tools[%d].type: unsupported Anthropic tool type %q: %w", index, tool.Type, ErrNativeOnly)
 		}
 	}
 	if err := validateContentShape("messages", req.Messages); err != nil {
@@ -323,7 +311,7 @@ func validateContentShape(field string, msgs []AnthropicMessage) error {
 				switch b.Type {
 				case "text", "tool_use", "thinking", "redacted_thinking":
 				default:
-					return fmt.Errorf("%s[%d].content: unsupported assistant block type %q (supported: text, tool_use, thinking, redacted_thinking)", field, i, b.Type)
+					return fmt.Errorf("%s[%d].content: unsupported assistant block type %q (supported: text, tool_use, thinking, redacted_thinking): %w", field, i, b.Type, ErrNativeOnly)
 				}
 			}
 		}

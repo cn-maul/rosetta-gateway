@@ -6,18 +6,25 @@ export function PageHeader({
   sub,
   breadcrumb,
   actions,
+  className = 'mb-6',
 }: {
   title: string
   sub?: ReactNode
   breadcrumb?: ReactNode
   actions?: ReactNode
+  className?: string
 }) {
   return (
-    <header className="mb-5 flex flex-wrap items-center justify-between gap-3.5">
-      <div>
+    <header className={`flex flex-wrap items-end justify-between gap-4 ${className}`}>
+      <div className="min-w-0">
+        <div className="page-kicker" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+        </div>
         {breadcrumb ? <div className="mb-1">{breadcrumb}</div> : null}
-        <h1 className="text-[22px] font-semibold tracking-tight leading-tight">{title}</h1>
-        {sub ? <div className="text-muted mt-1 text-[12.5px]">{sub}</div> : null}
+        <h1 className="text-[clamp(1.65rem,3vw,2.2rem)] font-semibold tracking-tight leading-tight wrap-anywhere">{title}</h1>
+        {sub ? <div className="text-muted mt-2 text-sm leading-relaxed">{sub}</div> : null}
       </div>
       {actions ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : null}
     </header>

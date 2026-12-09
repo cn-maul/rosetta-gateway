@@ -65,8 +65,12 @@ test('Go DTO contract contains every reviewed frontend response type', () => {
   //
   // 这个数字是**只增不猜**的守卫：加了一个带 @ts-type 的 Go 结构体就必须
   // 回来改它，从而被迫确认「前端确实有这个接口、字段真的对得上」。
-  assert.equal(DTO_CONTRACTS.length, 39)
+  // +2：按所选协议/Key 拉取模型能力的请求与响应。
+  // +2：路由目标最近活动（UsageTargetStat / UsageTargetsPage）。
+  assert.equal(DTO_CONTRACTS.length, 48)
   const targets = DTO_CONTRACTS.map((contract) => contract.tsType)
+  assert.ok(targets.includes('UsageTimeseriesRecord') && targets.includes('UsageTimeseriesResponse'))
+  assert.ok(targets.includes('ProviderConnection') && targets.includes('ProviderConnectionInput'))
   assert.equal(new Set(targets).size, targets.length, '一个 TS 类型不能映射多个 Go DTO')
 })
 

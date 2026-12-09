@@ -99,6 +99,7 @@ func (s *openaiSink) Finish(status string, stop rosetta.StopReason, usage rosett
 	if status == "ok" {
 		s.sse.WriteDone()
 	}
+	s.sse.clearDeadline()
 	// 非 ok（truncated/overflow/canceled/error）：不发 [DONE]，客户端据此
 	// 判定流异常 —— 见 DESIGN §8.2，行为与 SSEWriter 单用时代完全一致。
 }

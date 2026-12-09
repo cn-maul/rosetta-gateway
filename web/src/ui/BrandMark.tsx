@@ -24,7 +24,7 @@ export function BrandMark({ size = 36 }: { size?: number }) {
     <div
       style={style}
       aria-hidden="true"
-      className="bg-accent text-accent-foreground grid shrink-0 place-items-center rounded-[10px] font-bold"
+      className="brand-mark bg-accent text-accent-foreground grid shrink-0 place-items-center rounded-[10px] font-bold"
     >
       {/* 取站点名的首字符：中文取第一个字，英文取首字母大写。 */}
       {(name.trim()[0] ?? 'R').toUpperCase()}

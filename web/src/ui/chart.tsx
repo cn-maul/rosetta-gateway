@@ -10,15 +10,16 @@ import type { ReactNode } from 'react'
  */
 export const CHART_COLORS = {
   accent: 'var(--accent)',
+  secondary: 'var(--info)',
+  highlight: 'var(--highlight)',
   accentSoft: 'color-mix(in oklab, var(--accent) 18%, transparent)',
   success: 'var(--success)',
   warning: 'var(--warning)',
   danger: 'var(--danger)',
-  /** 速度 / 延迟固定用蓝色，与 Token 主色区分。 */
+  /** 速度 / 延迟与 Token 次轴统一走辅助色，和主用量区分。 */
   info: 'var(--info)',
   muted: 'var(--muted)',
   grid: 'var(--separator)',
-  surface: 'var(--surface)',
   foreground: 'var(--foreground)',
 } as const
 
@@ -60,11 +61,4 @@ export function ChartEmpty({ text = '所选区间内没有调用记录' }: { tex
 /** 同一维度的深浅阶梯；颜色只表达排序，不再引入第二套分类色。 */
 export function chartShade(color: string, index: number, from = 88, step = 8): string {
   return `color-mix(in oklab, ${color} ${Math.max(20, from - index * step)}%, transparent)`
-}
-
-export function shareText(value: number, total: number): string {
-  if (total <= 0) return '—'
-  const p = (value / total) * 100
-  if (p > 0 && p < 0.1) return '<0.1%'
-  return `${p.toFixed(p >= 10 ? 0 : 1)}%`
 }

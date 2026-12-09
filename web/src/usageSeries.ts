@@ -18,18 +18,8 @@ export interface UsageBucket {
   count: number
   /** 桶内 token 合计。 */
   tokens: number
-  /** 桶内成功请求数。 */
-  ok: number
-  /** 桶内失败请求数。 */
-  err: number
-  /** 桶内缓存命中 token 合计。 */
-  cached: number
-  /** 桶内输出速度的加权和与样本数；口径与 UsageGroupEntry.tps 一致。 */
-  tpsSum: number
   /** 宽屏标签：按日 `09-30` / 按月 `2026-03`（跨月时 `2026-03~04`）。 */
   labFull: string
-  /** 窄标签（桶多时改用）：按日 `30` / 按月 `3月`。 */
-  labShort: string
   /** 悬停提示里的日期部分（真实覆盖范围，部分桶会注明只有几天）。 */
   tip: string
   /** 桶的起止毫秒（endTs 含当天最后一毫秒），供图表点击跳到调用日志。 */
@@ -42,10 +32,6 @@ export interface UsageDayRow {
   key: string
   count: number
   tokens: number
-  ok?: number
-  err?: number
-  cached?: number
-  tps?: number
 }
 
 /**
@@ -97,10 +83,6 @@ export function buildUsageSeries({
     date: string
     count: number
     tokens: number
-    ok: number
-    err: number
-    cached: number
-    tpsSum: number
   }[] = []
   const cursor = new Date(timeRange.localMidnight(0, start).getTime())
   const end = timeRange.localMidnight(0, now)
@@ -111,10 +93,6 @@ export function buildUsageSeries({
       date,
       count: hit?.count ?? 0,
       tokens: hit?.tokens ?? 0,
-      ok: hit?.ok ?? 0,
-      err: hit?.err ?? 0,
-      cached: hit?.cached ?? 0,
-      tpsSum: (hit?.tps ?? 0) * (hit?.count ?? 0),
     })
     cursor.setDate(cursor.getDate() + 1)
   }
@@ -134,12 +112,7 @@ export function buildUsageSeries({
         key: d.date,
         count: d.count,
         tokens: d.tokens,
-        ok: d.ok,
-        err: d.err,
-        cached: d.cached,
-        tpsSum: d.tpsSum,
         labFull: d.date.slice(5), // 09-30
-        labShort: d.date.slice(8), // 30
         tip: d.date,
         startTs,
         endTs,
@@ -147,7 +120,6 @@ export function buildUsageSeries({
     })
   }
 
-  const monthLabel = (dateStr: string) => `${parseInt(dateStr.slice(5, 7), 10)}月`
   const monthly = bucketDays >= 30
   const out: UsageBucket[] = []
   for (let i = 0; i < daily.length; i += bucketDays) {
@@ -169,20 +141,13 @@ export function buildUsageSeries({
           ? `~${last.date.slice(5, 7)}`
           : `~${last.date.slice(0, 7)}`
     }
-    const m1 = parseInt(first.date.slice(5, 7), 10)
-    const m2 = parseInt(last.date.slice(5, 7), 10)
     const startTs = timeRange.localMidnight(0, new Date(first.date + 'T00:00:00').getTime()).getTime()
     const endTs = timeRange.localDayEnd(new Date(last.date + 'T00:00:00').getTime())
     out.push({
       key: first.date,
       count: slice.reduce((a, b) => a + b.count, 0),
       tokens: slice.reduce((a, b) => a + b.tokens, 0),
-      ok: slice.reduce((a, b) => a + b.ok, 0),
-      err: slice.reduce((a, b) => a + b.err, 0),
-      cached: slice.reduce((a, b) => a + b.cached, 0),
-      tpsSum: slice.reduce((a, b) => a + b.tpsSum, 0),
       labFull: (monthly ? labFullMonth : first.date.slice(5)) + mark,
-      labShort: (monthly ? (sameMonth ? monthLabel(first.date) : `${m1}~${m2}月`) : monthLabel(first.date)) + mark,
       // tip 给真实日期范围：月桶同样按范围写，悬停即可确认覆盖区间。
       tip: `${first.date} – ${last.date}${partialNote}`,
       startTs,
@@ -190,15 +155,6 @@ export function buildUsageSeries({
     })
   }
   return out
-}
-
-/**
- * 横轴标签抽稀步长：最多显示约 12 个标签。
- *
- * 写死 `i % 3` 在「近 1 年 / 全部」这种几十上百根柱子时会挤成一团竖排碎字。
- */
-export function labelStrideFor(count: number): number {
-  return Math.max(1, Math.ceil(count / 12))
 }
 
 /**

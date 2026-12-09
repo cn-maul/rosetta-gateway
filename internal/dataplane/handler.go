@@ -4,6 +4,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,11 +15,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cn-maul/rosetta"
 	"github.com/cn-maul/rosetta-gateway/internal/auth"
 	"github.com/cn-maul/rosetta-gateway/internal/authhttp"
 	"github.com/cn-maul/rosetta-gateway/internal/config"
+	"github.com/cn-maul/rosetta-gateway/internal/dialect"
 	"github.com/cn-maul/rosetta-gateway/internal/httpx"
 	"github.com/cn-maul/rosetta-gateway/internal/ingress"
 	"github.com/cn-maul/rosetta-gateway/internal/outwire"
@@ -157,6 +160,13 @@ var sessionHeaders = []string{
 }
 
 func conversationSessionID(r *http.Request) string {
+	// 入口处 withOpenCodeSession 已经把「第一个命中的会话头」写进 context；
+	// 后续（凭据亲和、缓存亲和）直接取，不再重复扫七个头。
+	// 没有客户端会话头时它存的是请求 id —— 对缓存亲和而言与「无亲和」
+	// 等价（每请求唯一），不会把不相关的请求粘到同一把凭据上。
+	if sessionID := upstream.OpenCodeSessionFromContext(r.Context()); sessionID != "" {
+		return sessionID
+	}
 	for _, name := range sessionHeaders {
 		if value := strings.TrimSpace(r.Header.Get(name)); value != "" {
 			return value
@@ -182,20 +192,32 @@ func withOpenCodeSession(r *http.Request) *http.Request {
 }
 
 func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
+	return h.handle(codec, false)
+}
+
+func (h *Handler) HandleResponsesCompact() http.HandlerFunc {
+	return h.handle(ingress.NewResponses(), true)
+}
+
+func (h *Handler) handle(codec ingress.Codec, compact bool) http.HandlerFunc {
 	db, logger := h.db, h.logger
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		diag := newRequestDiagnostics(r)
+		// 关闭默认级别下没人读的形状统计（见 setIngressRequest）。
+		// debug 只在构造后写一次，之后只读，不需要额外同步。
+		diag.setDebug(logger.Enabled(r.Context(), slog.LevelDebug))
 		var decoded *ingress.Request
 		requestIP := httpx.ClientIPOf(r)
 		diag.setRemote(requestIP)
 		diag.setRequestID(httpx.RequestIDFromContext(r.Context()))
 		diag.setIngressName(codec.Name())
 		obs := observeResponse(w)
+		obs.timing = diag.debugEnabled()
 		w = obs
 		defer func() {
 			diag.observeResponse(obs)
-			if decoded != nil && !diag.hasAttempts() {
+			if decoded != nil && !diag.hasAttempts() && diag.debugEnabled() {
 				// The successful path gets request shape from the attempt itself.
 				// Build a second Rosetta view only for failures that never reach
 				// an upstream attempt, so diagnostics do not tax every request.
@@ -248,7 +270,13 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 		}
 
 		decodeStart := diag.begin("decode")
-		ing, err := codec.Decode(r, int64(h.cfg.Defaults.MaxRequestBodyBytes))
+		limit := int64(h.cfg.Defaults.MaxRequestBodyBytes)
+		var ing *ingress.Request
+		if compact || snap.Routes.HasNativeModels() {
+			ing, err = ingress.DecodeWithNative(codec, r, limit, compact)
+		} else {
+			ing, err = codec.Decode(r, limit)
+		}
 		diag.end("decode", decodeStart)
 		if err != nil {
 			diag.setResult("error", "invalid_request_error", err.Error())
@@ -309,23 +337,7 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 			defer func() { <-h.streams }()
 		}
 
-		// TPM 限速（DESIGN §11.4）：流式下真实 token 只有流结束才知道，
-		// 所以按「请求前估算预占 + 请求后按真实 usage 校正」两段执行。
-		// 被拒的请求不预占（没放行就不该消耗窗口额度），也不预扣任何东西。
-		//
-		// TPMLimit==0（未启用，也是主流配置）时**整段跳过**：ingress.EstimateRequestTokens
-		// 会遍历全部消息与工具定义拼出一个与请求体同量级的字符串再估算，
-		// 是一次纯浪费的全量分配；而它算出的 est 随后必然被丢弃。
-		// 同一个请求在 attempt* 里还会再 BuildRosetta 一次，估算那次是多余的第 N 次。
-		// 两种预占共用同一个 est 与同一个 RateCommit 收尾 —— 分开放两次
-		// 估算/两次收尾只会让两边在某条路径上被漏掉一处（且配额那条漏掉是
-		// **终身**偏差，不像 TPM 窗口会自愈）。
-		//
-		// est 的计算按需触发：TPMLimit==0 且 key 未配quota 时整个函数跳过，
-		// 不做那次「遍历全部消息与工具定义拼出请求体同量级字符串」的估算。
 		var rate *RateCommit
-		var est int64
-		needEstimate := authCtx.TPMLimit > 0
 		// Route resolution must precede estimation: an omitted client cap
 		// reserves against the largest output ceiling in the candidate chain.
 		routingStart := diag.begin("routing")
@@ -337,45 +349,32 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 			return
 		}
 		route := res.Route
-		outCeilings := make([]int, 0, len(res.Candidates))
-		for _, cand := range res.Candidates {
-			if cand.UpstreamModel != nil {
-				outCeilings = append(outCeilings, cand.UpstreamModel.MaxOutputTokens)
+		var estimate int64
+		var estimated bool
+		estimateTokens := func() int64 {
+			if !estimated {
+				request := ing.BuildRosetta()
+				ceiling := ingress.RequestOutputCeiling(request, res.MaxOutputTokens())
+				estimate = ingress.EstimateRequestTokens(request, ceiling)
+				if ing.Native != nil {
+					for index := range res.Len() {
+						candidate := res.Candidate(index)
+						if ing.UseNative(candidate.UpstreamModel, effectiveProviderProtocol(clients, candidate)) {
+							estimate = max(estimate, (ing.Native.InputBytes+2)/3+max(ceiling, int64(snap.Runtime.DefaultMaxOutputTokens)))
+							break
+						}
+					}
+				}
+				estimated = true
 			}
+			return estimate
 		}
-		// BuildRosetta 是全量重建（重新装配全部消息、工具与内容块），实测
-		// 约 10µs / 8KB / 59 allocs，且随会话长度线性增长。估算、额度
-		// 预占与余额预检只需要**读**它，没必要各自重建一份；attempt* 内部
-		// 仍然每次重建，那是协议差异所需，不能省。
-		//
-		// 主流配置（TPMLimit==0 且未配 quota 且余额豁免）下这里一次都不建。
-		var estReq *rosetta.ChatRequest
-		estInput := func() *rosetta.ChatRequest {
-			if estReq == nil {
-				estReq = ing.BuildRosetta()
-			}
-			return estReq
-		}
-		var outputCeiling int64
 		quotaStart := diag.begin("quota")
 		dailyLimit := store.DailyQuotaLimit{
 			Requests: int64(authCtx.DailyRequestLimit),
 			Tokens:   int64(authCtx.DailyTokenLimit),
 		}
-		// 每日额度（2026-11-17）：请求数与 token 预占都落库，跨重启有效。
-		//
-		// 位置与其它准入判定一致：**必须在打上游之前**。请求数一旦放行就
-		// 记上一次，因为它回答的是「今天调用了几次」，不是「成功几次」。
-		//
-		// token 预占需要 est，所以与配额预占共用同一次估算：
-		//   - 配了 token 上限而没配 TPM 时，needEstimate 由这里补上；
-		//   - 只配了请求数上限时不做估算（那是白算，est 用不上）。
-		if dailyLimit.Tokens > 0 && !needEstimate {
-			needEstimate = true
-		}
-		if needEstimate {
-			outputCeiling = ingress.RequestOutputCeiling(estInput(), outCeilings)
-			est = ingress.EstimateRequestTokens(estInput(), outputCeiling)
+		if authCtx.TPMLimit > 0 || dailyLimit.Tokens > 0 {
 			rate = NewRateCommit(h.limiter, authCtx.KeyID, authCtx.TPMLimit, 0, db, logger)
 			rate.SetRequestID(httpx.RequestIDFromContext(r.Context()))
 		}
@@ -401,15 +400,20 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 		// 为什么不套用 ratelimit 的窗口限速器：TPM 限**速率**（分钟窗口一翻
 		// 自然释放），配额限**终身累计**（没有「窗口结束」）。两者语义不同，
 		// 拿窗口限速器去限终身额度会在窗口翻转时凭空释放额度。
+		//
+		// 这里只借 GetKeyQuota 判「是否配置了额度」（quota>0，决定要不要做
+		// 估算与预占），真正的额度判定在 ReserveQuota 事务内做。
+		//
+		// 为什么每请求都读库、不把 quota 放进快照：used_tokens 由
+		// usage_records 的触发器实时累加，快照只会在管理写操作后重建，
+		// 用快照里的阈值会把「快照还没重建」的窗口变成 fail-open
+		// （直连改库、或任何未触发重建的写入路径都会放行超额请求）。
 		if quota, _, _, qerr := db.GetKeyQuota(r.Context(), authCtx.KeyID); qerr != nil {
 			// 查询抖动 fail-open：读池故障不该变成流量全拒。但记 ERROR——
 			// fail-open 的代价是真超发，无声无息就查不到了。
 			logger.Error("quota lookup failed (fail-open)", "error", qerr, "key_id", authCtx.KeyID)
 		} else if quota > 0 {
-			if !needEstimate {
-				outputCeiling = ingress.RequestOutputCeiling(estInput(), outCeilings)
-				est = ingress.EstimateRequestTokens(estInput(), outputCeiling)
-			}
+			est := estimateTokens()
 			reserved, rok, rerr := db.ReserveQuota(r.Context(), authCtx.KeyID, est)
 			switch {
 			case rerr != nil:
@@ -470,10 +474,7 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 		// 额度判断本身交给 ReserveUserQuota 事务内做，这里只借快照判「是否
 		// 配置了额度」—— 与 key 级用 GetKeyQuota 判 quota>0 完全对称。
 		if u := snap.UsersByID[authCtx.UserID]; u != nil && u.QuotaTokens > 0 {
-			if !needEstimate {
-				outputCeiling = ingress.RequestOutputCeiling(estInput(), outCeilings)
-				est = ingress.EstimateRequestTokens(estInput(), outputCeiling)
-			}
+			est := estimateTokens()
 			reserved, rok, rerr := db.ReserveUserQuota(r.Context(), authCtx.UserID, est)
 			switch {
 			case rerr != nil:
@@ -506,7 +507,8 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 		// TPM is reserved last among admission checks with the same estimate.
 		// Quota exhaustion must remain visible as insufficient_quota rather
 		// than being masked by a TPM rejection caused by that same request.
-		if needEstimate {
+		if authCtx.TPMLimit > 0 {
+			est := estimateTokens()
 			if ok, retry := h.limiter.ReserveTPM(authCtx.KeyID, authCtx.TPMLimit, est); !ok {
 				rate.ReleaseQuota()
 				logger.Warn("rate limited (tpm)", "key_id", authCtx.KeyID,
@@ -545,18 +547,43 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 
 		var binding continuationBinding
 		var bound bool
+		continuationScope := continuationKey{userID: authCtx.UserID, keyID: authCtx.KeyID, publicModel: route.PublicName}
 		if ing.PreviousResponseID != "" {
-			binding, bound = h.continuations.get(continuationKey{authCtx.UserID, authCtx.KeyID, route.PublicName, ing.PreviousResponseID})
+			key := continuationScope
+			key.responseID = ing.PreviousResponseID
+			binding, bound = h.continuations.get(key)
 		}
-		active := h.selectAttemptCandidates(res, clients, ing, binding, bound, FailoverMaxTargets(snap, h.cfg))
+		if ing.Native != nil && (ing.PreviousResponseID == "" || bound) {
+			for _, digest := range ing.Native.CompactionRefs {
+				key := continuationScope
+				key.responseID, key.compact = digest, true
+				owner, found := h.continuations.get(key)
+				if !found || bound && !binding.sameTarget(owner) {
+					bound = false
+					break
+				}
+				binding, bound = owner, true
+			}
+		}
+		var candidates [4]routing.Candidate
+		active := h.selectAttemptCandidates(candidates[:0], res, clients, ing, binding, bound, FailoverMaxTargets(snap, h.cfg))
 		if len(active) == 0 {
 			rate.Commit(0)
+			code := "invalid_request_error"
 			message := "this request requires structured output (json_object), but no candidate upstream can serve it: the anthropic protocol has no equivalent of response_format"
 			if ing.PreviousResponseID != "" {
+				code = "previous_response_not_found"
 				message = "previous_response_id cannot be continued on this model: send the full conversation history"
+			} else if ing.Native != nil && len(ing.Native.CompactionRefs) != 0 {
+				code = "compaction_not_found"
+				message = "the original compaction target is unavailable: send the full conversation history"
+			} else if compact {
+				message = "this model has no native Responses compaction target"
+			} else if ing.Native != nil && ing.Native.DecodeError != nil {
+				message = ing.Native.DecodeError.Error()
 			}
-			codec.WriteError(w, http.StatusBadRequest, "invalid_request_error", message)
-			diag.setResult("error", "invalid_request_error", "")
+			codec.WriteError(w, http.StatusBadRequest, code, message)
+			diag.setResult("error", code, "")
 			return
 		}
 
@@ -599,6 +626,10 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 		// 请求数在这里 +1：它回答的是「今天调用了几次」，被拒的请求不计入
 		// （与 rpm 的「只记放行」同口径）。
 		if !dailyLimit.Unlimited() {
+			var est int64
+			if dailyLimit.Tokens > 0 {
+				est = estimateTokens()
+			}
 			requestID := httpx.RequestIDFromContext(r.Context())
 			if requestID == "" {
 				requestID = newID()
@@ -646,11 +677,16 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 		// 才有内容 —— 单目标成功、首跳成功都不写，避免给每条记录加噪声。
 		// 由 AppendRouteTrace 统一格式化，保证「第几个目标」与失败原因成对出现。
 		var routeTrace []string
+		credentialAffinity := strings.TrimSpace(ing.CacheKey)
+		if credentialAffinity == "" {
+			credentialAffinity = conversationSessionID(r)
+		}
 		for i, cand := range active {
 			isLast := i == len(active)-1
 			lastTarget = cand
 			evaluatedAny = true
-			diag.setSelected(cand, "", effectiveProviderProtocol(clients, cand))
+			candidateProtocol := effectiveProviderProtocol(clients, cand)
+			diag.setSelected(cand, "", candidateProtocol)
 
 			// 客户端已断开就收手：半路跑掉的人不该消耗整条链的下游配额，
 			// 也不该把一次在途取消误记成目标的失败。此刻尚未写出任何字节，
@@ -694,7 +730,7 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 						Index: i + 1, TargetID: cand.TargetID,
 						ProviderID: providerID(cand), ProviderName: providerName(cand),
 						ProviderSlug: providerSlug(cand), UpstreamModel: cand.UpstreamModel.ModelID,
-						Protocol: effectiveProviderProtocol(clients, cand), EndpointHost: providerEndpointHost(cand),
+						Protocol: candidateProtocol, EndpointHost: providerEndpointHost(cand),
 						NetworkID: providerNetworkID(cand), ProxyConfigured: providerProxyConfigured(cand),
 						Status: "skipped", ErrorCode: "probe_busy_or_cooling", Eligible: false,
 						FailureStage: "target_circuit_breaker", FailureAttribution: "target_configuration",
@@ -722,12 +758,14 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 			// 同 provider 的下一把，而是让位给链上下一个目标。跨请求的 key 轮换交给
 			// 冷却 —— 坏 key 被踢出 healthy 后，下个请求自会选到好 key。这是有意取舍，
 			// 免得「一个请求把某 provider 所有 key 各打一遍」放大延迟与配额消耗。
-			credentialAffinity := strings.TrimSpace(ing.CacheKey)
-			if credentialAffinity == "" {
-				credentialAffinity = conversationSessionID(r)
-			}
 			credentialStart := diag.begin("credential_select")
-			client, credID, credentialVersion, cerr := clients.SelectClient(cand.Provider.Slug, credentialAffinity, binding.credentialID, binding.credentialVersion)
+			client, credID, credentialVersion, cerr := clients.SelectModelClient(cand.Provider.Slug, cand.UpstreamModel.ID,
+				cand.UpstreamModel.ModelID, credentialAffinity, binding.credentialID, binding.credentialVersion)
+			connectionErrorCode := "no_healthy_credential"
+			if bound && cerr == nil && (client.Endpoint() != binding.endpoint || wireproto.FromSDK(client.Protocol()) != wireproto.Response) {
+				cerr = errors.New("the original upstream endpoint or protocol changed")
+				connectionErrorCode = "upstream_connection_changed"
+			}
 			diag.end("credential_select", credentialStart)
 			if cerr != nil {
 				// 该目标当前无健康凭据：这是 provider 的凭据状态，不是目标/上游
@@ -742,14 +780,22 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 				out = Outcome{Eligible: true, StatusCode: http.StatusBadGateway,
 					Code: "upstream_error", Message: "no available upstream provider",
 					Detail: "gateway: " + cerr.Error()}
-				routeTrace = AppendRouteTrace(routeTrace, i+1, cand, "fail", "no_healthy_credential")
+				if bound {
+					code := "previous_response_not_found"
+					if ing.PreviousResponseID == "" {
+						code = "compaction_not_found"
+					}
+					out = Outcome{StatusCode: http.StatusBadRequest, Code: code,
+						Message: "the original upstream connection is unavailable: resend the full conversation history"}
+				}
+				routeTrace = AppendRouteTrace(routeTrace, i+1, cand, "fail", connectionErrorCode)
 				diag.addAttempt(attemptDiagnostics{
 					Index: i + 1, TargetID: cand.TargetID,
 					ProviderID: providerID(cand), ProviderName: providerName(cand),
 					ProviderSlug: providerSlug(cand), UpstreamModel: cand.UpstreamModel.ModelID,
-					Protocol: effectiveProviderProtocol(clients, cand), EndpointHost: providerEndpointHost(cand),
+					Protocol: candidateProtocol, EndpointHost: providerEndpointHost(cand),
 					NetworkID: providerNetworkID(cand), ProxyConfigured: providerProxyConfigured(cand),
-					Status: "failed", ErrorCode: "no_healthy_credential",
+					Status: "failed", ErrorCode: connectionErrorCode,
 					ErrorMessage: cerr.Error(), CredentialMs: 0, Eligible: true,
 					FailureStage: "target_credential_pool", FailureAttribution: "target_configuration",
 					AttributionConfidence: "high",
@@ -776,9 +822,12 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 			attemptReq := r.WithContext(attemptCtx)
 			attemptStart := time.Now()
 			ap := attemptParams{
-				rememberResponse: func(responseID string) {
-					h.continuations.put(continuationKey{authCtx.UserID, authCtx.KeyID, route.PublicName, responseID}, continuationBinding{
-						targetID: cand.TargetID, providerID: cand.Provider.ID, endpoint: cand.Provider.Endpoint,
+				clients: clients, credentialID: credID,
+				rememberResponse: func(id string, compact bool) {
+					key := continuationScope
+					key.responseID, key.compact = id, compact
+					h.continuations.put(key, continuationBinding{
+						targetID: cand.TargetID, providerID: cand.Provider.ID, endpoint: client.Endpoint(),
 						modelID: cand.UpstreamModel.ModelID, credentialID: credID, credentialVersion: credentialVersion,
 					})
 				},
@@ -802,6 +851,10 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 				out = h.attemptStream(ap)
 			} else {
 				out = h.attemptNonStream(ap)
+			}
+			if ing.PreviousResponseID != "" && bound && !out.Committed && out.PreviousResponseMissing && r.Context().Err() == nil {
+				out.StatusCode, out.Code = http.StatusBadRequest, "previous_response_not_found"
+				out.Message = "the upstream no longer has the previous response: resend the full conversation history"
 			}
 			decision := out.LaneDecision()
 			if decision.Committed {
@@ -827,7 +880,9 @@ func (h *Handler) Handle(codec ingress.Codec) http.HandlerFunc {
 			// 用 ctx.Err()==nil 会把「预算到期」也一起放过去 —— 那是网关侧的
 			// 事件，但请求确实已经打到了这个目标，用它当「上游健康」的证据
 			// 同样不成立，所以这里只排除真正的客户端取消。
-			if decision.PenalizeUpstream {
+			if out.ModelCooldown > 0 && decision.Eligible {
+				h.pool.MarkModelCooldown(credID, credentialVersion, client.Endpoint(), lastUpstreamProtocol, cand.UpstreamModel.ModelID, out.ModelCooldown)
+			} else if decision.PenalizeUpstream {
 				h.pool.RecordTargetFailure(cand.TargetID, probeToken, threshold)
 				probeRecorded = true // 名额由记账释放
 				if out.CredentialCooldown > 0 {
@@ -998,6 +1053,14 @@ func effectiveProviderProtocol(clients *upstream.ClientView, c routing.Candidate
 	if c.Provider == nil {
 		return ""
 	}
+	if c.UpstreamModel != nil {
+		if protocol := clients.ModelProtocol(c.Provider.Slug, c.UpstreamModel.ID); protocol != "" {
+			return protocol
+		}
+		if c.UpstreamModel.Protocol != "" {
+			return wireproto.Normalize(c.UpstreamModel.Protocol)
+		}
+	}
 	if protocol := clients.ResolvedProtocol(c.Provider.Slug); protocol != "" {
 		return protocol
 	}
@@ -1062,7 +1125,14 @@ func (h *Handler) attemptStream(p attemptParams) Outcome {
 
 	callStart := time.Now()
 	attempt.UpstreamCallStarted = true
-	stream, err := client.ChatStream(ctx, upstreamReq)
+	useNative := ing.UseNative(cand.UpstreamModel, upstreamProtocol)
+	var stream responseStream
+	var err error
+	if useNative {
+		stream, err = p.openNativeStream(ctx, upstreamProtocol, upstreamReq)
+	} else {
+		stream, err = client.ChatStream(ctx, upstreamReq)
+	}
 	if err != nil {
 		out := OutcomeFromErrCtx(r.Context(), err)
 		attempt.UpstreamCallMs = time.Since(callStart).Milliseconds()
@@ -1165,7 +1235,12 @@ func (h *Handler) attemptStream(p attemptParams) Outcome {
 	}
 
 	// 流式编码器由 codec 构造：OpenAI 走 SSEWriter，Anthropic 走块状态机。
-	sink := codec.NewSink(w, publicModel, ing)
+	var sink outwire.StreamSink
+	if useNative {
+		sink = outwire.NewNativeSink(w)
+	} else {
+		sink = codec.NewSink(w, publicModel, ing)
+	}
 	// 单次写截止时间（2026-10-17）：下游挂死不读时让 Write 自己返回超时，
 	// 而不是让 handler 永久阻塞、连带把上游流与 token 一起耗着。
 	// 用法是能力探测，测试替身等无底层连接的实现会静默跳过。
@@ -1273,7 +1348,9 @@ func (h *Handler) attemptStream(p attemptParams) Outcome {
 			// 只数**正文与思考**：工具调用的参数是 JSON 片段，
 			// 混进 token 估算会让数字失去意义（半个 JSON 对象既不是
 			// 中文也不是英文，按字符数估会离谱地偏高）。
-			partialOutRunes += len([]rune(ev.Text))
+			// RuneCountInString 不分配；旧写法 []rune(ev.Text) 每个流式分片
+			// 都会复制一整块文本，是长回答上最稳定的每片分配来源之一。
+			partialOutRunes += utf8.RuneCountInString(ev.Text)
 			attempt.StreamEvents++
 		case rosetta.EventToolCall:
 			attempt.StreamEvents++
@@ -1287,7 +1364,7 @@ func (h *Handler) attemptStream(p attemptParams) Outcome {
 			attempt.StreamEvents++
 			diag.setUpstreamResponse(ev.ID)
 		case rosetta.EventUnknown:
-			if codec.Name() != wireproto.Anthropic || upstreamProtocol != wireproto.Anthropic {
+			if !useNative && (codec.Name() != wireproto.Anthropic || upstreamProtocol != wireproto.Anthropic) {
 				return
 			}
 		}
@@ -1463,8 +1540,13 @@ func (h *Handler) attemptStream(p attemptParams) Outcome {
 		// 而不是被悄悄转发。
 		if reporter, ok := sink.(outwire.UpstreamResponseIDReporter); ok {
 			if responseID := reporter.DownstreamResponseIDFromUpstream(); responseID != "" {
-				p.rememberResponse(responseID)
+				p.rememberResponse(responseID, false)
 			}
+		}
+	}
+	if native, ok := stream.(*nativeStream); ok && upstreamProtocol == wireproto.Response && status == store.UsageStatusOK {
+		for _, digest := range native.compactionRefs {
+			p.rememberResponse(digest, true)
 		}
 	}
 
@@ -1628,7 +1710,9 @@ func (h *Handler) attemptStream(p attemptParams) Outcome {
 // 就要同时改两个签名；打包成结构体后，调用点按名字给值，新增一项也不再
 // 是一次签名手术。
 type attemptParams struct {
-	rememberResponse func(string)
+	clients          *upstream.ClientView
+	credentialID     string
+	rememberResponse func(string, bool)
 	w                http.ResponseWriter
 	r                *http.Request
 	client           *rosetta.Client
@@ -1664,11 +1748,24 @@ func (h *Handler) startAttempt(p attemptParams, stream bool) (*rosetta.ChatReque
 	buildStart := time.Now()
 	upstreamReq := p.ing.BuildRosetta()
 	upstreamReq.Model = p.cand.UpstreamModel.ModelID
-	p.ing.ApplyThinkingCapability(upstreamReq, p.cand.UpstreamModel, upstreamProtocol)
-	p.ing.ApplyProtocolThinking(upstreamReq, p.cand.UpstreamModel, upstreamProtocol)
-	// 剥掉目标协议回放不了的思考块（chat 剥签名的与无文本的、anthropic 剥无签名的），
-	// 否则 harness 回传 thinking 后的第二轮必然 400。详见 replay.go。
-	h.applyReplayGate(upstreamReq, upstreamProtocol)
+	native := p.ing.UseNative(p.cand.UpstreamModel, upstreamProtocol)
+	if !native && len(upstreamReq.Tools) > 0 && p.ing.UsesKimiSchema(p.cand.UpstreamModel) {
+		for index := range upstreamReq.Tools {
+			tool := &upstreamReq.Tools[index]
+			if tool.Kind == "" || tool.Kind == "function" {
+				tool.Parameters = dialect.KimiToolSchema(tool.Parameters)
+			}
+		}
+	}
+	if !native || upstreamProtocol == wireproto.Response && !p.ing.Native.Compact {
+		p.ing.ApplyThinkingCapability(upstreamReq, p.cand.UpstreamModel, upstreamProtocol)
+		p.ing.ApplyProtocolThinking(upstreamReq, p.cand.UpstreamModel, upstreamProtocol)
+		// 剥掉目标协议回放不了的思考块（chat 剥签名的与无文本的、anthropic 剥无签名的），
+		// 否则 harness 回传 thinking 后的第二轮必然 400。详见 replay.go。
+		if !native {
+			h.applyReplayGate(upstreamReq, upstreamProtocol)
+		}
+	}
 	attempt.RequestBuildMs = time.Since(buildStart).Milliseconds()
 	p.diag.setIngressRequest(upstreamReq, stream)
 	return upstreamReq, attempt, upstreamProtocol
@@ -1694,7 +1791,15 @@ func (h *Handler) attemptNonStream(p attemptParams) Outcome {
 
 	callStart := time.Now()
 	attempt.UpstreamCallStarted = true
-	resp, err := client.Chat(ctx, upstreamReq)
+	useNative := ing.UseNative(cand.UpstreamModel, upstreamProtocol)
+	var resp *rosetta.ChatResponse
+	var raw []byte
+	var err error
+	if useNative {
+		resp, raw, err = p.readNative(ctx, upstreamProtocol, upstreamReq)
+	} else {
+		resp, err = client.Chat(ctx, upstreamReq)
+	}
 	if err != nil {
 		out := OutcomeFromErrCtx(r.Context(), err)
 		attempt.UpstreamCallMs = time.Since(callStart).Milliseconds()
@@ -1709,7 +1814,9 @@ func (h *Handler) attemptNonStream(p attemptParams) Outcome {
 	ttfbMs := latency
 
 	var writeResult outwire.NonStreamWriteResult
-	if upstreamProtocol == wireproto.Anthropic && codec.Name() == wireproto.Anthropic && len(resp.Unknown) != 0 {
+	if useNative {
+		writeResult = outwire.WriteNativeResponse(w, raw, resp.ID)
+	} else if upstreamProtocol == wireproto.Anthropic && codec.Name() == wireproto.Anthropic && len(resp.Unknown) != 0 {
 		writeResult = outwire.WriteSameProtocolAnthropicResponse(w, resp, publicModel)
 	} else {
 		if upstreamProtocol == wireproto.Anthropic && len(resp.Unknown) != 0 {
@@ -1732,9 +1839,20 @@ func (h *Handler) attemptNonStream(p attemptParams) Outcome {
 			latency, ttfbMs, writeResult,
 		)
 	}
-	if codec.Name() == wireproto.Response && upstreamProtocol == wireproto.Response &&
-		(upstreamReq.Store == nil || *upstreamReq.Store) && writeResult.UpstreamResponseID != "" {
-		p.rememberResponse(writeResult.UpstreamResponseID)
+	if codec.Name() == wireproto.Response && upstreamProtocol == wireproto.Response {
+		if useNative {
+			var envelope struct {
+				Output json.RawMessage `json:"output"`
+			}
+			if json.Unmarshal(raw, &envelope) == nil {
+				for _, digest := range ingress.NativeCompactionRefs(envelope.Output) {
+					p.rememberResponse(digest, true)
+				}
+			}
+		}
+		if (ing.Native == nil || !ing.Native.Compact) && (upstreamReq.Store == nil || *upstreamReq.Store) && writeResult.UpstreamResponseID != "" {
+			p.rememberResponse(writeResult.UpstreamResponseID, false)
+		}
 	}
 
 	h.usage.RecordWithCallback(&store.UsageRecord{

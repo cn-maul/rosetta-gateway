@@ -203,7 +203,7 @@ func (s *Store) CreateRouteWithHeadTarget(ctx context.Context, r *Route) error {
 
 // UpdateRouteWithHeadTarget 在一个事务里更新 route 并把链首对齐到新的主目标。
 //
-// 不这么做的话，SyncHeadTarget 失败即留下「routes 主目标列 = 新值、链首 = 旧值」
+// 不这么做的话，链首同步失败即留下「routes 主目标列 = 新值、链首 = 旧值」
 // 的永久分叉：响应回显新值、界面显示成功，实际流量仍打旧目标。运行时以链为准，
 // 这种分叉没有任何自愈路径。
 func (s *Store) UpdateRouteWithHeadTarget(ctx context.Context, id string, r *Route) error {
@@ -217,6 +217,9 @@ func (s *Store) UpdateRouteWithHeadTarget(ctx context.Context, id string, r *Rou
 		return err
 	}
 	if err := syncHeadTarget(ctx, tx, id, r.ProviderID, r.UpstreamModelID); err != nil {
+		return err
+	}
+	if err := clearDetachedPreferredModel(ctx, tx, id); err != nil {
 		return err
 	}
 	return tx.Commit()

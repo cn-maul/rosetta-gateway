@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -33,6 +34,7 @@ type CredentialEntry struct {
 	Status        string
 	CooldownUntil time.Time
 	Client        *rosetta.Client
+	connections   map[modelConnection]*rosetta.Client
 }
 
 // Pool 是上游 provider/凭据/熔断状态的运行时容器。
@@ -42,13 +44,14 @@ type CredentialEntry struct {
 // 没有索引时它们要在锁内遍历所有 provider 的所有凭据（O(N×M)），而 GetAnyClient
 // 持读锁 —— 于是整个数据面被这两把写锁串行化。加索引把两者降到 O(1)。
 type Pool struct {
-	mu          sync.RWMutex
-	providers   map[string]*ProviderEntry
-	credIndex   map[string]*CredentialEntry
-	targets     map[string]*targetHealth
-	probeToken  ProbeToken
-	cooldownSto CooldownStore
-	logger      *slog.Logger
+	mu             sync.RWMutex
+	providers      map[string]*ProviderEntry
+	credIndex      map[string]*CredentialEntry
+	targets        map[string]*targetHealth
+	modelCooldowns map[modelCooldownKey]time.Time
+	probeToken     ProbeToken
+	cooldownSto    CooldownStore
+	logger         *slog.Logger
 	// view 是最近一次 Install 时构造的客户端视图，与 providers 同生共死。
 	//
 	// 为什么要缓存：dataplane 在每次请求里都要拿一个 *ClientView（快照没带
@@ -127,15 +130,20 @@ type ProbeToken uint64
 const targetBreakerCooldown = 60 * time.Second
 
 type ProviderEntry struct {
-	ID          string
-	Slug        string
-	Name        string
-	Protocol    string
-	Endpoint    string
-	Enabled     bool
-	Timeout     time.Duration
-	MaxRetries  int
-	Credentials []*CredentialEntry
+	ID               string
+	Slug             string
+	Name             string
+	Protocol         string
+	Endpoint         string
+	Enabled          bool
+	Timeout          time.Duration
+	MaxRetries       int
+	Credentials      []*CredentialEntry
+	modelConnections map[string]modelConnection
+	// modelCredentials maps upstream_models.id to its explicitly selected
+	// shared credential. Missing/empty means "use the provider default".
+	modelCredentials    map[string]string
+	DefaultCredentialID string
 	// ProxyURL 是该 provider 实际要用的出站代理（http/https/socks5）。
 	// 空 = 不代理，走进程环境变量。
 	//
@@ -357,16 +365,17 @@ func (p *Pool) PrepareFromStore(ctx context.Context, st *store.Store, masterKey 
 		// timeout_ms 的 0 有文档明示的「回落全局默认」语义，max_retries 没有。
 		maxRetries := sp.MaxRetries
 		prov := &ProviderEntry{
-			ID:         sp.ID,
-			Slug:       sp.Slug,
-			Name:       sp.Name,
-			Protocol:   sp.Protocol,
-			Endpoint:   sp.Endpoint,
-			Enabled:    sp.Enabled,
-			Timeout:    timeout,
-			MaxRetries: maxRetries,
-			NetworkID:  sp.NetworkID,
-			ProxyURL:   sp.ProxyURL,
+			ID:                  sp.ID,
+			Slug:                sp.Slug,
+			Name:                sp.Name,
+			Protocol:            sp.Protocol,
+			Endpoint:            sp.Endpoint,
+			Enabled:             sp.Enabled,
+			Timeout:             timeout,
+			MaxRetries:          maxRetries,
+			NetworkID:           sp.NetworkID,
+			ProxyURL:            sp.ProxyURL,
+			DefaultCredentialID: sp.DefaultCredentialID,
 		}
 
 		credErrs := 0
@@ -388,7 +397,7 @@ func (p *Pool) PrepareFromStore(ctx context.Context, st *store.Store, masterKey 
 		// 拦一次思考请求」，而客户端、能力档案这些都已经配好了 —— 因为档案
 		// 读不出来就把整个上游踢出池子，代价远大于收益，且症状会指向「凭据
 		// 有问题」这个完全错误的方向。
-		modelInfos := modelInfosForProvider(ctx, st, sp.ID, p.logger)
+		models, modelInfos := loadProviderModels(ctx, st, sp.ID, p.logger)
 
 		for _, sc := range creds {
 			if !sc.Enabled {
@@ -440,6 +449,7 @@ func (p *Pool) PrepareFromStore(ctx context.Context, st *store.Store, masterKey 
 			}
 			prov.Credentials = append(prov.Credentials, cred)
 		}
+		configureModelConnections(ctx, prov, sp, cfg, models, modelInfos, p.logger)
 
 		// 「零可用凭据」才是真正的未就绪：一条可用凭据都没有，路由过来必然失败。
 		// 部分凭据可用时 provider 仍能服务，那几条失败已在上面各自留痕。
@@ -576,12 +586,19 @@ func (p *Pool) ResolvedProtocol(providerSlug string) string {
 }
 
 func (v *ClientView) ResolvedProtocol(providerSlug string) string {
+	return v.ModelProtocol(providerSlug, "")
+}
+
+func (v *ClientView) ModelProtocol(providerSlug, modelID string) string {
 	if v == nil {
 		return ""
 	}
 	prov, ok := v.providers[providerSlug]
 	if !ok || prov == nil {
 		return ""
+	}
+	if connection, ok := prov.modelConnections[modelID]; ok {
+		return connection.protocol
 	}
 	return wireproto.Normalize(prov.Protocol)
 }
@@ -608,6 +625,10 @@ func (v *ClientView) GetAnyClientByAffinity(providerSlug, affinity string) (*ros
 }
 
 func (v *ClientView) SelectClient(providerSlug, affinity, pinnedCredential string, pinnedVersion [32]byte) (*rosetta.Client, string, [32]byte, error) {
+	return v.SelectModelClient(providerSlug, "", "", affinity, pinnedCredential, pinnedVersion)
+}
+
+func (v *ClientView) SelectModelClient(providerSlug, modelID, modelName, affinity, pinnedCredential string, pinnedVersion [32]byte) (*rosetta.Client, string, [32]byte, error) {
 	if v == nil {
 		return nil, "", [32]byte{}, fmt.Errorf("provider %q not found or disabled", providerSlug)
 	}
@@ -621,16 +642,46 @@ func (v *ClientView) SelectClient(providerSlug, affinity, pinnedCredential strin
 	}
 
 	healthy := p.getHealthyCredentials(prov)
+	connection, overridden := prov.modelConnections[modelID]
+	if !overridden {
+		connection = modelConnection{prov.Endpoint, wireproto.Normalize(prov.Protocol)}
+	}
+	clientFor := func(cred *CredentialEntry) *rosetta.Client {
+		if overridden {
+			return cred.connections[connection]
+		}
+		return cred.Client
+	}
+	healthy = p.filterModelCredentials(healthy, connection, modelName, clientFor)
 	if len(healthy) == 0 {
 		return nil, "", [32]byte{}, fmt.Errorf("no healthy credentials for provider %q", providerSlug)
 	}
 	if pinnedCredential != "" {
 		for _, credential := range healthy {
 			if credential.ID == pinnedCredential && sha256.Sum256([]byte(credential.APIKey)) == pinnedVersion {
-				return credential.Client, credential.ID, pinnedVersion, nil
+				return clientFor(credential), credential.ID, pinnedVersion, nil
 			}
 		}
 		return nil, "", [32]byte{}, errors.New("the original upstream credential is unavailable")
+	}
+
+	// 模型显式选择的 Key 是硬约束：不静默换到另一把可能属于不同账号的 Key。
+	// 提供商默认 Key 是"优先使用"，若它被停用/冷却，则回落到其它健康 Key，
+	// 避免一个默认值配置错误把整个模型变成不可用。
+	if credentialID := prov.modelCredentials[modelID]; credentialID != "" {
+		for _, credential := range healthy {
+			if credential.ID == credentialID {
+				return clientFor(credential), credential.ID, sha256.Sum256([]byte(credential.APIKey)), nil
+			}
+		}
+		return nil, "", [32]byte{}, errors.New("the selected upstream credential is unavailable")
+	}
+	if credentialID := prov.DefaultCredentialID; credentialID != "" {
+		for _, credential := range healthy {
+			if credential.ID == credentialID {
+				return clientFor(credential), credential.ID, sha256.Sum256([]byte(credential.APIKey)), nil
+			}
+		}
 	}
 
 	var cred *CredentialEntry
@@ -639,7 +690,7 @@ func (v *ClientView) SelectClient(providerSlug, affinity, pinnedCredential strin
 	} else {
 		cred = p.selectWeightedByAffinity(healthy, affinity)
 	}
-	return cred.Client, cred.ID, sha256.Sum256([]byte(cred.APIKey)), nil
+	return clientFor(cred), cred.ID, sha256.Sum256([]byte(cred.APIKey)), nil
 }
 
 // MarkCredentialCooldown 把一把凭据踢出健康轮换一段时间（冷却）。
@@ -996,12 +1047,52 @@ func resolveCredential(ctx context.Context, st *store.Store, providerID string, 
 	if p == nil {
 		return nil, "", fmt.Errorf("provider not found")
 	}
+	key, err := resolveAPIKeyForProvider(ctx, st, p, "", masterKey)
+	return p, key, err
+}
 
-	creds, err := st.ListCredentials(ctx, providerID)
+// resolveAPIKeyForProvider 按「显式 Key → 提供商默认 Key → 最早添加的启用 Key」
+// 解析出一把可解密的明文 Key。显式 Key 不存在/停用/解密失败时直接报错，
+// 不静默改用其它账号的 Key；默认 Key 损坏则回落到下一把可用 Key。
+func resolveAPIKeyForProvider(ctx context.Context, st *store.Store, provider *store.Provider, credentialID string, masterKey []byte) (string, error) {
+	creds, err := st.ListCredentials(ctx, provider.ID)
 	if err != nil {
-		return nil, "", err
+		return "", err
 	}
 
+	decrypt := func(c store.Credential) (string, error) {
+		if !c.Enabled {
+			return "", fmt.Errorf("所选 API Key 已停用")
+		}
+		key, err := decryptCredentialKey(c.APIKeyEnc, masterKey)
+		if err != nil {
+			return "", fmt.Errorf("所选 API Key 解密失败")
+		}
+		if key == "" {
+			return "", fmt.Errorf("所选 API Key 为空")
+		}
+		return key, nil
+	}
+	if credentialID != "" {
+		for _, c := range creds {
+			if c.ID != credentialID {
+				continue
+			}
+			return decrypt(c)
+		}
+		return "", fmt.Errorf("所选 API Key 不存在或不属于该上游")
+	}
+	if provider.DefaultCredentialID != "" {
+		for _, c := range creds {
+			if c.ID != provider.DefaultCredentialID {
+				continue
+			}
+			if key, err := decrypt(c); err == nil {
+				return key, nil
+			}
+			break
+		}
+	}
 	for _, c := range creds {
 		if !c.Enabled {
 			continue
@@ -1011,39 +1102,10 @@ func resolveCredential(ctx context.Context, st *store.Store, providerID string, 
 			continue
 		}
 		if key != "" {
-			return p, key, nil
+			return key, nil
 		}
 	}
-	return nil, "", fmt.Errorf("该上游没有可用凭据，请先添加 API Key")
-}
-
-// NewProviderClient 依据数据库中的 provider 定义与其中一个可用凭据即时建 rosetta 客户端，
-// 供后台连通性测试使用；不依赖内存池，刚添加尚未 reload 的上游也能立即测通。
-func NewProviderClient(ctx context.Context, st *store.Store, providerID string, masterKey []byte, cfg *config.Config) (*rosetta.Client, error) {
-	p, apiKey, err := resolveCredential(ctx, st, providerID, masterKey)
-	if err != nil {
-		return nil, err
-	}
-
-	timeout := cfg.UpstreamTimeout()
-	if p.TimeoutMs > 0 {
-		timeout = time.Duration(p.TimeoutMs) * time.Millisecond
-	}
-	// 同理：0 表示不重试，是显式配置，不回落全局默认。
-	entry := &ProviderEntry{
-		Protocol:   p.Protocol,
-		Endpoint:   p.Endpoint,
-		Timeout:    timeout,
-		MaxRetries: p.MaxRetries,
-		ProxyURL:   p.ProxyURL,
-	}
-	// 探测路径同样注入模型档案（理由同 buildClient）。整份档案都带上是
-	// 安全的：SDK 的思考闸门按 req.Model 逐条查，其余模型的条目对本次请求
-	// 没有任何影响；而连通性测试走 ListModels，根本不经过闸门。
-	//
-	// 单模型探测之所以不受影响，还有 TestUpstreamModel 显式置
-	// Thinking=nil 那一条（闸门对 nil 直接放行）—— 见那里的成本分析。
-	return buildClient(ctx, entry, apiKey, cfg, modelInfosForProvider(ctx, st, p.ID, slog.Default())...)
+	return "", fmt.Errorf("该上游没有可用凭据，请先添加 API Key")
 }
 
 // probeMaxTokens 是单模型可用性探测的 max_tokens。
@@ -1108,12 +1170,86 @@ type ModelProbeResult struct {
 // 注意：这里的开销走的是 **provider 自带凭据**（resolveCredential 取的那把），
 // 与请求它的管理员账号余额无关，因此不经 usage_recorder、不扣任何网关用户的钱。
 func TestUpstreamModel(ctx context.Context, st *store.Store, m *store.UpstreamModel, masterKey []byte, cfg *config.Config) ModelProbeResult {
-	start := time.Now()
-
-	client, err := NewProviderClient(ctx, st, m.ProviderID, masterKey, cfg)
+	provider, err := st.GetProvider(ctx, m.ProviderID)
 	if err != nil {
-		// 建不出客户端 = 没有可用凭据 / provider 配置非法。这不是「模型不可用」，
-		// 但探测结果里它同样是「现在打不通」，所以照实返回原因。
+		return ModelProbeResult{Err: err}
+	}
+	if provider == nil {
+		return ModelProbeResult{Err: errors.New("provider not found")}
+	}
+	connection, ok := provider.ModelConnection(*m)
+	if !ok {
+		return ModelProbeResult{Err: store.ErrProviderConnectionMissing}
+	}
+	key, err := resolveAPIKeyForProvider(ctx, st, provider, m.CredentialID, masterKey)
+	if err != nil {
+		return ModelProbeResult{Err: err}
+	}
+	return probeModelConnection(ctx, cfg, provider, key, nil, m, connection).ModelProbeResult
+}
+
+func ProbeModelProtocols(ctx context.Context, st *store.Store, model *store.UpstreamModel, masterKey []byte, cfg *config.Config) ([]ModelProtocolProbe, error) {
+	provider, err := st.GetProvider(ctx, model.ProviderID)
+	if err != nil {
+		return nil, err
+	}
+	if provider == nil {
+		return nil, errors.New("provider not found")
+	}
+	legacyEndpoint := cmp.Or(model.Endpoint, provider.Endpoint)
+	legacyWire := cmp.Or(model.Protocol, provider.Protocol)
+	hasLegacyOverride := model.Endpoint != "" || model.Protocol != ""
+	connections := make([]store.ProviderConnection, 0, 4)
+	switch {
+	case hasLegacyOverride && len(provider.Connections) > 1:
+		// 旧模型既有自己的地址、又配置了多条新连接时，只探测模型实际
+		// 会走的那条，避免用别的连接误导诊断。
+		connections = append(connections, store.ProviderConnection{Protocol: legacyWire, Endpoint: legacyEndpoint})
+	case hasLegacyOverride || len(provider.Connections) == 0:
+		// 旧模型专用地址（或尚未建立连接列表）没有「其它连接」可枚举，
+		// 就对同一个地址试三种协议，找出上游实际支持哪一种。
+		for _, wire := range []string{wireproto.Chat, wireproto.Response, wireproto.Anthropic} {
+			connections = append(connections, store.ProviderConnection{Protocol: wire, Endpoint: legacyEndpoint})
+		}
+	default:
+		connections = append(connections, provider.Connections...)
+	}
+	key, keyErr := resolveAPIKeyForProvider(ctx, st, provider, model.CredentialID, masterKey)
+	results := make([]ModelProtocolProbe, len(connections))
+	var workers sync.WaitGroup
+	for index, connection := range connections {
+		workers.Go(func() {
+			results[index] = probeModelConnection(ctx, cfg, provider, key, keyErr, model, connection)
+		})
+	}
+	workers.Wait()
+	return results, nil
+}
+
+type ModelProtocolProbe struct {
+	Protocol string
+	ModelProbeResult
+}
+
+func probeModelConnection(ctx context.Context, cfg *config.Config, provider *store.Provider, key string, keyErr error, model *store.UpstreamModel, connection store.ProviderConnection) ModelProtocolProbe {
+	result := ModelProtocolProbe{Protocol: connection.Protocol}
+	if keyErr != nil {
+		result.Err = keyErr
+		return result
+	}
+	result.ModelProbeResult = testModelConnection(ctx, cfg, provider, key, model, connection)
+	return result
+}
+
+func testModelConnection(ctx context.Context, cfg *config.Config, provider *store.Provider, apiKey string, model *store.UpstreamModel, connection store.ProviderConnection) ModelProbeResult {
+	start := time.Now()
+	timeout := cfg.UpstreamTimeout()
+	if provider.TimeoutMs > 0 {
+		timeout = time.Duration(provider.TimeoutMs) * time.Millisecond
+	}
+	entry := &ProviderEntry{Slug: provider.Slug, Endpoint: connection.Endpoint, Protocol: connection.Protocol, Timeout: timeout, ProxyURL: provider.ProxyURL}
+	client, err := buildClient(ctx, entry, apiKey, cfg)
+	if err != nil {
 		return ModelProbeResult{Err: err}
 	}
 
@@ -1125,11 +1261,15 @@ func TestUpstreamModel(ctx context.Context, st *store.Store, m *store.UpstreamMo
 		probeSession = fmt.Sprintf("%d", start.UnixNano())
 	}
 	ctx = WithOpenCodeSession(ctx, "probe-"+probeSession)
+	maxTokens := probeMaxTokens
+	if client.Protocol() == rosetta.ProtoOpenAIResponses {
+		maxTokens = 16
+	}
 
 	req := &rosetta.ChatRequest{
-		Model:           m.ModelID,
+		Model:           model.ModelID,
 		Messages:        []rosetta.Message{rosetta.User(probeInput)},
-		MaxOutputTokens: probeMaxTokens,
+		MaxOutputTokens: maxTokens,
 		// 显式不请求思考：推理模型的思考预算会绕过 max_tokens 下限
 		// （Anthropic 侧 budget >= max_tokens 时会把 max_tokens 顶到
 		// budget+4096），一次「最小」探测会因此变成几千 token。探测要的是
@@ -1221,6 +1361,48 @@ func DiscoverUpstreamModels(ctx context.Context, st *store.Store, providerID str
 	return result, nil
 }
 
+// DiscoverModelCapabilities 用**指定的协议连接与 Key** 拉取单个模型的能力
+// 元数据。存在这个入口的原因：默认连接可能只支持 Chat，而模型实际走
+// Responses/Messages 时 /models 暴露的上下文与思考挡位并不相同；用默认连接
+// 探测会把错误的能力值写进配置。
+func DiscoverModelCapabilities(
+	ctx context.Context,
+	st *store.Store,
+	providerID, modelID string,
+	connection store.ProviderConnection,
+	credentialID string,
+	masterKey []byte,
+) (ModelCandidate, error) {
+	p, err := st.GetProvider(ctx, providerID)
+	if err != nil {
+		return ModelCandidate{}, err
+	}
+	if p == nil {
+		return ModelCandidate{}, fmt.Errorf("provider not found")
+	}
+	apiKey, err := resolveAPIKeyForProvider(ctx, st, p, credentialID, masterKey)
+	if err != nil {
+		return ModelCandidate{}, err
+	}
+	client, err := probeHTTPClientFor(p.ProxyURL, 15*time.Second)
+	if err != nil {
+		return ModelCandidate{}, err
+	}
+
+	selected := *p
+	selected.Endpoint = connection.Endpoint
+	selected.Protocol = connection.Protocol
+	rc, err := discoveryClient(ctx, &selected, apiKey, client)
+	if err != nil {
+		return ModelCandidate{}, err
+	}
+	info, err := rc.ModelInfo(ctx, modelID)
+	if err != nil {
+		return ModelCandidate{}, fmt.Errorf("上游未返回模型 %q 的能力信息：%w", modelID, err)
+	}
+	return modelCandidateFromModelInfo(info), nil
+}
+
 // discoveryClient 建一个只用于模型发现的 rosetta client。协议解析与数据面
 // buildClient 同一份约定：配置值优先，auto 用 DetectClient 探测。
 func discoveryClient(ctx context.Context, p *store.Provider, apiKey string, client *http.Client) (*rosetta.Client, error) {
@@ -1275,34 +1457,37 @@ func modelCandidateFromModelInfo(mi rosetta.ModelInfo) ModelCandidate {
 // 代理、头超时放宽到 60s，连接池参数与 SDK 默认保持一致。CheckRedirect 留空，
 // 由 SDK 补跨主机重定向防护；client.Timeout 也不设，超时一律走 ctx。
 var upstreamHTTPClient = &http.Client{
-	Transport: &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   64,
+	Transport: newUpstreamTransport(http.ProxyFromEnvironment),
+}
+
+// newUpstreamTransport 是所有上游连接的唯一构造点。
+//
+// 直连与走代理的 client 必须**逐字相同**，否则「走代理的上游」和
+// 「直连的上游」在连接复用、超时行为上表现不同，排查时会被这个差异带偏。
+// 把参数收敛到一个函数，是让两者不可能漂移的唯一可靠办法。
+//
+// 参数取值：
+//   - MaxIdleConnsPerHost=128：流式请求在响应期间一直占用连接，空闲池太小
+//     会让突发流量反复建连（TLS 握手 + TCP 慢启动）。128 覆盖单机网关的
+//     并发流峰值，同时远低于会耗尽文件描述符的数量级。
+//   - IdleConnTimeout=90s：略大于常见代理/LB 的 60s 空闲回收，避免用到
+//     刚被对端关掉的连接。
+//   - DialContext/TLSHandshakeTimeout=10s：黑洞上游（SYN 无响应）必须在
+//     十秒级判定失败并转移，而不是拖到看门狗。
+func newUpstreamTransport(proxy func(*http.Request) (*url.URL, error)) *http.Transport {
+	return &http.Transport{
+		Proxy:                 proxy,
+		MaxIdleConns:          512,
+		MaxIdleConnsPerHost:   128,
 		IdleConnTimeout:       90 * time.Second,
 		ForceAttemptHTTP2:     true,
 		ResponseHeaderTimeout: 60 * time.Second,
-		// 手搓 transport **不会**继承 net/http 的这两个默认值
-		// （它们只在 http.DefaultTransport 上预置）。缺了会怎样：
-		//
-		//   - 无 DialContext：内核 TCP 握手默认要等 2 分钟+
-		//     （Windows 更久），黑洞上游（SYN 无响应、丢包）的连接建立
-		//     会一直挂着，直到 ctx 超时或系统级 TCP 超时。
-		//   - 无 TLSHandshakeTimeout：TLS 握手阶段同样无上限，
-		//     对端接受 TCP 后不回应 TLS 记录即永久挂起。
-		//
-		// 后果不是「慢」而是「失败检测被拖到看门狗」：本该在几秒内判定
-		// 「这个上游死了」并走故障转移，实际要拖到 30s/120s 的流空闲 /
-		// 非流式看门狗才触发，期间这一个目标占着整条链的请求预算。
-		//
-		// 值取 10s：本地与同机房上游的握手在百毫秒级，10s 足够宽松；
-		// 而它把「上游已死」的判定从分钟级拉回十秒级。
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		TLSHandshakeTimeout: 10 * time.Second,
-	},
+	}
 }
 
 // upstreamProxyClients 按 proxy URL 缓存「走该代理的 http.Client」。
@@ -1358,23 +1543,7 @@ func proxyHTTPClientFor(proxyURL string) (*http.Client, error) {
 		return c, nil
 	}
 	// 代理地址的 scheme 已校验，这里不再判错；http.ProxyURL 只吃 *url.URL。
-	tr := &http.Transport{
-		Proxy: http.ProxyURL(u),
-		// 其余参数与全局 client 逐字相同 —— 抄一份而不是共用 Transport：
-		// Proxy 不同就必须是不同的 Transport，而池子参数不一致会让「走代理的
-		// 上游」和「直连的上游」在连接复用、超时行为上表现不同，
-		// 排查时会被这个差异带偏。
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   64,
-		IdleConnTimeout:       90 * time.Second,
-		ForceAttemptHTTP2:     true,
-		ResponseHeaderTimeout: 60 * time.Second,
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-	}
+	tr := newUpstreamTransport(http.ProxyURL(u))
 	c := &http.Client{Transport: tr}
 	upstreamProxyClients[proxyURL] = c
 	return c, nil
@@ -1540,31 +1709,16 @@ func buildClient(ctx context.Context, prov *ProviderEntry, apiKey string, cfg *c
 	return rosetta.NewClient(opts...)
 }
 
-// modelInfosForProvider 把库里配好的模型思考能力转成 SDK 的 ModelInfo。
+// loadProviderModels 把库里配好的模型思考能力转成 SDK 的 ModelInfo。
 //
-// 只转「思考能力」这一组字段：上下文窗口、价格这些网关自己在快照里用，
-// 不必再抄一份进 SDK —— 抄了就会出现两份可能分叉的真相，而这正是这次要
-// 消灭的东西。
-//
-// 三态的处理是这里最要紧的一处：`SupportsThinking` 是**可空**的（nil =
-// 未配置），而 SDK 的 ModelInfo.Known 语义是「这一条来自手工配置、可信」。
-// 因此：
-//   - 配了 true  → SupportsThinking=true，SDK 不拦（正常放行）；
-//   - 配了 false → SupportsThinking=false，SDK 对思考请求返回
-//     ErrThinkingUnsupported（这正是我们要的执行点）；
-//   - 没配（nil）→ **不产出条目**。产出一条 Known=true 且
-//     SupportsThinking=false 的条目，等于宣称「这个模型不思考」——
-//     而事实是「不知道」。那会把一个未配置的普通模型变成思考请求的
-//     拒绝源，比不做这个功能更糟。
-//
-// 不产出条目时 SDK 不认得这个模型，gateThinking 对它直接放行（`!ok`
-// 分支），即完全保持旧行为。
-func modelInfosForProvider(ctx context.Context, st *store.Store, providerID string, logger *slog.Logger) []rosetta.ModelInfo {
+// 三态处理：nil = 未配置 → 不产出条目（让 SDK 放行），false = 明确不支持
+// → 产出条目并设 DisableThinking，true = 支持。
+func loadProviderModels(ctx context.Context, st *store.Store, providerID string, logger *slog.Logger) ([]store.UpstreamModel, []rosetta.ModelInfo) {
 	models, err := st.ListUpstreamModels(ctx, providerID)
 	if err != nil {
 		logger.Warn("failed to read model capabilities for provider (thinking gate disabled)",
 			"provider", providerID, "error", err)
-		return nil
+		return nil, nil
 	}
 	infos := make([]rosetta.ModelInfo, 0, len(models))
 	for _, m := range models {
@@ -1590,7 +1744,7 @@ func modelInfosForProvider(ctx context.Context, st *store.Store, providerID stri
 		}
 		infos = append(infos, info)
 	}
-	return infos
+	return models, infos
 }
 
 func resolveEnv(name string) string {

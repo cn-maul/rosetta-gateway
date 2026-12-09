@@ -66,23 +66,20 @@ func TestCredentialHandler_FirstCredentialAutoEnabled(t *testing.T) {
 	}
 }
 
-// TestCredentialHandler_SecondCredentialDefaultsDisabled 覆盖「加一把备用 key」
-// 不得顺手把正在跑的流量切走。
-//
-// 这条与上一条构成一对：默认值不是恒定常量，而是「当前一把都没有才启用」。
-// 只测其中一条的话，另一条恒会漏掉。
-func TestCredentialHandler_SecondCredentialDefaultsDisabled(t *testing.T) {
+// TestCredentialHandler_SecondCredentialAlsoEnabled 覆盖多 Key 同时可用。
+// 默认 Key 是独立的选择，不再是「唯一启用」。
+func TestCredentialHandler_SecondCredentialAlsoEnabled(t *testing.T) {
 	st := newTestStore(t)
 	h := NewCredentialHandler(st, testCredentialKey)
 
 	first := createCred(t, h, "p1", `{"label":"主号","api_key":"sk-1"}`)
 	second := createCred(t, h, "p1", `{"label":"备用","api_key":"sk-2"}`)
 
-	if second.Enabled {
-		t.Fatalf("第二把凭据应默认停用: %+v", second)
+	if !second.Enabled {
+		t.Fatalf("第二把凭据也应默认可用: %+v", second)
 	}
 	if !enabledIDsOf(st, t, "p1")[first.ID] {
-		t.Fatal("新建第二把把第一把也带停了")
+		t.Fatal("新建第二把不应停用第一把")
 	}
 }
 
@@ -92,9 +89,9 @@ func enabledIDsOf(st *store.Store, t *testing.T, providerID string) map[string]b
 	return credEnabledMap(t, st, providerID)
 }
 
-// TestCredentialHandler_EnableSwitchesOthersOff 是本文件的主断言：
-// 「启用 B」是一次**切换** —— A 必须同时停用，最终恰好一把启用。
-func TestCredentialHandler_EnableSwitchesOthersOff(t *testing.T) {
+// TestCredentialHandler_EnableKeepsOthersOn 是本文件的主断言：
+// 启用 B 只影响 B，A 仍保持可用。
+func TestCredentialHandler_EnableKeepsOthersOn(t *testing.T) {
 	st := newTestStore(t)
 	h := NewCredentialHandler(st, testCredentialKey)
 
@@ -110,8 +107,8 @@ func TestCredentialHandler_EnableSwitchesOthersOff(t *testing.T) {
 	if !states[b.ID] {
 		t.Fatalf("B 未启用: %v", states)
 	}
-	if states[a.ID] {
-		t.Fatalf("A 应随切换一并停用: %v", states)
+	if !states[a.ID] {
+		t.Fatalf("A 不应被 B 的启用操作停用: %v", states)
 	}
 	on := 0
 	for _, v := range states {
@@ -119,8 +116,8 @@ func TestCredentialHandler_EnableSwitchesOthersOff(t *testing.T) {
 			on++
 		}
 	}
-	if on != 1 {
-		t.Fatalf("期望恰好一把启用，实际 %d 把: %v", on, states)
+	if on != 2 {
+		t.Fatalf("期望两把都启用，实际 %d 把: %v", on, states)
 	}
 }
 
@@ -140,9 +137,9 @@ func TestCredentialHandler_DisableAffectsOnlyItself(t *testing.T) {
 	if states[b.ID] {
 		t.Fatalf("B 应已停用: %v", states)
 	}
-	// A 保持它自己原来的状态（停用），而不是被这次操作改写
-	if states[a.ID] {
-		t.Fatalf("停用 B 不该启用 A: %v", states)
+	// A 保持它自己原来的状态（启用），而不是被这次操作改写
+	if !states[a.ID] {
+		t.Fatalf("停用 B 不该停用 A: %v", states)
 	}
 }
 
@@ -170,9 +167,7 @@ func TestCredentialHandler_LabelPatchKeepsEnabled(t *testing.T) {
 // TestCredentialHandler_EnableOnOtherProviderIsolation 覆盖跨 provider：
 // 在 p2 上启用一把，绝不能动 p1 的启用态。
 //
-// 这是「同时只启用一把」的正确作用域 —— 约束是**每个上游各一把**，
-// 不是全站只有一把。若实现误把条件写成全局的，p2 的切换会把 p1 的
-// 正在使用的 key 停掉，表现为另一个上游毫无征兆地不可用。
+// 启用/停用只影响目标 Key，不跨 provider。
 func TestCredentialHandler_EnableOnOtherProviderIsolation(t *testing.T) {
 	st := newTestStore(t)
 	h := NewCredentialHandler(st, testCredentialKey)
@@ -186,16 +181,15 @@ func TestCredentialHandler_EnableOnOtherProviderIsolation(t *testing.T) {
 	if !enabledIDsOf(st, t, "p1")[p1a.ID] {
 		t.Fatal("在 p2 上切换凭据把 p1 的凭据也停用了")
 	}
-	if enabledIDsOf(st, t, "p2")[p2a.ID] {
-		t.Fatal("p2a 应随切换停用")
+	if !enabledIDsOf(st, t, "p2")[p2a.ID] {
+		t.Fatal("启用 p2b 不应停用 p2a")
 	}
 	if !enabledIDsOf(st, t, "p2")[p2b.ID] {
 		t.Fatal("p2b 应启用")
 	}
 }
 
-// TestCredentialHandler_ExplicitEnabledTrueOnCreate 覆盖显式传 true 的创建：
-// 必须同样走「切换」语义（关掉原有那把），而不是插出第二把启用的。
+// TestCredentialHandler_ExplicitEnabledTrueOnCreate 覆盖显式传 true 的创建。
 func TestCredentialHandler_ExplicitEnabledTrueOnCreate(t *testing.T) {
 	st := newTestStore(t)
 	h := NewCredentialHandler(st, testCredentialKey)
@@ -207,16 +201,13 @@ func TestCredentialHandler_ExplicitEnabledTrueOnCreate(t *testing.T) {
 		t.Fatalf("显式 enabled=true 应生效: %+v", second)
 	}
 	states := enabledIDsOf(st, t, "p1")
-	if states[first.ID] {
-		t.Fatalf("显式启用新凭据后，原有那把应停用: %v", states)
+	if !states[first.ID] {
+		t.Fatalf("显式启用新凭据不应停用原有那把: %v", states)
 	}
 }
 
-// TestCredentialHandler_UpdateKeepsOtherFields 与 EnabledExclusive 组合时的
-// 回归护栏：一次「启用 + 改标签」的 PATCH 必须两个字段都写进去。
-//
-// 实现上启用被拆成了 UpdateCredential + EnableExclusiveCredential 两步，
-// 这类拆分最容易出的错是「第一步没带上另一个字段」，而症状是静默丢失。
+// TestCredentialHandler_UpdateKeepsOtherFields 回归护栏：一次
+// 「启用 + 改标签」的 PATCH 必须两个字段都写进去。
 func TestCredentialHandler_UpdateKeepsOtherFields(t *testing.T) {
 	st := newTestStore(t)
 	h := NewCredentialHandler(st, testCredentialKey)

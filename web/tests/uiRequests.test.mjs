@@ -30,21 +30,17 @@ test('调用日志：时间带年份，协议列用上下箭头', async () => {
   assert.ok(!page.includes('>上游</span>'), '协议列仍在用「上游」两个字，应改成箭头')
 })
 
-test('侧边栏与页标题的精简措辞', async () => {
+test('主导航优先网关任务，配置页和路由标题一致', async () => {
   const nav = await read('ui/nav.ts')
-  assert.ok(nav.includes("label: '供应商'"), '侧栏应显示「供应商」而不是「上游服务」')
-  assert.ok(nav.includes("label: '路由'"), '侧栏应显示「路由」而不是「模型与路由」')
-  assert.ok(nav.includes("label: '设置'"), '侧栏应显示「设置」而不是「系统设置」')
-  assert.ok(!nav.includes("'模型与路由'"), '「模型与路由」应已精简为「路由」')
-  assert.ok(!nav.includes("'系统设置'"), '「系统设置」应已精简为「设置」')
-  // 管理员与普通用户看到同一句「调用日志」。
-  const logLabels = nav.match(/label: '调用日志'/g) ?? []
-  assert.equal(logLabels.length, 2, 'ADMIN_NAV 与 USER_NAV 都应显示「调用日志」')
-  assert.ok(!nav.includes("'我的调用'"), '「我的调用」应已统一为「调用日志」')
-
   const router = await read('router.tsx')
-  assert.ok(router.includes("title: '调用日志'"), '路由 handle 标题没跟着改')
-  assert.ok(!router.includes("title: '我的调用'") && !router.includes("'请求日志'"))
+  for (const [page, title] of [['Providers', '上游服务'], ['Routes', '模型路由']]) {
+    assert.ok(nav.includes(`label: '${title}'`))
+    assert.ok(router.includes(`title: '${title}'`))
+    assert.ok((await read(`pages/${page}.tsx`)).includes(`title="${title}"`))
+  }
+  assert.ok(nav.includes("label: '调用日志'") && router.includes("title: '调用日志'"))
+  assert.doesNotMatch(nav, /\/(connections|networks|settings)'/)
+  assert.match(router, /path: '\/connections', loader: \(\) => redirect\('\/history'\)/)
 })
 
 test('普通用户视图：藏上游列、模型只显示路由名', async () => {
@@ -103,17 +99,19 @@ test('设置页：有「站点」页签，且该页签不显示外层刷新', as
 })
 
 test('新建上游：协议检测按钮与结论胶囊', async () => {
-  const page = await read('pages/Providers.tsx')
+  const page = await read('components/provider/ProviderFormModal.tsx')
+  const connections = await read('components/provider/ProviderConnections.tsx')
   assert.ok(page.includes('api.probeProtocols'), '新建上游弹窗没接协议检测接口')
-  assert.ok(page.includes('协议检测'), '缺少「协议检测」按钮文案')
-  assert.ok(page.includes('探测中…'), '探测进行中没有反馈文案')
-  assert.ok(page.includes('function probeTone'), '缺少探测结论的配色函数')
+  assert.ok(page.includes('ProviderConnections'), '新建上游应复用协议连接编辑器')
+  assert.ok(connections.includes('检测协议'), '缺少「检测协议」按钮文案')
+  assert.ok(connections.includes('检测中…'), '检测进行中没有反馈文案')
+  assert.ok(connections.includes('function probeTone'), '缺少探测结论的配色函数')
   // 结论必须渲染成 StatusChip 胶囊，且区分「入口可用 / 鉴权失败 / 未发现」。
-  assert.ok(page.includes('probeLabel(r)'), '探测结论没有走统一的 probeLabel')
-  assert.ok(page.includes('入口可用'), '缺少「入口可用」结论')
-  assert.ok(page.includes('鉴权失败'), '缺少「鉴权失败」结论')
-  assert.ok(page.includes('未发现'), '缺少「未发现」结论')
-  assert.ok(page.includes("'warn'"), '鉴权未通过（401/403）应有别于「没有这个协议」的颜色')
+  assert.ok(connections.includes('probeLabel(result)'), '探测结论没有走统一的 probeLabel')
+  assert.ok(connections.includes('入口可用'), '缺少「入口可用」结论')
+  assert.ok(connections.includes('鉴权失败'), '缺少「鉴权失败」结论')
+  assert.ok(connections.includes('未发现'), '缺少「未发现」结论')
+  assert.ok(connections.includes("'warn'"), '鉴权未通过（401/403）应有别于「没有这个协议」的颜色')
 })
 
 test('API 密钥页：刷新与重算用量两个按钮已删除', async () => {

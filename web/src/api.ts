@@ -24,7 +24,7 @@ import { createStore } from './store'
 import { rangeBounds } from './range'
 import type {
   ApiError, BootstrapStatus, Me, SessionStatus, LoginResult,
-  ProtocolProbeResult, SiteBranding,
+  ModelCapability, ModelCapabilityPayload, ProtocolProbeResult, SiteBranding,
 } from './types'
 
 const TOKEN_KEY = 'rosetta_gw_admin_token'
@@ -299,7 +299,28 @@ session.set({ me: null })
   return data as T
 }
 
-export const get = <T>(path: string, timeoutMs?: number) => request<T>('GET', path, undefined, timeoutMs)
+// 同 URL 的并发 GET 只发一条：React StrictMode 的双 effect、以及同一页
+// 多个组件同时拉同一份元数据时，旧写法会重复打到后端。只做 in-flight
+// 去重（不缓存结果），因此不会让页面看到比请求发起时更旧的数据。
+//
+// 去重键必须带**超时参数**与**写代次**：
+//   - 同一个 path 用不同超时请求（探测类 25s、列表 8s）时，第二个调用方
+//     不能拿到第一个的超时预算；
+//   - 任何写操作之后，之前在途的 GET 代表的是**写之前**的快照，不能再被
+//     当成新鲜数据 join 进来，否则「保存 → 立刻重新拉取」可能读到旧值。
+const inflightGets = new Map<string, Promise<unknown>>()
+let writeEpoch = 0
+
+export const get = <T>(path: string, timeoutMs?: number): Promise<T> => {
+  const key = `${writeEpoch}:${timeoutMs ?? 'default'}:${path}`
+  const existing = inflightGets.get(key)
+  if (existing) return existing as Promise<T>
+  const pending = request<T>('GET', path, undefined, timeoutMs).finally(() => {
+    if (inflightGets.get(key) === pending) inflightGets.delete(key)
+  })
+  inflightGets.set(key, pending)
+  return pending
+}
 
 /** 下载结果：除了触发保存，还要把服务端给的导出元信息带回给调用方。 */
 export interface DownloadResult {
@@ -421,7 +442,12 @@ export const del = <T>(path: string) => request<T>('DELETE', path)
  * 与「保存的问题」混为一谈（后者才是用户真正需要动手处理的）。
  */
 export async function mutate<T>(fn: () => Promise<T>): Promise<T> {
-  return await fn()
+  try {
+    return await fn()
+  } finally {
+    // 写后让在途 GET 的去重键失效：它们代表写之前的状态。
+    writeEpoch += 1
+  }
 }
 
 // ---------- 业务端点封装 ----------
@@ -437,6 +463,7 @@ import type {
   DiscoveredModel,
   ModelImportItem,
   ModelTestResult,
+  ModelProtocolTestResult,
   Route,
   RouteCatalog,
   RouteTarget,
@@ -446,11 +473,11 @@ import type {
   KeySecretResponse,
   Settings,
   Stats,
-  UsageGroupEntry,
   UsageGroupPage,
   UsageByUserPage,
   UsageTimeseriesResponse,
   UsageHistoryPage,
+  UsageTargetsPage,
   HistoryFilters,
   PruneResult,
   User,
@@ -507,9 +534,6 @@ export const api = {
 
   // upstream models（挂在 provider 下；discover 实时拉取上游 /models 列表）
   models: (providerId: string) => get<UpstreamModel[]>(`/providers/${providerId}/models`),
-  // 全部上游模型的扁平列表（跨 provider）。Routes/Settings 用它一次取全，
-  // 避免「先取 providers 再逐 provider 取 models」的 1+N 请求。不含吞吐统计。
-  allModels: () => get<UpstreamModel[]>('/upstream-models'),
   updateModel: (id: string, b: UpstreamModelUpdate) => mutate(() => patch<UpstreamModel>(`/models/${id}`, b)),
   deleteModel: (id: string) => mutate(() => del(`/models/${id}`)),
 
@@ -530,11 +554,17 @@ export const api = {
    */
   testModel: (id: string, timeoutMs?: number) =>
     post<ModelTestResult>(`/models/${id}/test`, undefined, timeoutMs),
+  testModelProtocols: (id: string) =>
+    post<ModelProtocolTestResult[]>(`/models/${id}/protocols/test`, undefined, 25_000),
+  modelCapabilities: (id: string, b: ModelCapabilityPayload) =>
+    post<ModelCapability>(`/models/${id}/capabilities`, b, 25_000),
 
   // routes（列表用 routeCatalog：它带每组的目标与可用性，见后端口径）
   routeCatalog: () => get<RouteCatalog>('/route-catalog'),
   createRoute: (b: Partial<Route>) => mutate(() => post<Route>('/routes', b)),
   updateRoute: (id: string, b: Partial<Route>) => mutate(() => patch<Route>(`/routes/${id}`, b)),
+  setPreferredRouteModel: (id: string, modelId: string) =>
+    mutate(() => put<void>(`/routes/${id}/preferred-model`, { model_id: modelId })),
   deleteRoute: (id: string) => mutate(() => del(`/routes/${id}`)),
 
   // 故障转移目标链（有序）。整体替换后由服务端 AutoReload 重建快照。
@@ -716,7 +746,7 @@ export const api = {
   // 协议探测：拿 endpoint + key 去问「这台上游支持哪几种协议」。
   // 探测结论不是错误 —— 三条结果都在 200 的 results 里，只有参数非法才 400。
   // 超时给 25s：后端并发跑三条（单条 10s、总 15s），留一点余量。
-  probeProtocols: (b: { endpoint: string; api_key: string; network_id: string }) =>
+  probeProtocols: (b: { endpoint: string; api_key?: string; credential_id?: string; network_id: string }) =>
     post<ProtocolProbeResult>('/providers/probe-protocols', b, 25_000),
   // 设置里含运行时全局默认（超时 + 故障转移策略），这些值由快照驱动转发路径，
   // 所以写后由服务端 AutoReload 重建才能即时生效（模型容量默认也一并保存）。
@@ -748,9 +778,9 @@ export const api = {
    * 「显示前 N / 共 M 位用户」。没有它，一张被 limit 截断的表与一张完整的表
    * 在界面上完全同形 —— 把「前 N 名」读成全量会直接得出错误结论。
    *
-   * 该端点 **admin-only**（handler 内 requireAdmin）。路径在普通用户可访问的
-   * /admin/api/usage 前缀下，前缀白名单管不到它 —— 所以前端**不能**把它
-   * 当普通用户可用的接口来调：普通用户打它会拿到 403。
+   * 该端点 **admin-only**：AdminGateGuard 的白名单里没有它，handler 内还有
+   * requireAdmin 兜底。所以前端**不能**把它当普通用户可用的接口来调 ——
+   * 普通用户打它会在网关层拿到 403。
    */
   usageByUser: (from = 0, to = Date.now(), limit = 100) =>
     get<UsageByUserPage>(`/usage/by-user?from=${from}&to=${to}&limit=${limit}`),
@@ -774,6 +804,15 @@ export const api = {
     if (params.dim) q.set('dim', params.dim)
     return get<UsageTimeseriesResponse>(`/usage/timeseries?${q.toString()}`)
   },
+  /**
+   * 路由目标最近活动（按公开模型 + 上游 + 实际模型聚合）。
+   *
+   * 路由页只需要「谁在被命中 / 最近一次成功」，不该为此拉 1000 条完整
+   * 调用记录（每条还带 route_trace、error_detail）。服务端 GROUP BY 后
+   * 响应从「请求数」级降到「目标数」级。
+   */
+  usageTargets: (from: number, to: number) =>
+    get<UsageTargetsPage>(`/usage/targets?from=${from}&to=${to}`),
   /**
    * 手动触发用量归档剪枝（明细 → 按天累计）。
    *

@@ -130,9 +130,16 @@ type keySecretResponse struct {
 // 漏写在这里等于数据泄露。
 func (h *KeyHandler) List(w http.ResponseWriter, r *http.Request) {
 	me := identity.UserFromContext(r.Context())
+	// 没有身份时**必须拒绝**。旧实现落到 else 分支调用 ListAccessKeys()，
+	// 于是任何能绕过身份注入的路径都会拿到全部 key 的前缀、配额与用量 ——
+	// 与 callerScope/ownedByCaller 的 fail-closed 口径正好相反。
+	if me == nil || me.ID == "" {
+		writeError(w, http.StatusUnauthorized, "需要登录")
+		return
+	}
 	var keys []store.AccessKey
 	var err error
-	if me != nil && !me.IsAdmin() {
+	if !me.IsAdmin() {
 		// 普通用户：只看自己的。me.ID 为空是引导态合成用户，
 		// 已被 requireAdmin 类的端点挡住，这里不重复判断。
 		keys, err = h.store.ListAccessKeysByUser(r.Context(), me.ID)

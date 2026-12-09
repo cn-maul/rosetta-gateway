@@ -2,6 +2,7 @@ import { Button, Table } from '@heroui/react'
 import { DataTable } from '../../ui/DataTable'
 import { StatusChip } from '../../ui/StatusChip'
 import { fmtTokens } from '../../fmt'
+import { useMinWidth } from '../../ui/useMinWidth'
 import { canDeleteGroup, deleteBlockedTitle, useGroupNames } from './groupUtils'
 import type { Group, User } from '../../types'
 
@@ -23,6 +24,9 @@ export interface UsersTableProps {
 }
 
 export function UsersTable({ users, groups, loading, err, pending, onEdit, onPassword, onToggle, onDelete }: UsersTableProps) {
+  // 1024 视口的内容区只剩 ~725px：四颗行内按钮 + 用量列放不下，
+  // 硬塞会把「删除」挤到下一行。窄屏收起用量列，行操作保持一行。
+  const showUsage = useMinWidth('(min-width: 1100px)')
   const groupNames = useGroupNames(groups)
   /** 组被删掉、或 id 查不到时显示「未知分组」而不是空 —— 空看起来像
    * 「未分组」，而「未分组 = 不限制模型」，两者含义完全不同。 */
@@ -39,19 +43,22 @@ export function UsersTable({ users, groups, loading, err, pending, onEdit, onPas
     <DataTable label="用户与权限组" loading={loading} error={err} hasData={users.length > 0} empty={users.length === 0} emptyText="还没有用户">
       <Table>
         <Table.ScrollContainer>
-          <Table.Content aria-label="用户与权限组">
+          <Table.Content
+            aria-label="用户与权限组"
+            className="min-w-[700px] text-[13px] [&_td]:px-2 [&_th]:px-2"
+          >
             <Table.Header>
-              <Table.Column isRowHeader>用户名</Table.Column>
-              <Table.Column>分组</Table.Column>
-              <Table.Column className="text-right">密钥数量</Table.Column>
-              <Table.Column className="text-right">总 token 用量</Table.Column>
-              <Table.Column className="text-right">操作</Table.Column>
+              <Table.Column isRowHeader className="whitespace-nowrap">用户名</Table.Column>
+              <Table.Column className="whitespace-nowrap">分组</Table.Column>
+              <Table.Column className="text-right whitespace-nowrap">密钥数量</Table.Column>
+              {showUsage ? <Table.Column className="text-right whitespace-nowrap">总 token 用量</Table.Column> : null}
+              <Table.Column className="text-right whitespace-nowrap">操作</Table.Column>
             </Table.Header>
             <Table.Body>
               {users.map((u) => (
                 <Table.Row key={u.id}>
                   <Table.Cell>
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 whitespace-nowrap">
                       <span className="font-medium font-mono">{u.username}</span>
                       <StatusChip tone={u.role === 'admin' ? 'ok' : 'dim'}>
                         {u.role === 'admin' ? '管理员' : '普通用户'}
@@ -61,7 +68,7 @@ export function UsersTable({ users, groups, loading, err, pending, onEdit, onPas
                       {!u.has_password ? <StatusChip tone="dim">未设密码</StatusChip> : null}
                     </div>
                   </Table.Cell>
-                  <Table.Cell>
+                  <Table.Cell className="whitespace-nowrap">
                     {u.group_id ? groupName(u.group_id) : '未分组'}
                     {isUnknownGroup(u.group_id) ? (
                       <span className="ml-1.5">
@@ -70,12 +77,14 @@ export function UsersTable({ users, groups, loading, err, pending, onEdit, onPas
                     ) : null}
                   </Table.Cell>
                   <Table.Cell className="text-right tabular-nums">{u.key_count}</Table.Cell>
-                  <Table.Cell className="text-right tabular-nums">
-                    {fmtTokens(u.used_tokens)}
-                    {u.quota_tokens > 0 ? <span className="text-muted"> / {fmtTokens(u.quota_tokens)}</span> : null}
-                  </Table.Cell>
-                  <Table.Cell>
-                    <div className="flex flex-wrap items-center justify-end gap-1">
+                  {showUsage ? (
+                    <Table.Cell className="text-right whitespace-nowrap tabular-nums">
+                      {fmtTokens(u.used_tokens)}
+                      {u.quota_tokens > 0 ? <span className="text-muted"> / {fmtTokens(u.quota_tokens)}</span> : null}
+                    </Table.Cell>
+                  ) : null}
+                  <Table.Cell className="whitespace-nowrap">
+                    <div className="flex flex-nowrap items-center justify-end gap-1 whitespace-nowrap">
                       <Button variant="ghost" size="sm" isDisabled={isPending(u.id)} onPress={() => onEdit(u)}>
                         编辑
                       </Button>
@@ -136,38 +145,41 @@ export interface GroupsTableProps {
 export function GroupsTable({ groups, loading, err, deleting, onModels, onEditGroup, onDeleteGroup }: GroupsTableProps) {
   return (
     <>
-      <div className="text-muted mb-3.5 text-[12.5px] leading-relaxed">
-        未分组、或所在组未配白名单 → <strong className="text-foreground">不限制</strong>模型可见范围。
-        白名单与账号自己的密钥白名单<b>取交集</b>，密钥那一层只会更紧。
-      </div>
       <DataTable
         label="用户与权限组"
         loading={loading}
         error={err}
         hasData={groups.length > 0}
         empty={groups.length === 0}
-        emptyText="还没有分组 —— 当前所有密钥都能看到全部模型"
+        emptyText="还没有分组"
       >
         <Table>
           <Table.ScrollContainer>
-            <Table.Content aria-label="用户分组">
-              <Table.Header>
-                <Table.Column isRowHeader>分组</Table.Column>
-                <Table.Column>说明</Table.Column>
-                <Table.Column>模型白名单</Table.Column>
-                <Table.Column className="text-right">操作</Table.Column>
-              </Table.Header>
+              <Table.Content
+                aria-label="用户分组"
+                className="min-w-[700px] text-[13px] [&_td]:px-2 [&_th]:px-2"
+              >
+                <Table.Header>
+                  <Table.Column isRowHeader className="whitespace-nowrap">分组</Table.Column>
+                  <Table.Column className="whitespace-nowrap">说明</Table.Column>
+                  <Table.Column className="whitespace-nowrap">模型白名单</Table.Column>
+                  <Table.Column className="text-right whitespace-nowrap">操作</Table.Column>
+                </Table.Header>
               <Table.Body>
                 {groups.map((g) => (
                   <Table.Row key={g.id}>
                     <Table.Cell>
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 whitespace-nowrap">
                         <span className="font-medium">{g.name}</span>
                         {/* 账号与密钥分开显示：两者都会阻止删除，但处置办法不同
                             （前者迁组、后者解除分组覆盖），合成一个数字就没法
                             告诉管理员该去哪改。 */}
                         <StatusChip tone="dim">{g.member_count} 个账号</StatusChip>
-                        <StatusChip tone="dim">{g.key_count} 把密钥</StatusChip>
+                        {/* 这个数是「直接设了分组覆盖的密钥」，不是组内用户的
+                            全部密钥：写成「0 把密钥」会让管理员以为成员没有密钥。 */}
+                        <StatusChip tone="dim" title="直接指定该分组的模型范围覆盖的密钥数量">
+                          {g.key_count} 把覆盖密钥
+                        </StatusChip>
                         {g.models.length === 0 ? (
                           <StatusChip tone="info">未限制模型</StatusChip>
                         ) : (
@@ -176,13 +188,15 @@ export function GroupsTable({ groups, loading, err, deleting, onModels, onEditGr
                       </div>
                     </Table.Cell>
                     <Table.Cell className="text-muted">{g.description || '—'}</Table.Cell>
-                    <Table.Cell>
+                    <Table.Cell className="whitespace-nowrap">
                       <span className="font-mono text-[12.5px]">
-                        {g.models.length === 0 ? '（未配置白名单 = 不限制）' : g.models.join('、')}
+                        {/* 空白的含义已经由「未限制模型」标签表达，这里不再
+                            重复一句更长的同义话。 */}
+                        {g.models.length === 0 ? '—' : g.models.join('、')}
                       </span>
                     </Table.Cell>
-                    <Table.Cell>
-                      <div className="flex flex-wrap items-center justify-end gap-1">
+                    <Table.Cell className="whitespace-nowrap">
+                      <div className="flex flex-nowrap items-center justify-end gap-1 whitespace-nowrap">
                         <Button variant="ghost" size="sm" onPress={() => onModels(g)}>
                           配置模型
                         </Button>

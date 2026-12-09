@@ -40,23 +40,24 @@ func asScopedGet(path, userID string) *http.Request {
 
 // /v1/models 带容量元数据；/v1/models/{model} 单模型详情。
 func TestModels_Metadata(t *testing.T) {
-	ri := routing.NewRouteIndex()
-	ri.AddProvider(&routing.ProviderRef{ID: "p1", Slug: "prov", Protocol: "chat", Enabled: true})
-	ri.AddUpstreamModel(&routing.UpstreamModel{
-		ID: "m1", ProviderID: "p1", ModelID: "gpt-x", ContextWindow: 128000, MaxOutputTokens: 16384,
-	})
-	ri.AddRoute(&routing.Route{ID: "r1", PublicName: "flash", ProviderID: "p1", UpstreamModelID: "m1", Enabled: true})
+	graph := routing.Graph{
+		Providers: []routing.ProviderRef{{ID: "p1", Slug: "prov", Protocol: "chat", Enabled: true}},
+		Models: []routing.UpstreamModel{{
+			ID: "m1", ProviderID: "p1", ModelID: "gpt-x", ContextWindow: 128000, MaxOutputTokens: 16384,
+		}},
+		Routes: []routing.Route{{ID: "r1", PublicName: "flash", ProviderID: "p1", UpstreamModelID: "m1", Enabled: true}},
+	}
 	// /v1/models 的可见性经 auth.Authenticate 判定，而它会查快照里的归属
 	// 用户（查不到 → 401/空列表）。这个测试的快照必须带 UsersByID。
 	snapshot.Init(&snapshot.Snapshot{
-		Routes:     ri,
+		Routes:     routing.Compile(graph),
 		Providers:  map[string]*snapshot.ProviderSnapshot{},
 		KeysByHash: snapshotKeysForTest(),
 		UsersByID:  snapshotUsersForTest(),
 		Runtime:    snapshot.RuntimeDefaults{DefaultContextWindow: 8192, DefaultMaxOutputTokens: 4096},
 	})
 	defer snapshot.Init(&snapshot.Snapshot{
-		Routes:     routing.NewRouteIndex(),
+		Routes:     &routing.RouteIndex{},
 		Providers:  map[string]*snapshot.ProviderSnapshot{},
 		KeysByHash: map[string]*snapshot.KeySnapshot{},
 		UsersByID:  map[string]*snapshot.UserSnapshot{},
@@ -91,12 +92,10 @@ func TestModels_Metadata(t *testing.T) {
 	}
 
 	// 无容量且无默认 → 不编造字段。
-	ri2 := routing.NewRouteIndex()
-	ri2.AddProvider(&routing.ProviderRef{ID: "p1", Slug: "prov", Protocol: "chat", Enabled: true})
-	ri2.AddUpstreamModel(&routing.UpstreamModel{ID: "m1", ProviderID: "p1", ModelID: "gpt-x"})
-	ri2.AddRoute(&routing.Route{ID: "r1", PublicName: "flash", ProviderID: "p1", UpstreamModelID: "m1", Enabled: true})
+	graph.Models[0].ContextWindow = 0
+	graph.Models[0].MaxOutputTokens = 0
 	snapshot.Init(&snapshot.Snapshot{
-		Routes: ri2, Providers: map[string]*snapshot.ProviderSnapshot{},
+		Routes: routing.Compile(graph), Providers: map[string]*snapshot.ProviderSnapshot{},
 		KeysByHash: snapshotKeysForTest(), UsersByID: snapshotUsersForTest(),
 	})
 	rec3 := httptest.NewRecorder()

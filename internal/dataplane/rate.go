@@ -4,10 +4,27 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 
 	"github.com/cn-maul/rosetta-gateway/internal/ratelimit"
 	"github.com/cn-maul/rosetta-gateway/internal/store"
 )
+
+// quotaOpTimeout 是收尾写库的上限。
+//
+// 这些写入发生在请求已经（或即将）结束时，过去用 context.Background()
+// 意味着 SQLite 写锁一旦卡住，handler goroutine 会无限期挂在收尾上：
+// 连接、goroutine、已鉴权的上下文全都释放不掉。给一个明确上限后，
+// 失败走既有的日志 + 租约重试路径（reservation_recovery 会在下一轮回收），
+// 而不是把整个进程的请求槽位慢慢耗光。
+const quotaOpTimeout = 5 * time.Second
+
+// withQuotaTimeout 为一次收尾写库套上统一上限。
+func withQuotaTimeout(fn func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), quotaOpTimeout)
+	defer cancel()
+	return fn(ctx)
+}
 
 // RateCommit 把一次请求的两种预占（TPM 窗口 + 终身配额）在请求终结时收尾。
 // nil 接收者安全：TPM 未启用（额度 0）时调用方可以放一个 nil ——
@@ -74,7 +91,9 @@ func (rc *RateCommit) settleDaily(actual int64) {
 	if rc.store == nil {
 		return
 	}
-	if err := rc.store.SettleDailyQuota(context.Background(), rc.keyID, d, actual); err != nil {
+	if err := withQuotaTimeout(func(ctx context.Context) error {
+		return rc.store.SettleDailyQuota(ctx, rc.keyID, d, actual)
+	}); err != nil {
 		if rc.logger != nil {
 			rc.logger.Warn("settle daily quota failed",
 				"key_id", rc.keyID, "actual_tokens", actual, "error", err)
@@ -94,8 +113,20 @@ func (rc *RateCommit) ReleaseQuota() {
 	if rc == nil || rc.store == nil {
 		return
 	}
+	// 没有任何终身配额预占时直接返回。
+	//
+	// requestID 在**配了 TPM/每日额度**时也会被设置（见 handle 的
+	// NewRateCommit 之后 SetRequestID），而租约只在 quotaReserved>0 时
+	// 才写（syncLease）。若不先判这一下，只配 TPM 的部署会为每个请求
+	// 开一个必然 0 行的写事务（BEGIN + SELECT + 回滚），写池单连接上
+	// 这是纯排队成本。
+	if rc.quotaReserved == 0 && rc.userQuotaReserved == 0 {
+		return
+	}
 	if rc.requestID != "" {
-		if err := rc.store.ReleaseOwnedQuotaReservations(context.Background(), rc.requestID); err != nil {
+		if err := withQuotaTimeout(func(ctx context.Context) error {
+			return rc.store.ReleaseOwnedQuotaReservations(ctx, rc.requestID)
+		}); err != nil {
 			if errors.Is(err, store.ErrNoOwnedQuotaReservations) {
 				rc.releaseWithoutLease()
 				return
@@ -114,7 +145,9 @@ func (rc *RateCommit) ReleaseQuota() {
 	// 重构引入第二次调用）时第二次是空操作，不会把别的请求刚立起来的预占退掉。
 	if rc.quotaReserved > 0 {
 		reserved := rc.quotaReserved
-		if err := rc.store.ReleaseQuota(context.Background(), rc.keyID, reserved); err != nil {
+		if err := withQuotaTimeout(func(ctx context.Context) error {
+			return rc.store.ReleaseQuota(ctx, rc.keyID, reserved)
+		}); err != nil {
 			if rc.logger != nil {
 				rc.logger.Warn("release quota reservation failed",
 					"key_id", rc.keyID, "reserved", reserved, "error", err)
@@ -125,7 +158,9 @@ func (rc *RateCommit) ReleaseQuota() {
 	}
 	if rc.userQuotaReserved > 0 {
 		reserved := rc.userQuotaReserved
-		if err := rc.store.ReleaseUserQuota(context.Background(), rc.userID, reserved); err != nil {
+		if err := withQuotaTimeout(func(ctx context.Context) error {
+			return rc.store.ReleaseUserQuota(ctx, rc.userID, reserved)
+		}); err != nil {
 			if rc.logger != nil {
 				rc.logger.Warn("release user quota reservation failed",
 					"user_id", rc.userID, "reserved", reserved, "error", err)
@@ -142,7 +177,9 @@ func (rc *RateCommit) ReleaseQuota() {
 func (rc *RateCommit) releaseWithoutLease() {
 	if rc.quotaReserved > 0 {
 		reserved := rc.quotaReserved
-		if err := rc.store.ReleaseQuota(context.Background(), rc.keyID, reserved); err != nil {
+		if err := withQuotaTimeout(func(ctx context.Context) error {
+			return rc.store.ReleaseQuota(ctx, rc.keyID, reserved)
+		}); err != nil {
 			if rc.logger != nil {
 				rc.logger.Warn("fallback quota release failed; retaining reservation",
 					"key_id", rc.keyID, "reserved", reserved, "error", err)
@@ -153,7 +190,9 @@ func (rc *RateCommit) releaseWithoutLease() {
 	}
 	if rc.userQuotaReserved > 0 {
 		reserved := rc.userQuotaReserved
-		if err := rc.store.ReleaseUserQuota(context.Background(), rc.userID, reserved); err != nil {
+		if err := withQuotaTimeout(func(ctx context.Context) error {
+			return rc.store.ReleaseUserQuota(ctx, rc.userID, reserved)
+		}); err != nil {
 			if rc.logger != nil {
 				rc.logger.Warn("fallback user quota release failed; retaining reservation",
 					"user_id", rc.userID, "reserved", reserved, "error", err)
@@ -237,7 +276,9 @@ func (rc *RateCommit) ReleaseDaily() {
 	if rc.store == nil {
 		return
 	}
-	if err := rc.store.ReleaseDailyQuota(context.Background(), rc.keyID, d); err != nil {
+	if err := withQuotaTimeout(func(ctx context.Context) error {
+		return rc.store.ReleaseDailyQuota(ctx, rc.keyID, d)
+	}); err != nil {
 		if rc.logger != nil {
 			rc.logger.Warn("release daily quota failed",
 				"key_id", rc.keyID, "error", err)
@@ -249,8 +290,10 @@ func (rc *RateCommit) syncLease() {
 	if rc == nil || rc.store == nil || rc.requestID == "" {
 		return
 	}
-	if err := rc.store.RecordQuotaReservationLease(context.Background(),
-		rc.requestID, rc.keyID, rc.userID, rc.quotaReserved, rc.userQuotaReserved); err != nil {
+	if err := withQuotaTimeout(func(ctx context.Context) error {
+		return rc.store.RecordQuotaReservationLease(ctx,
+			rc.requestID, rc.keyID, rc.userID, rc.quotaReserved, rc.userQuotaReserved)
+	}); err != nil {
 		if rc.logger != nil {
 			rc.logger.Warn("record quota reservation lease failed",
 				"request_id", rc.requestID, "error", err)

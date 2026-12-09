@@ -28,7 +28,6 @@ import (
 	"testing"
 
 	"github.com/cn-maul/rosetta-gateway/internal/effort"
-	"github.com/cn-maul/rosetta-gateway/internal/snapshot"
 	"github.com/cn-maul/rosetta-gateway/internal/store"
 )
 
@@ -99,12 +98,7 @@ func TestE2E_EffortRecordedFromClientRequest(t *testing.T) {
 // 若 diagnostics 拿的是夹取前的请求，这里会读到 xhigh。
 func TestE2E_EffortClampedByModelCapability(t *testing.T) {
 	up := newFakeUpstream(t, replyOK("pong"))
-	h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL()}}, false)
-
-	// buildHarness 造的模型没有 effort_levels 配置（= 不夹取），这里把快照里
-	// 那个模型的支持集改成 [low, medium]。改快照而不是库：数据面热路径只读
-	// 快照（见 internal/routing/routing.go 的 UpstreamModel.EffortLevels 注释）。
-	bindEffortLevels(t, "good", "good-model", []string{"low", "medium"})
+	h, db := buildHarness(t, []harnessChain{{slug: "good", url: up.URL(), efforts: []effort.Level{effort.Low, effort.Medium}}}, false)
 
 	rec := e2ePost(h, "/v1/chat/completions", testAccessKey,
 		`{"model":"flash","messages":[{"role":"user","content":"hi"}],`+
@@ -132,22 +126,6 @@ func effortOf(t *testing.T, db *store.Store, id string) string {
 		t.Fatalf("读 effort 失败: %v", err)
 	}
 	return v
-}
-
-// bindEffortLevels 改写当前快照里某个上游模型声明的思考挡位支持集。
-//
-// 直接改快照对象而不是库：数据面热路径只读快照，重建流程本身已有单测覆盖
-// （internal/snapshot）。这里要验证的是「夹取后落库」这一段，不是重建。
-func bindEffortLevels(t *testing.T, providerID, modelID string, levels []string) {
-	t.Helper()
-	m := snapshot.Get().Routes.FindUpstreamModelByModelID(providerID, modelID)
-	if m == nil {
-		t.Fatalf("快照里找不到上游模型 %s/%s —— harness 没装好", providerID, modelID)
-	}
-	m.EffortLevels = nil
-	for _, l := range levels {
-		m.EffortLevels = append(m.EffortLevels, effort.Level(l))
-	}
 }
 
 // pickReply 按流式与否选假上游的响应构造器。

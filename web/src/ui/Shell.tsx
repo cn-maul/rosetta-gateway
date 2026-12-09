@@ -1,268 +1,239 @@
 import { Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { NavLink, Outlet, useLocation, useMatches, useNavigate } from 'react-router-dom'
+import { Link, NavLink, Outlet, useLocation, useMatches, useNavigate } from 'react-router-dom'
 import { Avatar, Button, Dropdown, Label, toast } from '@heroui/react'
-import { ChevronLeft, LogOut, Menu, Moon, PanelLeft, Sun, UserRound } from 'lucide-react'
-import { ApiFail, isAdmin, logout, session } from '../api'
-import { useTheme } from './theme'
+import { Check, ChevronDown, Globe, LogOut, Menu, Moon, Palette, Settings, Sun, UserRound } from 'lucide-react'
+import { ApiFail, logout, session } from '../api'
+import type { RouteHandle } from '../router'
+import { usePalette, useTheme } from './theme'
 import { BrandMark } from './BrandMark'
 import { loadBranding, useBranding } from './branding'
-import { ADMIN_NAV, USER_NAV, type NavGroup } from './nav'
+import { ADMIN_NAV, USER_NAV } from './nav'
 import { PageFallback } from './PageFallback'
+import { prefetchRoute } from '../pageLoaders'
 
-const COLLAPSE_KEY = 'rosetta_gw_sidebar_collapsed'
+const PALETTE_SWATCHES = {
+  hero: ['#f4f4f5', '#006fee', '#18181b'],
+  mist: ['#094067', '#3da9fc', '#d83452'],
+  sand: ['#004643', '#f9bc60', '#c53a3a'],
+} as const
 
-function readCollapsed(): boolean {
-  try {
-    return localStorage.getItem(COLLAPSE_KEY) === '1'
-  } catch {
-    /* 隐私模式下读不了 localStorage，按默认展开 */
-  }
-  return false
-}
-
-function persistCollapsed(v: boolean) {
-  try {
-    localStorage.setItem(COLLAPSE_KEY, v ? '1' : '0')
-  } catch {
-    /* 忽略 */
-  }
-}
-
-function useNarrow() {
-  const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 900px)').matches)
-  useEffect(() => {
-    const mq = window.matchMedia('(max-width: 900px)')
-    const onChange = (e: MediaQueryListEvent) => setNarrow(e.matches)
-    mq.addEventListener('change', onChange)
-    return () => mq.removeEventListener('change', onChange)
-  }, [])
-  return narrow
-}
-
-/** 侧栏高亮用的路径：/users?tab=keys 实际停在密钥页签，该高亮「API 密钥」。 */
-function activeNavTo(pathname: string, search: string): string {
-  if (pathname === '/users' && new URLSearchParams(search).get('tab') === 'keys') return '/keys'
-  return pathname
-}
-
-function locationLabel(pathname: string, admin: boolean, nav: NavGroup[]): string {
-  if (pathname === '/account') return '账号 / 安全设置'
-  for (const group of nav) {
-    const hit = group.items.find(
-      (i) => i.to === pathname || (i.to !== '/' && pathname.startsWith(i.to + '/')),
-    )
-    if (hit) return (admin ? '管理控制台' : '个人工作台') + ' / ' + group.label
-  }
-  return admin ? '管理控制台' : '个人工作台'
+const compactLayout = window.matchMedia('(width < 56rem)')
+const canPopover = Object.hasOwn(HTMLElement.prototype, 'popover')
+const subscribeLayout = (change: () => void) => {
+  compactLayout.addEventListener('change', change)
+  return () => compactLayout.removeEventListener('change', change)
 }
 
 export function Shell() {
   const me = useSyncExternalStore(session.subscribe, () => session.get().me)
+  const compact = useSyncExternalStore(subscribeLayout, () => compactLayout.matches)
+  const admin = me?.is_admin ?? false
   const navigate = useNavigate()
-  const location = useLocation()
+  const { pathname } = useLocation()
   const { dark, toggle } = useTheme()
-  const branding = useBranding()
+  const { palette, setPalette } = usePalette()
+  const { name } = useBranding()
+  const matches = useMatches()
+  const page = matches.at(-1)?.handle as RouteHandle | undefined
+  const navRef = useRef<HTMLElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const contentRef = useRef<HTMLElement>(null)
+  const previousPath = useRef(pathname)
+  const [open, setOpen] = useState(false)
 
-  // 侧栏品牌与登录页共用同一份站点设置；已登录说明后端在跑，这里补一次
-  // 拉取（登录页那次可能因为点了「直接输地址」而没发生）。
   useEffect(() => {
     void loadBranding()
   }, [])
 
-  // ≤900px 视口用抽屉导航：默认收起为图标栏，点顶部菜单键铺开完整导航；
-  // 点任意链接或遮罩即关闭。用户自己的宽屏折叠偏好不写回存储。
-  const [collapsed, setCollapsed] = useState(readCollapsed)
-  const [narrowOpen, setNarrowOpen] = useState(false)
-  const narrow = useNarrow()
-  const railCollapsed = narrow ? !narrowOpen : collapsed
-  const toggleCollapse = () =>
-    setCollapsed((prev) => {
-      persistCollapsed(!prev)
-      return !prev
-    })
-
-  const admin = isAdmin()
-  const nav = admin ? ADMIN_NAV : USER_NAV
-  const activeTo = activeNavTo(location.pathname, location.search)
-
-  const contentRef = useRef<HTMLElement | null>(null)
   useEffect(() => {
+    if (!compact) setOpen(false)
+  }, [compact])
+
+  function closeNavigation() {
+    if (navRef.current?.hasAttribute('popover')) navRef.current.hidePopover()
+    setOpen(false)
+  }
+
+  useEffect(() => {
+    if (previousPath.current === pathname) return
+    previousPath.current = pathname
+    closeNavigation()
     contentRef.current?.scrollTo({ top: 0 })
-    setNarrowOpen(false)
-  }, [location.pathname])
+    contentRef.current?.focus({ preventScroll: true })
+  }, [pathname])
 
   const doLogout = async () => {
     try {
       await logout()
-    } catch (e) {
-      // 服务端吊销失败时本地会话必须保留：否则界面看起来已退出，而复制出去的
-      // Bearer token 在自然过期前仍可用（审计 A7-03）。跳转由 401 watcher 统一负责。
-      toast.danger(e instanceof ApiFail ? e.message : '登出失败，请重试')
+    } catch (error) {
+      toast.danger(error instanceof ApiFail ? error.message : '登出失败，请重试')
       return
     }
-    void navigate({ pathname: '/login' })
+    void navigate('/login')
   }
 
   return (
-    <div className="flex h-dvh bg-background text-foreground">
-      {narrow && narrowOpen ? (
+    <div className="workspace">
+      <Button className="workspace-skip" onPress={() => contentRef.current?.focus()}>
+        跳至主要内容
+      </Button>
+      <Link to="/" className="workspace-brand" aria-label={`${name} · 总览`} onClick={closeNavigation}>
+        <BrandMark size={36} />
+        <span className="block min-w-0 truncate text-sm font-semibold">{name}</span>
+      </Link>
+
+      <header className="workspace-bar">
         <Button
-          aria-label="关闭导航"
-          className="bg-overlay/30 fixed inset-0 z-30 h-auto w-full rounded-none"
-          onPress={() => setNarrowOpen(false)}
-        />
-      ) : null}
-      <aside
-        className={
-          'flex shrink-0 flex-col border-separator border-r bg-surface transition-[width] ' +
-          (narrow
-            ? 'fixed inset-y-0 left-0 z-40 bg-background shadow-xl ' +
-              (narrowOpen ? 'w-[232px]' : 'w-14')
-            : '') +
-          ' ' +
-          (railCollapsed ? 'w-14' : 'w-[232px]')
-        }
-      >
-        <div className="flex items-center gap-2.5 px-3 py-2.5">
-          <BrandMark size={36} />
-          {!railCollapsed && (
-            <div className="min-w-0">
-              <div className="truncate text-sm font-semibold">{branding.name}</div>
-            </div>
-          )}
-        </div>
-
-        <nav aria-label="网关导航" className="min-h-0 flex-1 overflow-y-auto px-2">
-          {nav.map((group) => (
-            <div key={group.label} className="mb-1">
-              <div className="border-separator my-2 border-t">
-                {!railCollapsed && (
-                  <div className="text-muted px-2 pt-1.5 text-[10.5px] tracking-wider">{group.label}</div>
-                )}
-              </div>
-              {group.items.map((item) => {
-                const active =
-                  item.to === activeTo || (item.to !== '/' && activeTo.startsWith(item.to + '/'))
-                return (
-                  <NavLink
-                    key={item.to}
-                    to={item.to}
-                    title={railCollapsed ? item.label : undefined}
-                    aria-label={item.label}
-                    aria-current={active ? 'page' : undefined}
-                    className={
-                      'mb-0.5 flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm ' +
-                      (railCollapsed ? 'justify-center' : '') +
-                      (active
-                        ? ' bg-accent-soft text-accent-soft-foreground font-semibold shadow-[inset_3px_0_0_var(--accent)]'
-                        : ' text-muted hover:bg-surface-secondary/60 hover:text-foreground')
-                    }
-                  >
-                    <item.icon size={18} strokeWidth={1.75} aria-hidden />
-                    {!railCollapsed && <span>{item.label}</span>}
-                  </NavLink>
-                )
-              })}
-            </div>
-          ))}
-        </nav>
-
-        <div className="border-separator border-t px-2 py-3">
-          <div className={'flex items-center gap-1 px-2.5 ' + (railCollapsed ? 'flex-col' : 'justify-between')}>
-            <span className={railCollapsed ? 'hidden' : 'text-muted text-[10.5px]'}>
-              v{__APP_VERSION__} · rosetta {__ROSETTA_VERSION__}
-            </span>
-            <Button
-              isIconOnly
-              size="sm"
-              variant="ghost"
-              aria-label={narrow ? '关闭导航' : railCollapsed ? '展开侧边栏' : '收起侧边栏'}
-              onPress={() => (narrow ? setNarrowOpen(false) : toggleCollapse())}
-            >
-              {narrow ? <ChevronLeft size={16} aria-hidden /> : <PanelLeft size={16} aria-hidden />}
-            </Button>
-          </div>
-        </div>
-      </aside>
-
-      <div className={'flex min-w-0 flex-1 flex-col' + (narrow ? ' pl-14' : '')}>
-        <header
-          className="border-separator z-20 flex h-12 shrink-0 items-center gap-3 border-b px-4"
+          ref={triggerRef}
+          className="workspace-menu-trigger"
+          isIconOnly
+          variant="ghost"
+          aria-label="导航菜单"
+          aria-controls="workspace-navigation"
+          aria-expanded={compact && open}
+          onPress={() => {
+            if (canPopover) navRef.current?.togglePopover({ source: triggerRef.current ?? undefined })
+            else setOpen((visible) => !visible)
+          }}
         >
-          {narrow ? (
-            <Button
-              isIconOnly
-              size="sm"
-              variant="ghost"
-              aria-label="打开导航"
-              onPress={() => setNarrowOpen(true)}
-            >
-              <Menu size={18} aria-hidden />
-            </Button>
+          <Menu size={19} aria-hidden />
+        </Button>
+        <span className="workspace-location">{page?.title}</span>
+        <div className="ms-auto flex shrink-0 items-center gap-1">
+          <Dropdown>
+            <Dropdown.Trigger aria-label="切换配色" className="workspace-bar-action grid size-9 place-items-center rounded-lg">
+              <Palette size={17} aria-hidden />
+            </Dropdown.Trigger>
+            <Dropdown.Popover>
+              <Dropdown.Menu
+                aria-label="配色"
+                selectionMode="single"
+                disallowEmptySelection
+                selectedKeys={[palette]}
+                onSelectionChange={(keys) => {
+                  if (keys !== 'all') {
+                    setPalette(keys.has('sand') ? 'sand' : keys.has('mist') ? 'mist' : 'hero')
+                  }
+                }}
+              >
+                <Dropdown.Item id="hero" textValue="HeroUI 原生">
+                  <span className="flex items-center gap-1" aria-hidden="true">
+                    {PALETTE_SWATCHES.hero.map((color) => (
+                      <span key={color} className="size-2.5 rounded-full" style={{ background: color }} />
+                    ))}
+                  </span>
+                  <Label>HeroUI 原生</Label>
+                  {palette === 'hero' ? <Check size={14} aria-hidden /> : null}
+                </Dropdown.Item>
+                <Dropdown.Item id="mist" textValue="海盐蓝">
+                  <span className="flex items-center gap-1" aria-hidden="true">
+                    {PALETTE_SWATCHES.mist.map((color) => (
+                      <span key={color} className="size-2.5 rounded-full" style={{ background: color }} />
+                    ))}
+                  </span>
+                  <Label>海盐蓝</Label>
+                  {palette === 'mist' ? <Check size={14} aria-hidden /> : null}
+                </Dropdown.Item>
+                <Dropdown.Item id="sand" textValue="深青金">
+                  <span className="flex items-center gap-1" aria-hidden="true">
+                    {PALETTE_SWATCHES.sand.map((color) => (
+                      <span key={color} className="size-2.5 rounded-full" style={{ background: color }} />
+                    ))}
+                  </span>
+                  <Label>深青金</Label>
+                  {palette === 'sand' ? <Check size={14} aria-hidden /> : null}
+                </Dropdown.Item>
+              </Dropdown.Menu>
+            </Dropdown.Popover>
+          </Dropdown>
+          <Button isIconOnly variant="ghost" aria-label={dark ? '切换到亮色模式' : '切换到暗色模式'} onPress={toggle}>
+            {dark ? <Sun size={17} aria-hidden /> : <Moon size={17} aria-hidden />}
+          </Button>
+          {me ? (
+            <Dropdown>
+              <Dropdown.Trigger className="workspace-bar-action workspace-user flex min-h-9 items-center gap-2 rounded-lg px-2" aria-label={`${me.username} · 账号菜单`}>
+                <Avatar size="sm"><Avatar.Fallback>{me.username.slice(0, 1)}</Avatar.Fallback></Avatar>
+                <span className="hidden max-w-32 truncate text-sm sm:inline">{me.username}</span>
+                <ChevronDown size={14} aria-hidden />
+              </Dropdown.Trigger>
+              <Dropdown.Popover>
+                <Dropdown.Menu
+                  aria-label="账号与设置"
+                  onAction={(key) => {
+                    if (key === 'logout') void doLogout()
+                  }}
+                >
+                  <Dropdown.Item id="account" href="#/account" textValue="账号设置">
+                    <UserRound size={16} aria-hidden /><Label>账号设置</Label>
+                  </Dropdown.Item>
+                  {admin ? (
+                    <Dropdown.Item id="settings" href="#/settings" textValue="网关设置">
+                      <Settings size={16} aria-hidden /><Label>网关设置</Label>
+                    </Dropdown.Item>
+                  ) : null}
+                  {admin ? (
+                    <Dropdown.Item id="networks" href="#/networks" textValue="出站代理">
+                      <Globe size={16} aria-hidden /><Label>出站代理</Label>
+                    </Dropdown.Item>
+                  ) : null}
+                  <Dropdown.Item id="logout" textValue="退出登录">
+                    <LogOut size={16} aria-hidden /><Label>退出登录</Label>
+                  </Dropdown.Item>
+                </Dropdown.Menu>
+              </Dropdown.Popover>
+            </Dropdown>
           ) : null}
-          <span className="text-muted truncate text-[12.5px]">
-            {locationLabel(location.pathname, admin, nav)}
-          </span>
-          <div className="ms-auto flex items-center gap-1">
-            {me && (
-              <Dropdown>
-                <Dropdown.Trigger>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    aria-label={`${me.username}（${me.role === 'admin' ? '管理员' : '普通用户'}）`}
-                  >
-                    <Avatar size="sm">
-                      <Avatar.Fallback>{me.username.slice(0, 1)}</Avatar.Fallback>
-                    </Avatar>
-                    <span className="text-[12.5px]">{me.username}</span>
-                  </Button>
-                </Dropdown.Trigger>
-                <Dropdown.Popover>
-                  <Dropdown.Menu
-                    onAction={(key) => {
-                      if (key === 'account') void navigate({ pathname: '/account' })
-                      else if (key === 'logout') void doLogout()
-                    }}
-                  >
-                    <Dropdown.Item id="who" textValue={me.username}>
-                      <Label>
-                        {me.username}（{me.role === 'admin' ? '管理员' : '普通用户'}）
-                      </Label>
-                    </Dropdown.Item>
-                    <Dropdown.Item id="account" textValue="账号设置">
-                      <UserRound size={14} aria-hidden />
-                      <Label>账号设置</Label>
-                    </Dropdown.Item>
-                    <Dropdown.Item id="logout" textValue="退出登录">
-                      <LogOut size={14} aria-hidden />
-                      <Label>退出登录</Label>
-                    </Dropdown.Item>
-                  </Dropdown.Menu>
-                </Dropdown.Popover>
-              </Dropdown>
-            )}
-            <Button
-              isIconOnly
-              size="sm"
-              variant="ghost"
-              aria-label={dark ? '切换到亮色模式' : '切换到暗色模式'}
-              onPress={toggle}
-            >
-              {dark ? <Sun size={16} aria-hidden /> : <Moon size={16} aria-hidden />}
-            </Button>
-          </div>
-        </header>
+        </div>
+      </header>
 
-        <main ref={contentRef} className="min-h-0 flex-1 overflow-y-auto">
-          <div className={useMatches().some((m) => (m.handle as { wide?: boolean } | null)?.wide) ? 'p-gutter' : 'mx-auto max-w-app p-gutter'}>
-            {/* 路由级懒加载：页面 chunk 到齐前先铺骨架，内容区不会空白 */}
-            <Suspense fallback={<PageFallback />}>
-              <Outlet />
-            </Suspense>
+      <nav
+        id="workspace-navigation"
+        ref={navRef}
+        aria-label="网关导航"
+        className="workspace-nav"
+        popover={compact && canPopover ? 'auto' : undefined}
+        hidden={compact && !canPopover && !open}
+        onToggle={(event) => setOpen(event.newState === 'open')}
+        onKeyDown={(event) => {
+          if (compact && !canPopover && event.key === 'Escape') {
+            closeNavigation()
+            triggerRef.current?.focus()
+          }
+        }}
+      >
+        {(admin ? ADMIN_NAV : USER_NAV).map((group) => (
+          <div className="workspace-nav-group" key={group.label}>
+            <p>{group.label}</p>
+            <ul>
+              {group.items.map(({ to, label, icon: Icon }) => (
+                <li key={to}>
+                  <NavLink
+                    to={to}
+                    end={to === '/'}
+                    onClick={closeNavigation}
+                    onMouseEnter={() => prefetchRoute(to)}
+                    onFocus={() => prefetchRoute(to)}
+                  >
+                    <Icon size={18} strokeWidth={1.75} aria-hidden />
+                    {label}
+                  </NavLink>
+                </li>
+              ))}
+            </ul>
           </div>
-        </main>
-      </div>
+        ))}
+        <div className="workspace-version">
+          v{__APP_VERSION__} · SDK {__ROSETTA_VERSION__}
+        </div>
+      </nav>
+
+      <main id="workspace-main" ref={contentRef} tabIndex={-1} className="workspace-main">
+        <div className={'mx-auto p-gutter ' + (page?.wide ? '' : 'max-w-app')}>
+          <Suspense fallback={<PageFallback />}>
+            <Outlet />
+          </Suspense>
+        </div>
+      </main>
     </div>
   )
 }

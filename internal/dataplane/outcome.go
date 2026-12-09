@@ -185,11 +185,13 @@ type Outcome struct {
 	// UsageStatus is the exact persisted usage status selected by the attempt.
 	// Keeping it on the outcome prevents the outer lane from re-deriving it from
 	// booleans and error text.
-	UsageStatus        string
-	CredentialCooldown time.Duration
-	StatusCode         int
-	Code               string
-	Message            string
+	UsageStatus             string
+	CredentialCooldown      time.Duration
+	ModelCooldown           time.Duration
+	PreviousResponseMissing bool
+	StatusCode              int
+	Code                    string
+	Message                 string
 	// Detail 是上游失败详情（脱敏 + 截断），落进 usage_records.error_detail
 	// 供调用历史排查。与 Message 不同：Message 是给客户端的固定文案，
 	// Detail 是给运维的完整原因。APIError 保留 message + raw；TransportError
@@ -396,6 +398,7 @@ func (o Outcome) WithRequestContext(ctx context.Context) Outcome {
 		o.Kind = OutcomeClientAborted
 		o.Eligible = false
 		o.CredentialCooldown = 0
+		o.ModelCooldown = 0
 		return o.normalize()
 	}
 	if o.Committed {
@@ -405,6 +408,7 @@ func (o Outcome) WithRequestContext(ctx context.Context) Outcome {
 		o.Kind = OutcomeGatewayTimeout
 		o.Eligible = false
 		o.CredentialCooldown = 0
+		o.ModelCooldown = 0
 		o.StatusCode = http.StatusGatewayTimeout
 		o.Code = "gateway_timeout"
 		o.Message = "gateway request budget exceeded"
@@ -449,14 +453,35 @@ func OutcomeFromErr(err error) Outcome {
 	}
 	eligible := outwire.FailoverEligible(err)
 	statusCode, code, message := outwire.MapUpstreamError(err)
+	var apiError *rosetta.APIError
+	var modelCooldown time.Duration
+	var previousResponseMissing bool
+	credentialCooldown := outwire.CredentialCooldown(err)
+	if errors.As(err, &apiError) {
+		switch {
+		case apiError.Code == "previous_response_not_found" || (apiError.StatusCode == http.StatusNotFound && apiError.Param == "previous_response_id"):
+			previousResponseMissing = true
+			eligible, credentialCooldown = false, 0
+		case apiError.Category == rosetta.CatContentRefused || apiError.Type == "request_blocked" || apiError.Type == "content_filter" || apiError.Code == "content_policy_violation":
+			eligible, credentialCooldown = false, 0
+		case apiError.Category == rosetta.CatModelUnavailable && apiError.AffectsModel != "":
+			modelCooldown, credentialCooldown = time.Minute, 0
+		case (apiError.StatusCode == http.StatusForbidden || apiError.StatusCode == http.StatusNotFound) && (apiError.Code == "model_not_found" || apiError.Code == "model_access_denied" || apiError.Code == "model_not_available" || apiError.Code == "model_decommissioned"):
+			modelCooldown, credentialCooldown = time.Minute, 0
+		case apiError.StatusCode == http.StatusTooManyRequests && apiError.Param == "model" && apiError.Code != "insufficient_quota" && apiError.Type != "insufficient_quota":
+			modelCooldown, credentialCooldown = credentialCooldown, 0
+		}
+	}
 	return Outcome{
-		Kind:               OutcomeUpstreamFailed,
-		Eligible:           eligible,
-		CredentialCooldown: outwire.CredentialCooldown(err),
-		StatusCode:         statusCode,
-		Code:               code,
-		Message:            message,
-		Detail:             outwire.UpstreamErrorDetail(err),
+		Kind:                    OutcomeUpstreamFailed,
+		Eligible:                eligible,
+		CredentialCooldown:      credentialCooldown,
+		ModelCooldown:           modelCooldown,
+		PreviousResponseMissing: previousResponseMissing,
+		StatusCode:              statusCode,
+		Code:                    code,
+		Message:                 message,
+		Detail:                  outwire.UpstreamErrorDetail(err),
 	}.normalize()
 }
 

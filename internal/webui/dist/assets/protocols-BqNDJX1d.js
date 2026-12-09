@@ -1,0 +1,1 @@
+var e={chat:`Chat`,response:`Response`,anthropic:`Anthropic`,auto:`Auto`},t={chat:`tone-primary`,response:`tone-secondary`,anthropic:`tone-highlight`};function n(t,n=`—`){return e[t]??(t||n)}export{n,t};

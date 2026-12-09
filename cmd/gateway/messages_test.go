@@ -144,17 +144,18 @@ func TestMessages_ModelNotFoundShape(t *testing.T) {
 
 // D9：/v1/models 按认证头分流；别名路径强制形状；include=upstream 展开轨道二。
 func TestListModels_ShapeSplit(t *testing.T) {
-	ri := routing.NewRouteIndex()
-	ri.AddProvider(&routing.ProviderRef{ID: "p1", Slug: "prov", Protocol: "chat", Enabled: true})
-	ri.AddUpstreamModel(&routing.UpstreamModel{ID: "m1", ProviderID: "p1", ModelID: "gpt-x"})
-	ri.AddRoute(&routing.Route{ID: "r1", PublicName: "flash", ProviderID: "p1", UpstreamModelID: "m1", Enabled: true})
+	index := routing.Compile(routing.Graph{
+		Providers: []routing.ProviderRef{{ID: "p1", Slug: "prov", Protocol: "chat", Enabled: true}},
+		Models:    []routing.UpstreamModel{{ID: "m1", ProviderID: "p1", ModelID: "gpt-x"}},
+		Routes:    []routing.Route{{ID: "r1", PublicName: "flash", ProviderID: "p1", UpstreamModelID: "m1", Enabled: true}},
+	})
 	snapshot.Init(&snapshot.Snapshot{
-		Routes:     ri,
+		Routes:     index,
 		Providers:  map[string]*snapshot.ProviderSnapshot{},
 		KeysByHash: snapshotKeysForTest(),
 		UsersByID:  snapshotUsersForTest(),
 	})
-	defer snapshot.Init(&snapshot.Snapshot{Routes: routing.NewRouteIndex(), Providers: map[string]*snapshot.ProviderSnapshot{}, KeysByHash: map[string]*snapshot.KeySnapshot{}, UsersByID: map[string]*snapshot.UserSnapshot{}})
+	defer snapshot.Init(&snapshot.Snapshot{Routes: &routing.RouteIndex{}, Providers: map[string]*snapshot.ProviderSnapshot{}, KeysByHash: map[string]*snapshot.KeySnapshot{}, UsersByID: map[string]*snapshot.UserSnapshot{}})
 
 	h := catalog.List("")
 

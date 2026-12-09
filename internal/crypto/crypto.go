@@ -216,7 +216,9 @@ func Decrypt(ciphertext []byte, masterKey []byte) ([]byte, error) {
 }
 
 func MaskKey(plainKey string) string {
-	if len(plainKey) <= 8 {
+	// 阈值 16：9~15 字符的短 key 若按「前 4 + 后 4」展示，等于泄露一大半。
+	// 自建上游常用短 key，而掩码是截图与界面里唯一的防线。
+	if len(plainKey) <= 16 {
 		return "****"
 	}
 	return plainKey[:4] + "..." + plainKey[len(plainKey)-4:]

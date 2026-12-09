@@ -28,16 +28,33 @@ import (
 // httptest.ResponseRecorder），本次设置静默跳过，行为与改造前一致。
 const writePerFrameTimeout = 30 * time.Second
 
-// setWriteDeadline 为本次写设置截止时间。
+// writeDeadlineRefresh 是两次 SetWriteDeadline 之间的最小间隔。
 //
-// 每次写前都设一个新的 now+timeout，写完不必清除：下一次写会重新覆盖。
-// handler 返回时连接关闭，残留的截止时间随之失效。
-func setWriteDeadline(w http.ResponseWriter) {
+// 旧实现「每帧设一次、写完清一次」，一条长回答上千帧就是数千次
+// net.Conn 级别的调用（每次都要穿过 Unwrap 链并拿 poll 锁）。截止时间
+// 是绝对的，所以只要在到期前续上即可：writePerFrameTimeout 30s、
+// 每 10s 续一次，任何一次写最多阻塞 30s 就必然返回超时错误，语义不变。
+const writeDeadlineRefresh = 10 * time.Second
+
+// writeDeadlineState 记录上一次续期时刻。
+//
+// 不是并发安全的：每个 sink 持有自己的实例，并且只在持有 sink 写锁时
+// 调用（SSEWriter/AnthropicSSE/ResponsesSSE/NativeSink 都是如此）。
+type writeDeadlineState struct {
+	last time.Time
+}
+
+// refresh 按需为底层连接续上写截止时间（见 writeDeadlineRefresh）。
+func (d *writeDeadlineState) refresh(w http.ResponseWriter) {
 	if w == nil {
 		return
 	}
-	rc := http.NewResponseController(w)
-	if err := rc.SetWriteDeadline(time.Now().Add(writePerFrameTimeout)); err != nil {
+	now := time.Now()
+	if !d.last.IsZero() && now.Sub(d.last) < writeDeadlineRefresh {
+		return
+	}
+	d.last = now
+	if err := http.NewResponseController(w).SetWriteDeadline(now.Add(writePerFrameTimeout)); err != nil {
 		// ErrNotSupported 是常态（记录器、部分包装），不值得每条请求打日志。
 		if !errors.Is(err, http.ErrNotSupported) {
 			slog.Debug("stream write deadline not supported", "error", err)
@@ -45,11 +62,14 @@ func setWriteDeadline(w http.ResponseWriter) {
 	}
 }
 
-// clearWriteDeadline 在流结束时清掉截止时间，避免连接被复用时带着过期的
-// 写截止时间进入下一次请求（net/http 通常会在下一次写前重置，但这里不赌）。
-func clearWriteDeadline(w http.ResponseWriter) {
-	if w == nil {
+// clear 在流结束时清掉截止时间，避免连接复用时带着过期的写截止时间进入
+// 下一次请求（net/http 通常会在下一次写前重置，但这里不赌）。
+func (d *writeDeadlineState) clear(w http.ResponseWriter) {
+	if d.last.IsZero() {
 		return
 	}
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	d.last = time.Time{}
+	if w != nil {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	}
 }

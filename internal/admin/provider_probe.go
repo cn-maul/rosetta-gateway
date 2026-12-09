@@ -12,6 +12,7 @@ import (
 
 	"github.com/cn-maul/rosetta"
 	wireproto "github.com/cn-maul/rosetta-gateway/internal/protocol"
+	"github.com/cn-maul/rosetta-gateway/internal/store"
 	"github.com/cn-maul/rosetta-gateway/internal/upstream"
 )
 
@@ -68,6 +69,9 @@ type protocolProbeRequest struct {
 	Endpoint string `json:"endpoint"`
 	// APIKey 可空：有些内网网关不校验凭据，填了反而会被 401。
 	APIKey string `json:"api_key"`
+	// CredentialID 是从已保存的 Key 列表中选择的一把通用 Key。
+	// 与 APIKey 同时给出时，显式 APIKey 优先（用于新建上游时还没保存的输入）。
+	CredentialID string `json:"credential_id"`
 	// NetworkID 空串 / "direct" = 直连；否则必须是 networks 表里的一条。
 	NetworkID string `json:"network_id"`
 }
@@ -158,6 +162,39 @@ func (h *ProviderHandler) ProbeProtocols(w http.ResponseWriter, r *http.Request)
 	defer cancel()
 
 	apiKey := strings.TrimSpace(req.APIKey)
+	if apiKey == "" && strings.TrimSpace(req.CredentialID) != "" {
+		credential, err := h.store.GetCredential(r.Context(), strings.TrimSpace(req.CredentialID))
+		if err != nil {
+			writeServerError(w, "read probe credential", err)
+			return
+		}
+		if credential == nil {
+			writeError(w, http.StatusBadRequest, "所选 API Key 不存在，请刷新后重新选择")
+			return
+		}
+		// 已保存的凭据只能探测它**所属上游的已配置地址**。
+		//
+		// 否则任意管理员会话都能把库里解密出来的上游密钥发往任意主机：
+		// 响应码（404/405 与其它）还会变成内网端口/存活探测器。管理面
+		// 本来只允许看到掩码，这一步把「凭据明文只进不出」的边界补上。
+		// 想探测新地址，用请求自带的 api_key（不会落库，也不涉及存量密钥）。
+		provider, err := h.store.GetProvider(r.Context(), credential.ProviderID)
+		if err != nil {
+			writeServerError(w, "read probe provider", err)
+			return
+		}
+		if provider == nil || !providerOwnsEndpoint(provider, endpoint) {
+			writeError(w, http.StatusBadRequest,
+				"使用已保存的 API Key 时只能探测它所属上游已配置的地址；探测新地址请另填 api_key")
+			return
+		}
+		plain, err := decryptSecret(credential.APIKeyEnc, h.masterKey)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "所选 API Key 无法解密，请重新填写")
+			return
+		}
+		apiKey = plain
+	}
 	results := make([]protocolProbeEntry, len(protocolProbePaths))
 	var wg sync.WaitGroup
 	for i := range protocolProbePaths {
@@ -172,6 +209,29 @@ func (h *ProviderHandler) ProbeProtocols(w http.ResponseWriter, r *http.Request)
 	wg.Wait()
 
 	writeJSON(w, http.StatusOK, protocolProbeResult{Results: results})
+}
+
+// providerOwnsEndpoint 报告 endpoint 是否是 provider 已配置的任一连接地址。
+func providerOwnsEndpoint(provider *store.Provider, endpoint string) bool {
+	target := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	// 空 endpoint 不是任何一条「已配置地址」。protocol=auto 的上游
+	// provider.Endpoint 允许为空（地址挂在 connections 上），若不先排除，
+	// 「不传 endpoint」会与那个空串相等而通过归属校验，随后探测请求会以
+	// 相对 URL 失败 —— 现在不会走到那一步，而是明确报「不属于该上游」。
+	if target == "" {
+		return false
+	}
+	candidates := make([]string, 0, len(provider.Connections)+1)
+	candidates = append(candidates, provider.Endpoint)
+	for _, connection := range provider.Connections {
+		candidates = append(candidates, connection.Endpoint)
+	}
+	for _, candidate := range candidates {
+		if strings.TrimRight(strings.TrimSpace(candidate), "/") == target {
+			return true
+		}
+	}
+	return false
 }
 
 // probeOneProtocol 探测单条路径，永不返回 error —— 失败也是结论。

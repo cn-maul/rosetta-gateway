@@ -33,10 +33,8 @@ export function CcPickerModal({
       onClose={onClose}
       title="导入客户端"
       maxWidth="520px"
+      footer={<Button variant="secondary" onPress={onClose}>关闭</Button>}
     >
-      <p className="text-muted mb-3.5 text-[13px] leading-relaxed">
-        选择目标客户端，导入后请在客户端内核对地址与密钥。
-      </p>
       <div className="flex flex-col gap-2" role="group" aria-label="可导入的客户端">
         {CC_APPS.map((app) => (
           <Button
@@ -50,7 +48,6 @@ export function CcPickerModal({
               <img src={app.icon} alt="" width={34} height={34} className={`object-contain${app.invertDark ? ' icon-invert-dark' : ''}`} />
               <span className="flex min-w-0 flex-col items-start gap-0.5 text-left">
                 <span className="text-sm font-semibold">{app.name}</span>
-                <span className="text-muted text-xs">{app.detail}</span>
               </span>
             </span>
             <span className="text-muted text-xs">{importingApp === app.id ? '导入中…' : '→'}</span>
@@ -66,14 +63,10 @@ export function CcPickerModal({
             <img src={magpieIcon} alt="" width={34} height={34} className="icon-invert-dark object-contain" />
             <span className="flex min-w-0 flex-col items-start gap-0.5 text-left">
               <span className="text-sm font-semibold">Magpie</span>
-              <span className="text-muted text-xs">网页导入 · 自动识别协议</span>
             </span>
           </span>
           <span className="text-muted text-xs">{magpieBusy ? '导入中…' : '→'}</span>
         </Button>
-      </div>
-      <div className="text-muted mt-3 text-xs leading-relaxed">
-        每次只导入一个客户端。Magpie 会另开标签页，浏览器拦截时请允许弹出窗口。
       </div>
     </AppModal>
   )

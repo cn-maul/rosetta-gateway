@@ -10,10 +10,10 @@ import (
 func TestBuildApp_RegistersEveryCataloguedRoute(t *testing.T) {
 	app, _ := newDiscardApp(t)
 
-	// 84 是当前真实生产契约（含 5 条 /admin/api/ 方法兜底与 3 条 /v1
+	// 88 是当前真实生产契约（含 5 条 /admin/api/ 方法兜底与 3 条 /v1
 	// 子树兜底）。端点增删必须显式更新这个数，不能靠测试里手抄第三份清单。
-	if len(app.Routes) != 84 {
-		t.Fatalf("生产路由契约应为 84 条，实际 %d 条", len(app.Routes))
+	if len(app.Routes) != 88 {
+		t.Fatalf("生产路由契约应为 88 条，实际 %d 条", len(app.Routes))
 	}
 	seen := make(map[string]registeredRoute)
 	for _, r := range app.Routes {
@@ -25,9 +25,14 @@ func TestBuildApp_RegistersEveryCataloguedRoute(t *testing.T) {
 		}
 		seen[r.Pattern] = r
 	}
+	if _, ok := seen["GET /admin/api/upstream-models"]; ok {
+		t.Fatal("废弃的上游模型总表接口仍在注册")
+	}
 
 	required := []string{
 		"POST /v1/chat/completions", "POST /v1/messages", "POST /v1/responses",
+		"POST /v1/responses/compact", "POST /admin/api/models/{id}/protocols/test",
+		"POST /admin/api/models/{id}/capabilities",
 		"GET /v1/models", "GET /healthz", "GET /admin/",
 		// 模型详情必须是 {model...}（通配剩余整段）：列表端点会下发
 		// "供应商slug/模型id" 这种含 "/" 的 id，单段通配匹配不到。
@@ -40,6 +45,7 @@ func TestBuildApp_RegistersEveryCataloguedRoute(t *testing.T) {
 		"GET /admin/api/usage/by-user", "POST /admin/api/usage/prune",
 		"GET /admin/api/usage/timeseries", "GET /admin/api/usage/history.csv",
 		"PUT /admin/api/routes/{id}/targets",
+		"PUT /admin/api/routes/{id}/preferred-model",
 		// 站点品牌：GET 免鉴权（登录页用），PUT 管理员。
 		"GET /admin/api/site", "PUT /admin/api/site",
 		// 协议探测：创建上游之前先问「这个中转支持哪几种协议」。

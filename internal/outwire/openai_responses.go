@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,10 +35,15 @@ import (
 type ResponsesSSE struct {
 	w       io.Writer
 	flusher http.Flusher
-	// rw 用于单次写截止时间（可为 nil），见 setWriteDeadline 的注释。
+	// rw 用于单次写截止时间（可为 nil），见 writeDeadlineState.refresh 的注释。
 	rw    http.ResponseWriter
 	model string
 	mu    sync.Mutex
+	// deadline 按需为底层连接续写截止时间，见 writeDeadlineRefresh。
+	deadline writeDeadlineState
+	// frame 是复用的整帧缓冲：每个事件都要写 "event: …\ndata: …\n\n"，
+	// 用 Fprintf 会走一次格式串解析 + 反射。
+	frame []byte
 
 	id      string
 	started bool // response.created 已发出
@@ -177,8 +183,7 @@ func (s *ResponsesSSE) WithResponseWriter(rw http.ResponseWriter) {
 }
 
 func (s *ResponsesSSE) writeEvent(event string, payload map[string]any) {
-	setWriteDeadline(s.rw)
-	defer clearWriteDeadline(s.rw)
+	s.deadline.refresh(s.rw)
 	payload["type"] = event
 	// 序号在 payload 建好之后、序列化之前分配，且只由 writeEvent 一处
 	// 发放 —— 任何绕过它直接写的路径都拿不到序号，也就不会出现重号。
@@ -188,7 +193,12 @@ func (s *ResponsesSSE) writeEvent(event string, payload map[string]any) {
 	if err != nil {
 		return
 	}
-	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, data); err != nil {
+	s.frame = append(s.frame[:0], "event: "...)
+	s.frame = append(s.frame, event...)
+	s.frame = append(s.frame, "\ndata: "...)
+	s.frame = append(s.frame, data...)
+	s.frame = append(s.frame, "\n\n"...)
+	if _, err := s.w.Write(s.frame); err != nil {
 		s.noteWriteErr(err)
 		return
 	}
@@ -690,6 +700,7 @@ func responsesIncompleteReason(stop rosetta.StopReason) string {
 func (s *ResponsesSSE) Finish(status string, stop rosetta.StopReason, usage rosetta.Usage, _ bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.deadline.clear(s.rw)
 
 	if status == "canceled" {
 		// canceled 不写任何东西，收尾 item 也一样（与 message/tool 同纪律）。
@@ -766,8 +777,7 @@ func (s *ResponsesSSE) Finish(status string, stop rosetta.StopReason, usage rose
 func (s *ResponsesSSE) Keepalive() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	setWriteDeadline(s.rw)
-	defer clearWriteDeadline(s.rw)
+	s.deadline.refresh(s.rw)
 	if _, err := fmt.Fprintf(s.w, ": %s\n\n", "keepalive"); err != nil {
 		s.noteWriteErr(err)
 		return
@@ -926,5 +936,5 @@ func WriteResponsesResponseWithTools(w http.ResponseWriter, resp *rosetta.ChatRe
 }
 
 func itoa(n int) string {
-	return fmt.Sprintf("%d", n)
+	return strconv.Itoa(n)
 }

@@ -116,7 +116,7 @@ export function Login() {
   const type = showPwd[0] ? ('text' as const) : ('password' as const)
 
   return (
-    <main className="relative grid min-h-dvh place-items-center bg-background p-6 text-foreground">
+    <main className="login-shell relative grid min-h-dvh place-items-center p-6 text-foreground">
       {/* 主题切换在登录页也要能按：暗色偏好存在 localStorage，先登录再切会闪一下。 */}
       <div className="absolute top-4 right-4">
         <Button
@@ -129,11 +129,10 @@ export function Login() {
           {dark ? <Sun size={16} aria-hidden /> : <Moon size={16} aria-hidden />}
         </Button>
       </div>
-      <Card className="w-full max-w-[360px]">
+      <Card className="login-card w-full max-w-[360px]">
         <Card.Content className="flex flex-col items-center gap-1 p-6 pt-7">
           <BrandMark size={40} />
-          <h1 className="pt-3 text-[17px] font-semibold">{branding.name}</h1>
-          <div className="text-muted pb-3 text-xs">网关管理后台</div>
+          <h1 className="pt-3 pb-3 text-[17px] font-semibold">{branding.name}</h1>
 
           {mode === 'offline' && (
             <Alert status="warning" className="w-full">

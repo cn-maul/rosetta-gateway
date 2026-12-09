@@ -158,9 +158,7 @@ func TestAccessKeyQuota_WriteAndRead(t *testing.T) {
 	}
 }
 
-// SyncHeadTarget：绕过目标链接口直接改 route 主目标列时，把改动落到 position 0 目标，
-// 避免 routes 列与链分叉导致运行时静默失效。
-func TestSyncHeadTarget(t *testing.T) {
+func TestUpdateRouteWithHeadTarget(t *testing.T) {
 	ctx := context.Background()
 	st := testStore(t, t.TempDir()+"/gw.db")
 
@@ -174,7 +172,17 @@ func TestSyncHeadTarget(t *testing.T) {
 	must(st.CreateProvider(ctx, &Provider{ID: "p2", Slug: "p2", Name: "P2", Endpoint: "http://y", Protocol: "chat", Enabled: true}))
 	must(st.CreateUpstreamModel(ctx, &UpstreamModel{ID: "m1", ProviderID: "p1", ModelID: "c1"}))
 	must(st.CreateUpstreamModel(ctx, &UpstreamModel{ID: "m2", ProviderID: "p2", ModelID: "c2"}))
-	must(st.CreateRoute(ctx, &Route{ID: "r1", PublicName: "flash", ProviderID: "p1", UpstreamModelID: "m1", Enabled: true}))
+	route := &Route{ID: "r1", PublicName: "flash", ProviderID: "p1", UpstreamModelID: "m1", Enabled: true}
+	must(st.CreateRoute(ctx, route))
+	setHead := func(providerID, modelID string) {
+		t.Helper()
+		route.ProviderID, route.UpstreamModelID = providerID, modelID
+		must(st.UpdateRouteWithHeadTarget(ctx, route.ID, route))
+		stored, err := st.GetRoute(ctx, route.ID)
+		if err != nil || stored == nil || stored.ProviderID != providerID || stored.UpstreamModelID != modelID {
+			t.Fatalf("route mirror for %s/%s: %+v, error %v", providerID, modelID, stored, err)
+		}
+	}
 
 	// 正常创建路径已原子种下 position 0；这里先确认它在，再模拟链被清空后
 	// 的防御性修复路径。
@@ -185,7 +193,7 @@ func TestSyncHeadTarget(t *testing.T) {
 	if _, err := st.DB().ExecContext(ctx, `DELETE FROM route_targets WHERE route_id = ?`, "r1"); err != nil {
 		t.Fatalf("clear chain: %v", err)
 	}
-	must(st.SyncHeadTarget(ctx, "r1", "p2", "m2"))
+	setHead("p2", "m2")
 	ts, _ = st.ListRouteTargets(ctx, "r1")
 	if len(ts) != 1 || ts[0].Position != 0 || ts[0].ProviderID != "p2" || ts[0].UpstreamModelID != "m2" {
 		t.Fatalf("empty-chain sync wrong: %+v", ts)
@@ -198,7 +206,7 @@ func TestSyncHeadTarget(t *testing.T) {
 			ID: "t2", RouteID: "r1", ProviderID: "p1",
 			UpstreamModelID: "m1", Position: 1})
 	}))
-	must(st.SyncHeadTarget(ctx, "r1", "p1", "m1"))
+	setHead("p1", "m1")
 	ts, _ = st.ListRouteTargets(ctx, "r1")
 	if len(ts) != 2 {
 		t.Fatalf("want 2 targets, got %d", len(ts))
@@ -211,7 +219,7 @@ func TestSyncHeadTarget(t *testing.T) {
 	}
 
 	// 幂等：已一致时不新增、不改。
-	must(st.SyncHeadTarget(ctx, "r1", "p1", "m1"))
+	setHead("p1", "m1")
 	ts, _ = st.ListRouteTargets(ctx, "r1")
 	if len(ts) != 2 || ts[0].ProviderID != "p1" || ts[1].ProviderID != "p2" {
 		t.Fatalf("not idempotent: %+v", ts)

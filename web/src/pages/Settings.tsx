@@ -3,8 +3,6 @@ import { useSearchParams } from 'react-router-dom'
 import {
   Alert,
   Button,
-  Description,
-  Disclosure,
   Input,
   Label,
   Spinner,
@@ -66,61 +64,31 @@ const RUNTIME_GROUPS: Record<'nonstream' | 'streaming' | 'failover', RuntimeKey[
   failover: ['failover_max_targets', 'failover_failure_threshold'],
 }
 
-const RUNTIME_FIELD_META: Record<RuntimeKey, { label: string; min: number; max: number; tip: React.ReactNode }> = {
+const RUNTIME_FIELD_META: Record<RuntimeKey, { label: string; min: number; max: number }> = {
   upstream_timeout_ms: {
     label: '整体超时（毫秒）',
     min: 1,
     max: 86400000,
-    tip: (
-      <>
-        超时后按可转移错误处理 —— 有机会切到下一个上游，而不是直接失败。
-        这是<b>单次尝试</b>的预算，不是整请求的上限（见下方「派生上限」）。
-      </>
-    ),
   },
   stream_first_token_timeout_ms: {
     label: '首字超时（TTFT，毫秒）',
     min: 1,
     max: 86400000,
-    tip: (
-      <>
-        已建立连接后，首个事件迟迟不来即掐流并切换下一个上游。
-        <b>仅在尚未写出任何字节时生效</b>；带思考的上游首字本来就慢，别调太紧。
-      </>
-    ),
   },
   stream_idle_timeout_ms: {
     label: '流式空闲超时（毫秒）',
     min: 1,
     max: 86400000,
-    tip: (
-      <>
-        已开始出字后，多久没有任何新事件即判定卡死（按截断收尾）。
-        流已经发给客户端了，此时不会切换上游，只会以截断结束。
-      </>
-    ),
   },
   failover_max_targets: {
     label: '最多尝试目标数',
     min: 1,
     max: 100,
-    tip: (
-      <>
-        一次请求最多打某条路由链上的几个目标。每多一个，最坏耗时就多乘一截
-        （见下方「派生上限」）。是否启用按路由单独开关（路由页）。
-      </>
-    ),
   },
   failover_failure_threshold: {
     label: '失败熔断阈值',
     min: 1,
     max: 1000,
-    tip: (
-      <>
-        某目标连续失败几次后临时摘除（60 秒冷却），期间请求自动让位给链上下一个目标。
-        调高等于继续把请求送给已经坏掉的目标。
-      </>
-    ),
   },
 }
 
@@ -135,15 +103,6 @@ const initialForm = (): FormState => ({
   failover_max_targets: String(RUNTIME_DEFAULTS.failover_max_targets),
   failover_failure_threshold: String(RUNTIME_DEFAULTS.failover_failure_threshold),
 })
-
-// fmtDur 把毫秒说成人话（「5 分钟」而不是「300000」）。
-// 超时是给人读量级的值，让管理员对着六位数心算本身就是一处摩擦。
-function fmtDur(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return '—'
-  if (ms % 60_000 === 0) return `${ms / 60_000} 分钟`
-  if (ms % 1000 === 0) return `${ms / 1000} 秒`
-  return `${ms} 毫秒`
-}
 
 export function Settings() {
   const [searchParams, setSearchParams] = useSearchParams()
@@ -342,15 +301,6 @@ export function Settings() {
     }
   }
 
-  // recText 只负责把推荐值说成人话；是否偏离由 fieldIsCustom 单独判断，
-  // 界面用胶囊表达，不再把「当前已自定义」拼进同一行文字。
-  const recText = (k: RuntimeKey): string => {
-    const rec = RUNTIME_DEFAULTS[k]
-    if (k === 'failover_max_targets') return `${fmtNum(rec)} 个目标`
-    if (k === 'failover_failure_threshold') return `${fmtNum(rec)} 次连续失败`
-    return fmtDur(rec)
-  }
-
   const fieldIsCustom = (k: RuntimeKey): boolean => Number(form[k]) !== RUNTIME_DEFAULTS[k]
 
   // groupAtDefaults：整类都等于推荐值时，「恢复推荐默认」按钮禁用。
@@ -431,7 +381,6 @@ export function Settings() {
   const runtimeGroup = (
     groupKey: 'nonstream' | 'streaming' | 'failover',
     title: string,
-    desc: string,
     icon: React.ReactNode,
   ) => {
     const keys = RUNTIME_GROUPS[groupKey]
@@ -445,7 +394,6 @@ export function Settings() {
             {title}
           </span>
         }
-        description={desc}
         actions={
           <Button
             variant="ghost"
@@ -473,10 +421,6 @@ export function Settings() {
                   ) : null}
                 </div>
                 <Input type="number" min={meta.min} max={meta.max} step={1} />
-                <Description className="text-[11px] leading-relaxed">
-                  <span className="text-muted">推荐 {recText(k)}</span>
-                  <span className="mt-1 block">{meta.tip}</span>
-                </Description>
               </TextField>
             )
           })}
@@ -540,7 +484,6 @@ export function Settings() {
                       模型默认值
                     </span>
                   }
-                  description="上游没有回报容量时用它兜底；不影响已导入模型的既有值。"
                   actions={
                     <Button variant="ghost" size="sm" isDisabled={modelAtDefaults()} onPress={resetModelDefaults}>
                       <RotateCcw className="h-3.5 w-3.5" />
@@ -555,9 +498,6 @@ export function Settings() {
                         value={form.default_context_window}
                         onChange={(v) => setForm((f) => ({ ...f, default_context_window: v }))}
                       />
-                      <Description className="text-muted mt-1.5 block text-[11px] leading-relaxed">
-                        上游未暴露 context_length 时使用；可写 128K / 1M。
-                      </Description>
                     </div>
                     <div>
                       <TokenField
@@ -565,17 +505,10 @@ export function Settings() {
                         value={form.default_max_output_tokens}
                         onChange={(v) => setForm((f) => ({ ...f, default_max_output_tokens: v }))}
                       />
-                      <Description className="text-muted mt-1.5 block text-[11px] leading-relaxed">
-                        上游未暴露 max_completion_tokens 时使用；可写 64K / 1M。
-                      </Description>
                     </div>
                   </div>
 
                   <div className="border-separator mt-4 flex flex-wrap items-center justify-between gap-3 border-t pt-3.5">
-                    <span className="text-muted text-[11px] tabular-nums">
-                      推荐 {fmtNum(MODEL_DEFAULT_FALLBACKS.default_context_window)} /{' '}
-                      {fmtNum(MODEL_DEFAULT_FALLBACKS.default_max_output_tokens)} tokens
-                    </span>
                     <Button type="submit" variant="primary" isDisabled={saving}>
                       <Save className="h-4 w-4" />
                       {saving ? '保存中…' : '保存设置'}
@@ -604,23 +537,19 @@ export function Settings() {
                   {runtimeGroup(
                     'nonstream',
                     '非流式请求超时',
-                    '不流式调用（stream=false）时，一次请求最多等多久；超时按可转移错误处理。',
                     <Timer size={16} />,
                   )}
                   {runtimeGroup(
                     'streaming',
                     '流式看门狗',
-                    '盯住「迟迟不出字」与「出到一半卡死」两个时间点。',
                     <Activity size={16} />,
                   )}
                   {runtimeGroup(
                     'failover',
                     '自动故障转移',
-                    '一个目标不行时，最多换几个、什么情况下先摘掉它。',
                     <GitBranch size={16} />,
                   )}
 
-                  {/* 派生值（只读）：把长公式收进 Disclosure，主视觉只留数字。 */}
                   <SectionCard
                     title={
                       <span className="flex items-center gap-2.5">
@@ -630,29 +559,13 @@ export function Settings() {
                         整请求总预算
                       </span>
                     }
-                    description="由超时与故障转移参数推导，不是独立旋钮。"
                     actions={<StatusChip tone="dim">自动推导</StatusChip>}
                   >
-                    <div className="flex flex-col gap-3">
-                      <div className="flex items-baseline gap-2">
-                        <span className="text-[32px] leading-none font-semibold tabular-nums">
-                          {derivedTotalBudgetText}
-                        </span>
-                        <span className="text-muted text-xs">上限</span>
-                      </div>
-                      <Disclosure>
-                        <Disclosure.Heading>
-                          <Disclosure.Trigger>计算方式</Disclosure.Trigger>
-                        </Disclosure.Heading>
-                        <Disclosure.Content>
-                          <Disclosure.Body>
-                            <p className="text-muted text-[11px] leading-relaxed">
-                              （max(非流式整体超时, 首字超时 + 等响应头 60 秒) + 5 秒）×（最多尝试目标数 + 1），
-                              再夹在 30 秒 ~ 30 分钟之间。所有超时都是<b>单次尝试</b>的预算，不是整请求的。
-                            </p>
-                          </Disclosure.Body>
-                        </Disclosure.Content>
-                      </Disclosure>
+                    <div className="flex items-baseline gap-2">
+                      <span className="text-[32px] leading-none font-semibold tabular-nums">
+                        {derivedTotalBudgetText}
+                      </span>
+                      <span className="text-muted text-sm">上限</span>
                     </div>
                   </SectionCard>
 
@@ -674,7 +587,6 @@ export function Settings() {
                       用量归档
                     </span>
                   }
-                  description="更早的明细聚合后删除，累计保留"
                   actions={
                     <Button variant="secondary" size="sm" isDisabled={pruning} onPress={() => void runPrune()}>
                       {pruning ? '剪枝中…' : '立即归档剪枝'}
@@ -684,11 +596,11 @@ export function Settings() {
                   <div className="mb-3 max-w-[220px]">
                     <TextField aria-label="本次保留天数" value={keepDays} onChange={setKeepDays}>
                       <Label>本次保留天数</Label>
-                      <Input type="number" min={1} max={3650} step={1} placeholder="留空 = 用配置值" />
-                      <span className="text-muted text-[11px]">
-                        留空沿用 config.json 的 usage_retention_days；填了就只影响这一次。
-                      </span>
+                      <Input type="number" min={1} max={3650} step={1} />
                     </TextField>
+                    <p className="text-muted mt-1.5 text-[11.5px] leading-relaxed">
+                      留空 = 沿用 config.json 里的 usage_retention_days
+                    </p>
                   </div>
                   {pruneResult ? (
                     <Surface variant="secondary" className="text-muted rounded-lg px-3.5 py-3 text-[12.5px]">
@@ -702,9 +614,7 @@ export function Settings() {
                         </>
                       )}
                     </Surface>
-                  ) : (
-                    <p className="text-muted text-[11px]">手动执行一次；定时任务照常运行。</p>
-                  )}
+                  ) : null}
                 </SectionCard>
               </div>
             )

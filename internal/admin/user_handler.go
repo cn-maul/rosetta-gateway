@@ -117,8 +117,8 @@ type meResponse struct {
 	Status          string `json:"status"`
 	QuotaTokens     int64  `json:"quota_tokens"`
 	UsedTokens      int64  `json:"used_tokens"`
-	MustSetPassword bool `json:"must_set_password"`
-	IsAdmin         bool `json:"is_admin"`
+	MustSetPassword bool   `json:"must_set_password"`
+	IsAdmin         bool   `json:"is_admin"`
 	// SessionEnabled 告诉前端能否用密码登录（没配 secret 时为 false）。
 	SessionEnabled bool `json:"session_enabled"`
 }

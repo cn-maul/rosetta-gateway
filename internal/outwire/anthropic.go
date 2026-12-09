@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -224,7 +225,15 @@ func mergeAnthropicServerBlocks(raw json.RawMessage, normalized []any) []any {
 		}
 		switch block.Type {
 		case "text", "tool_use", "thinking", "redacted_thinking":
-			if knownIndex >= len(normalized) || normalized[knownIndex].(map[string]any)["type"] != block.Type {
+			if knownIndex >= len(normalized) {
+				return normalized
+			}
+			// normalized 的元素按构造是 map[string]any，但这里是跨包
+			// 协作的隐含不变量；一旦上游/重构改变了形状，裸断言会把一次
+			// 普通的格式回退变成 panic（handler 之外没有 recover）。宁可
+			// 走「无法归并 → 用规范化结果」。
+			known, ok := normalized[knownIndex].(map[string]any)
+			if !ok || known["type"] != block.Type {
 				return normalized
 			}
 			merged = append(merged, normalized[knownIndex])
@@ -290,7 +299,7 @@ func AnthropicStopReason(s rosetta.StopReason) string {
 type AnthropicSSE struct {
 	w       io.Writer
 	flusher http.Flusher
-	// rw 用于单次写截止时间（可为 nil），见 setWriteDeadline 的注释。
+	// rw 用于单次写截止时间（可为 nil），见 writeDeadlineState.refresh 的注释。
 	rw    http.ResponseWriter
 	model string
 	// mu 串行化写底层 writer：心跳 goroutine（Keepalive）与主事件循环
@@ -326,6 +335,15 @@ type AnthropicSSE struct {
 	sawTerminal  bool
 	// writeErr 是第一次写失败（2026-10-21 修 *X12）。见 write_error.go。
 	writeErr error
+	// frame 是复用的「event: …\ndata: …\n\n」缓冲，避免每个分片重新
+	// 分配与格式化（流式回答的绝大多数字节都走这里）。
+	frame []byte
+	// payload 是 frame 之外的独立缓冲：writeContentDelta 先在这里拼 JSON，
+	// 再交给 writeRawBytes 拼整帧。两者必须分开，否则「拼帧」会覆盖正在
+	// 读取的 payload（同一底层数组、append 扩容前的重叠写）。
+	payload []byte
+	// deadline 按需续写截止时间，见 writeDeadlineRefresh。
+	deadline writeDeadlineState
 }
 
 // NewAnthropicSSE 构造 sink。id 是网关生成的兜底响应 id：message_start 若等
@@ -350,16 +368,45 @@ func (s *AnthropicSSE) WithResponseWriter(rw http.ResponseWriter) {
 	s.rw = rw
 }
 
-func (s *AnthropicSSE) writeRaw(event, data string) {
-	setWriteDeadline(s.rw)
-	defer clearWriteDeadline(s.rw)
-	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", event, data); err != nil {
+// writeRawBytes 把 event 与已编码好的 payload 直接拼进复用缓冲，
+// 一次 Write 发出整帧（不再经过 fmt 的格式串解析）。
+func (s *AnthropicSSE) writeRawBytes(event string, data []byte) {
+	s.deadline.refresh(s.rw)
+	s.frame = append(s.frame[:0], "event: "...)
+	s.frame = append(s.frame, event...)
+	s.frame = append(s.frame, "\ndata: "...)
+	s.frame = append(s.frame, data...)
+	s.frame = append(s.frame, "\n\n"...)
+	if _, err := s.w.Write(s.frame); err != nil {
 		s.noteWriteErr(err)
 		return
 	}
 	if s.flusher != nil {
 		s.flusher.Flush()
 	}
+}
+
+// writeContentDelta 拼一个 content_block_delta 帧。
+//
+// 键序照 encoding/json 对 map 的字母序（delta, index, type），与旧实现的
+// map[string]any 版本逐字节一致；只对变化的字符串做一次 Marshal 以保证
+// 转义语义不漂移。文本增量是流式请求里出现频率最高的事件。
+func (s *AnthropicSSE) writeContentDelta(deltaType, field, value string) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return
+	}
+	s.payload = s.payload[:0]
+	s.payload = append(s.payload, `{"delta":{"`...)
+	s.payload = append(s.payload, field...)
+	s.payload = append(s.payload, `":`...)
+	s.payload = append(s.payload, encoded...)
+	s.payload = append(s.payload, `,"type":"`...)
+	s.payload = append(s.payload, deltaType...)
+	s.payload = append(s.payload, `"},"index":`...)
+	s.payload = strconv.AppendInt(s.payload, int64(s.blockIndex-1), 10)
+	s.payload = append(s.payload, `,"type":"content_block_delta"}`...)
+	s.writeRawBytes("content_block_delta", s.payload)
 }
 
 func (s *AnthropicSSE) writeEvent(event string, payload any) {
@@ -369,16 +416,15 @@ func (s *AnthropicSSE) writeEvent(event string, payload any) {
 		// 跳过这条分片也不能写出半截 JSON。
 		return
 	}
-	s.writeRaw(event, string(data))
+	s.writeRawBytes(event, data)
 }
 
 // Keepalive 写一条空闲心跳（SSE 注释形式，对所有标准客户端与中间代理无害）。
 func (s *AnthropicSSE) Keepalive() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	setWriteDeadline(s.rw)
-	defer clearWriteDeadline(s.rw)
-	if _, err := fmt.Fprintf(s.w, ": %s\n\n", "keepalive"); err != nil {
+	s.deadline.refresh(s.rw)
+	if _, err := s.w.Write([]byte(": keepalive\n\n")); err != nil {
 		s.noteWriteErr(err)
 		return
 	}
@@ -492,10 +538,7 @@ func (s *AnthropicSSE) Event(ev *rosetta.Event) {
 		if ev.Text != "" {
 			s.wroteContent = true
 		}
-		s.writeEvent("content_block_delta", map[string]any{
-			"type": "content_block_delta", "index": s.blockIndex - 1,
-			"delta": map[string]any{"type": "text_delta", "text": ev.Text},
-		})
+		s.writeContentDelta("text_delta", "text", ev.Text)
 	case rosetta.EventThinkingDelta:
 		if s.openType == "thinking" && s.openSourceIndex != ev.BlockIndex {
 			s.closeOpenBlock()
@@ -504,18 +547,12 @@ func (s *AnthropicSSE) Event(ev *rosetta.Event) {
 		s.openSourceIndex = ev.BlockIndex
 		if ev.Text != "" {
 			s.wroteContent = true
-			s.writeEvent("content_block_delta", map[string]any{
-				"type": "content_block_delta", "index": s.blockIndex - 1,
-				"delta": map[string]any{"type": "thinking_delta", "thinking": ev.Text},
-			})
+			s.writeContentDelta("thinking_delta", "thinking", ev.Text)
 		}
 		if ev.Signature != "" {
 			// 空文本 + 签名 = Anthropic thinking 块的收尾签名；原样透传，
 			// 否则下游把这段 thinking 回传给 Anthropic 上游时会因签名缺失被拒。
-			s.writeEvent("content_block_delta", map[string]any{
-				"type": "content_block_delta", "index": s.blockIndex - 1,
-				"delta": map[string]any{"type": "signature_delta", "signature": ev.Signature},
-			})
+			s.writeContentDelta("signature_delta", "signature", ev.Signature)
 		}
 	case rosetta.EventToolCall:
 		// 首片会带 ToolID/ToolName；续片两者皆空，此时沿用上一次的值开块。
@@ -524,10 +561,7 @@ func (s *AnthropicSSE) Event(ev *rosetta.Event) {
 		}
 		s.ensureBlock("tool_use", s.toolIdx.to(ev.ToolIndex))
 		s.wroteContent = true
-		s.writeEvent("content_block_delta", map[string]any{
-			"type": "content_block_delta", "index": s.blockIndex - 1,
-			"delta": map[string]any{"type": "input_json_delta", "partial_json": ev.ArgumentsDelta},
-		})
+		s.writeContentDelta("input_json_delta", "partial_json", ev.ArgumentsDelta)
 	case rosetta.EventRedactedThinkingDelta:
 		s.ensureStarted("")
 		s.closeOpenBlock()
@@ -583,6 +617,7 @@ func (s *AnthropicSSE) serverToolEvent(raw json.RawMessage) {
 func (s *AnthropicSSE) Finish(status string, stop rosetta.StopReason, usage rosetta.Usage, _ bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.deadline.clear(s.rw)
 
 	if status == "canceled" {
 		// 客户端已经走了，写什么都是徒劳。

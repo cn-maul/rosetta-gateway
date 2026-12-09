@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"github.com/cn-maul/rosetta-gateway/internal/config"
 	"github.com/cn-maul/rosetta-gateway/internal/dialect"
 	"github.com/cn-maul/rosetta-gateway/internal/effort"
+	"github.com/cn-maul/rosetta-gateway/internal/protocol"
 	"github.com/cn-maul/rosetta-gateway/internal/store"
 	"github.com/cn-maul/rosetta-gateway/internal/upstream"
 )
@@ -35,10 +37,17 @@ func NewModelHandler(st *store.Store, masterKey []byte, cfg *config.Config) *Mod
 // 旧实现下这两个字段一旦写入就再也无法清空。
 // @ts-type UpstreamModelUpdate
 type modelRequest struct {
-	ModelID         *string `json:"model_id"`
-	DisplayName     *string `json:"display_name"`
-	ContextWindow   *int    `json:"context_window"`
-	MaxOutputTokens *int    `json:"max_output_tokens"`
+	ModelID            *string `json:"model_id"`
+	DisplayName        *string `json:"display_name"`
+	ContextWindow      *int    `json:"context_window"`
+	MaxOutputTokens    *int    `json:"max_output_tokens"`
+	Protocol           *string `json:"protocol"`
+	Endpoint           *string `json:"endpoint"`
+	ConnectionProtocol *string `json:"connection_protocol"`
+	// CredentialID 是该模型指定使用的共享 Key。空串 = 使用上游默认 Key。
+	CredentialID           *string `json:"credential_id"`
+	NativeResponsesCompact *bool   `json:"native_responses_compact"`
+	NativeProtocol         *bool   `json:"native_protocol"`
 
 	// EffortLevels 是该模型支持的思考挡位（空串 = 清除，回到「未配置」）。
 	//
@@ -170,16 +179,22 @@ func canDisableSource(v *bool) string {
 
 // @ts-type UpstreamModel
 type modelResponse struct {
-	ID                 string  `json:"id"`
-	ProviderID         string  `json:"provider_id"`
-	ModelID            string  `json:"model_id"`
-	DisplayName        string  `json:"display_name"`
-	ContextWindow      int     `json:"context_window"`
-	MaxOutputTokens    int     `json:"max_output_tokens"`
-	TokensPerSec       float64 `json:"tokens_per_sec,omitempty"`
-	TtfbMs             float64 `json:"ttfb_ms,omitempty"`
-	SuccessRate        float64 `json:"success_rate"`
-	CallCount          int     `json:"call_count,omitempty"`
+	ID                     string  `json:"id"`
+	ProviderID             string  `json:"provider_id"`
+	ModelID                string  `json:"model_id"`
+	DisplayName            string  `json:"display_name"`
+	ContextWindow          int     `json:"context_window"`
+	MaxOutputTokens        int     `json:"max_output_tokens"`
+	TokensPerSec           float64 `json:"tokens_per_sec,omitempty"`
+	TtfbMs                 float64 `json:"ttfb_ms,omitempty"`
+	SuccessRate            float64 `json:"success_rate"`
+	CallCount              int     `json:"call_count,omitempty"`
+	Protocol               string  `json:"protocol"`
+	Endpoint               string  `json:"endpoint,omitempty"`
+	ConnectionProtocol     string  `json:"connection_protocol"`
+	CredentialID           string  `json:"credential_id"`
+	NativeResponsesCompact bool    `json:"native_responses_compact"`
+	NativeProtocol         bool    `json:"native_protocol"`
 
 	// EffortLevels 是该模型真实支持的思考挡位（强度升序）。
 	// 空切片 = 未配置，此时数据面不干预思考强度。
@@ -213,6 +228,50 @@ type modelResponse struct {
 	// 让用户点下去撞一次再读错误消息，不如一开始就告诉他该去「路由」页改。
 	RouteCount  int  `json:"route_count,omitempty"`
 	IsRouteHead bool `json:"is_route_head"`
+}
+
+func applyModelConnection(model *store.UpstreamModel, request modelRequest) error {
+	if request.ConnectionProtocol != nil {
+		if request.Protocol != nil || request.Endpoint != nil {
+			return errors.New("connection_protocol cannot be combined with protocol or endpoint overrides")
+		}
+		wire := protocol.Normalize(*request.ConnectionProtocol)
+		if _, ok := protocol.ToSDK(wire); wire != "" && !ok {
+			return errors.New("connection_protocol must be empty, chat, response, or anthropic")
+		}
+		model.ConnectionProtocol, model.Protocol, model.Endpoint = wire, "", ""
+	} else if request.Protocol != nil || request.Endpoint != nil {
+		model.ConnectionProtocol = ""
+	}
+	if request.Protocol != nil {
+		value := protocol.Normalize(*request.Protocol)
+		if _, ok := protocol.ToSDK(value); value != "" && !ok {
+			return errors.New("protocol must be empty, chat, response, or anthropic")
+		}
+		model.Protocol = value
+	}
+	if request.Endpoint != nil {
+		model.Endpoint = strings.TrimSpace(*request.Endpoint)
+		if model.Endpoint != "" {
+			if err := validateProbeEndpoint(model.Endpoint); err != nil {
+				return err
+			}
+		}
+	}
+	if request.NativeResponsesCompact != nil {
+		model.NativeResponsesCompact = *request.NativeResponsesCompact
+	}
+	if request.CredentialID != nil {
+		model.CredentialID = strings.TrimSpace(*request.CredentialID)
+	}
+	if request.NativeProtocol != nil {
+		model.NativeProtocol = *request.NativeProtocol
+	}
+	wire := cmp.Or(model.ConnectionProtocol, model.Protocol)
+	if model.NativeResponsesCompact && wire != "" && wire != protocol.Response {
+		return errors.New("native Responses compaction requires the Responses protocol")
+	}
+	return nil
 }
 
 func (h *ModelHandler) List(w http.ResponseWriter, r *http.Request, providerID string) {
@@ -251,40 +310,6 @@ func (h *ModelHandler) List(w http.ResponseWriter, r *http.Request, providerID s
 			resp.SuccessRate = st.SuccessRate
 			resp.CallCount = st.SuccessSample
 		}
-		resp.RouteCount = refs.Count(m.ID)
-		resp.IsRouteHead = refs.IsHead(m.ID) || mirrorHeads[m.ID]
-		result = append(result, resp)
-	}
-	writeJSON(w, http.StatusOK, result)
-}
-
-// ListAll 扁平返回全部上游模型（跨所有 provider），供前端一次取全、本地按
-// provider_id 分组。此前 Routes/Settings 页先取 providers、再对每个 provider
-// 各发一次 models 请求（1+N）；模型总量不大，一次取回即可。
-//
-// 刻意不带 per-provider 的吞吐/成功率：那是窗口函数重查询（见 ListModelThroughput），
-// 且这两个页面只用到 id/provider_id/model_id/display_name/价格，用不到统计。
-func (h *ModelHandler) ListAll(w http.ResponseWriter, r *http.Request) {
-	models, err := h.store.ListAllUpstreamModels(r.Context())
-	if err != nil {
-		writeServerError(w, "list all upstream models", err)
-		return
-	}
-	// 同样带上链首标记（2026-10-14）：「设置」页也有删除模型的入口，
-	// 那里若不知道链首，会出现「按钮亮着、点下去必然 409」。
-	refs, err := h.store.RouteReferencesByModel(r.Context())
-	if err != nil {
-		writeServerError(w, "load route references", err)
-		return
-	}
-	mirrorHeads, err := h.store.RouteHeadMirrorsByModel(r.Context())
-	if err != nil {
-		writeServerError(w, "load route compat heads", err)
-		return
-	}
-	result := make([]modelResponse, 0, len(models))
-	for _, m := range models {
-		resp := toModelResponse(m)
 		resp.RouteCount = refs.Count(m.ID)
 		resp.IsRouteHead = refs.IsHead(m.ID) || mirrorHeads[m.ID]
 		result = append(result, resp)
@@ -347,8 +372,16 @@ func (h *ModelHandler) Create(w http.ResponseWriter, r *http.Request, providerID
 	if req.CanDisableThinking != nil {
 		m.CanDisableThinking = req.CanDisableThinking.asOpt()
 	}
+	if err := applyModelConnection(m, req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	if err := h.store.CreateUpstreamModel(r.Context(), m); err != nil {
+		if errors.Is(err, store.ErrProviderConnectionMissing) || errors.Is(err, store.ErrProviderCredentialMissing) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if store.IsUniqueViolation(err) {
 			writeError(w, http.StatusConflict, "该上游下已存在同名模型")
 			return
@@ -447,8 +480,16 @@ func (h *ModelHandler) Update(w http.ResponseWriter, r *http.Request, id string)
 	if req.CanDisableThinking != nil {
 		existing.CanDisableThinking = req.CanDisableThinking.asOpt()
 	}
+	if err := applyModelConnection(existing, req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	if err := h.store.UpdateUpstreamModel(r.Context(), id, existing); err != nil {
+		if errors.Is(err, store.ErrProviderConnectionMissing) || errors.Is(err, store.ErrProviderCredentialMissing) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if store.IsUniqueViolation(err) {
 			writeError(w, http.StatusConflict, "该上游下已存在同名模型")
 			return
@@ -555,6 +596,150 @@ func probeErrorHint(err error) string {
 	return "上游拒绝了这次请求：对照上面的错误原文检查请求参数"
 }
 
+// @ts-type ModelProtocolTestResult
+type modelProtocolTestResponse struct {
+	Protocol string `json:"protocol"`
+	modelTestResponse
+}
+
+func (h *ModelHandler) TestProtocols(w http.ResponseWriter, r *http.Request, id string) {
+	model, err := h.store.GetUpstreamModel(r.Context(), id)
+	if err != nil {
+		writeServerError(w, "get upstream model", err)
+		return
+	}
+	if model == nil {
+		writeError(w, http.StatusNotFound, "model not found")
+		return
+	}
+	cfg := h.cfg
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), protocolProbeBudget)
+	defer cancel()
+	results, err := upstream.ProbeModelProtocols(ctx, h.store, model, h.masterKey, cfg)
+	if err != nil {
+		writeServerError(w, "read provider protocol connections", err)
+		return
+	}
+	response := make([]modelProtocolTestResponse, 0, len(results))
+	for _, result := range results {
+		response = append(response, modelProtocolTestResponse{result.Protocol, modelTestReply(model, result.ModelProbeResult)})
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+// @ts-type ModelCapabilityPayload
+type modelCapabilityPayload struct {
+	// ModelID 允许带上编辑框里尚未保存的模型名；空串 = 用库里的值。
+	ModelID string `json:"model_id"`
+	// ConnectionProtocol 为空串表示上游默认连接；nil = 用模型已保存的选择。
+	ConnectionProtocol *string `json:"connection_protocol"`
+	// CredentialID 为空串表示上游默认 Key；nil = 用模型已保存的选择。
+	CredentialID *string `json:"credential_id"`
+}
+
+// @ts-type ModelCapability
+type modelCapabilityResponse struct {
+	Status           string `json:"status"`
+	Message          string `json:"message,omitempty"`
+	ModelID          string `json:"model_id"`
+	ContextWindow    int    `json:"context_window"`
+	MaxOutputTokens  int    `json:"max_output_tokens"`
+	EffortLevels     string `json:"effort_levels"`
+	SupportsThinking *bool  `json:"supports_thinking,omitempty"`
+	ThinkingDialect  string `json:"thinking_dialect,omitempty"`
+}
+
+// Capabilities 用当前表单选择的协议连接与 Key 拉取单个模型的能力元数据。
+// 这是给「编辑模型」里那个刷新按钮用的：默认连接可能只支持 Chat，拿它去
+// 探测会把另一个协议下的上下文/思考挡位读错。
+func (h *ModelHandler) Capabilities(w http.ResponseWriter, r *http.Request, id string) {
+	model, err := h.store.GetUpstreamModel(r.Context(), id)
+	if err != nil {
+		writeServerError(w, "get upstream model", err)
+		return
+	}
+	if model == nil {
+		writeError(w, http.StatusNotFound, "model not found")
+		return
+	}
+
+	var req modelCapabilityPayload
+	if err := decodeJSON(w, r, &req); err != nil {
+		if decodeFailed(err) {
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+
+	provider, err := h.store.GetProvider(r.Context(), model.ProviderID)
+	if err != nil {
+		writeServerError(w, "get provider", err)
+		return
+	}
+	if provider == nil {
+		writeError(w, http.StatusNotFound, "provider not found")
+		return
+	}
+
+	var connection store.ProviderConnection
+	if req.ConnectionProtocol == nil {
+		selected, ok := provider.ModelConnection(*model)
+		if !ok {
+			writeError(w, http.StatusBadRequest, store.ErrProviderConnectionMissing.Error())
+			return
+		}
+		connection = selected
+	} else if wire := protocol.Normalize(*req.ConnectionProtocol); wire == "" {
+		if len(provider.Connections) > 0 {
+			connection = provider.Connections[0]
+		} else {
+			connection = store.ProviderConnection{Protocol: provider.Protocol, Endpoint: provider.Endpoint}
+		}
+	} else {
+		selected, ok := provider.Connection(wire)
+		if !ok {
+			writeError(w, http.StatusBadRequest, store.ErrProviderConnectionMissing.Error())
+			return
+		}
+		connection = selected
+	}
+
+	modelID := strings.TrimSpace(req.ModelID)
+	if modelID == "" {
+		modelID = model.ModelID
+	}
+	credentialID := model.CredentialID
+	if req.CredentialID != nil {
+		credentialID = *req.CredentialID
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	candidate, err := upstream.DiscoverModelCapabilities(
+		ctx, h.store, provider.ID, modelID, connection, credentialID, h.masterKey,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusOK, modelCapabilityResponse{
+			Status: "error", Message: err.Error(), ModelID: modelID,
+		})
+		return
+	}
+	effective, _ := dialect.Resolve(dialect.Auto, modelID)
+	writeJSON(w, http.StatusOK, modelCapabilityResponse{
+		Status:           "ok",
+		ModelID:          modelID,
+		ContextWindow:    candidate.ContextWindow,
+		MaxOutputTokens:  candidate.MaxOutputTokens,
+		EffortLevels:     effortCSV(candidate.EffortLevels),
+		SupportsThinking: candidate.SupportsThinking,
+		ThinkingDialect:  string(effective),
+	})
+}
+
 // Test 对单个上游模型发一次最小真实推理，验证它现在可用。
 //
 // 与 ProviderHandler.Test 的分工：那个测的是「provider 这个 endpoint + 凭据
@@ -582,8 +767,8 @@ func (h *ModelHandler) Test(w http.ResponseWriter, r *http.Request, id string) {
 	// 而不是让管理请求也跟着挂住。
 	//
 	// cfg 的空值兜底：NewModelHandler 的其它调用点（Discover）不碰 cfg，
-	// 所以历史上允许传 nil（测试里就是这么用的）。本端点要经 cfg 算超时、
-	// 还要把它交给 NewProviderClient，是第一个真正依赖它的路径 ——
+	// 所以历史上允许传 nil（测试里就是这么用的）。本端点要经 cfg 算超时，
+	// 是第一个真正依赖它的路径 ——
 	// 请求路径上 deref 一个 nil 指针会把 500 变成 panic，这里补上兜底。
 	cfg := h.cfg
 	if cfg == nil {
@@ -597,7 +782,10 @@ func (h *ModelHandler) Test(w http.ResponseWriter, r *http.Request, id string) {
 	defer cancel()
 
 	res := upstream.TestUpstreamModel(ctx, h.store, m, h.masterKey, cfg)
+	writeJSON(w, http.StatusOK, modelTestReply(m, res))
+}
 
+func modelTestReply(m *store.UpstreamModel, res upstream.ModelProbeResult) modelTestResponse {
 	resp := modelTestResponse{
 		Status:       "ok",
 		ModelID:      m.ModelID,
@@ -614,7 +802,7 @@ func (h *ModelHandler) Test(w http.ResponseWriter, r *http.Request, id string) {
 	} else {
 		resp.Message = fmt.Sprintf("模型可用，%dms", res.LatencyMs)
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return resp
 }
 
 // @ts-type DiscoveredModel
@@ -838,20 +1026,26 @@ func toModelResponse(m store.UpstreamModel) modelResponse {
 	}
 	effective, source := dialect.Resolve(m.ThinkingDialect, m.ModelID)
 	return modelResponse{
-		ID:              m.ID,
-		ProviderID:      m.ProviderID,
-		ModelID:         m.ModelID,
-		DisplayName:     m.DisplayName,
-		ContextWindow:   m.ContextWindow,
-		MaxOutputTokens:     m.MaxOutputTokens,
-		EffortLevels:        levels,
-		UnknownLevels:       m.UnknownLevels,
-		SupportsThinking:    m.SupportsThinking,
-		CanDisableThinking:  m.CanDisableThinking,
-		EffectiveCanDisable: dialect.CanDisable(effective, m.ModelID, m.CanDisableThinking),
-		CanDisableSource:    canDisableSource(m.CanDisableThinking),
-		ThinkingDialect:     m.ThinkingDialect,
-		EffectiveDialect:    effective,
-		DialectSource:       source,
+		ID:                     m.ID,
+		ProviderID:             m.ProviderID,
+		ModelID:                m.ModelID,
+		DisplayName:            m.DisplayName,
+		ContextWindow:          m.ContextWindow,
+		MaxOutputTokens:        m.MaxOutputTokens,
+		EffortLevels:           levels,
+		UnknownLevels:          m.UnknownLevels,
+		SupportsThinking:       m.SupportsThinking,
+		CanDisableThinking:     m.CanDisableThinking,
+		EffectiveCanDisable:    dialect.CanDisable(effective, m.ModelID, m.CanDisableThinking),
+		CanDisableSource:       canDisableSource(m.CanDisableThinking),
+		ThinkingDialect:        m.ThinkingDialect,
+		EffectiveDialect:       effective,
+		DialectSource:          source,
+		Protocol:               m.Protocol,
+		Endpoint:               m.Endpoint,
+		ConnectionProtocol:     m.ConnectionProtocol,
+		CredentialID:           m.CredentialID,
+		NativeResponsesCompact: m.NativeResponsesCompact,
+		NativeProtocol:         m.NativeProtocol,
 	}
 }

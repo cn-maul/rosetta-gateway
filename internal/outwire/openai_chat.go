@@ -19,6 +19,18 @@ type OpenAIChatResponse struct {
 	Model   string             `json:"model"`
 	Choices []OpenAIChatChoice `json:"choices"`
 	Usage   *OpenAIUsage       `json:"usage,omitempty"`
+	// SystemFingerprint 原样回传上游的后端配置指纹（OpenAI 协议特有）。
+	//
+	// rosetta 已经把它解析到 ChatResponse.SystemFingerprint（注释明写
+	// 「so a gateway can forward it rather than silently dropping it」），
+	// 而这里此前没有对应字段，于是读一次就会被网关吞掉。客户端用它判断
+	// 「同一次对话前后是不是被路由到了不同后端配置」，丢掉它意味着
+	// 上游灰度/降级在客户端完全不可见。
+	SystemFingerprint string `json:"system_fingerprint,omitempty"`
+	// ServiceTier 是上游实际使用的服务档位（如 default/flex/priority）。
+	// 与 system_fingerprint 同理：SDK 解析了，这里必须转发，否则请求方
+	// 指定了档位却看不到上游到底用了哪一档。
+	ServiceTier string `json:"service_tier,omitempty"`
 }
 
 type OpenAIChatChoice struct {
@@ -26,6 +38,10 @@ type OpenAIChatChoice struct {
 	Message      *OpenAIMessage `json:"message,omitempty"`
 	Delta        *OpenAIMessage `json:"delta,omitempty"`
 	FinishReason *string        `json:"finish_reason"`
+	// Logprobs 是上游返回的逐 token 对数概率原样透传（仅在客户端请求
+	// logprobs/top_logprobs 时出现）。形状随上游而变，刻意不做建模：
+	// 丢掉它等于让「显式要求 logprobs」的请求静默降级成没有任何概率数据。
+	Logprobs json.RawMessage `json:"logprobs,omitempty"`
 }
 
 type OpenAIMessage struct {
@@ -83,7 +99,7 @@ type SSEWriter struct {
 	w       io.Writer
 	flusher http.Flusher
 	// rw 是底层 ResponseWriter 的引用（可为 nil，单测直接传 bytes.Buffer 时）。
-	// 每次写前用它设单次写截止时间，见 setWriteDeadline 的注释。
+	// 每次写前用它设单次写截止时间，见 writeDeadlineState.refresh 的注释。
 	rw      http.ResponseWriter
 	id      string
 	model   string
@@ -126,6 +142,8 @@ type SSEWriter struct {
 	buf []byte
 	// frame 是复用的「data: …\n\n」帧缓冲，见 writeEventLocked。
 	frame []byte
+	// deadline 按需为底层连接续写截止时间（见 writeDeadlineRefresh）。
+	deadline writeDeadlineState
 }
 
 func NewSSEWriter(w io.Writer, flusher http.Flusher, id, model string, created int64) *SSEWriter {
@@ -186,8 +204,7 @@ func (sw *SSEWriter) WriteEvent(event, data string) error {
 // 它们不能调 WriteEvent（会二次加锁 → 死锁），而重复一遍写逻辑又会把
 // 「写失败要记 writeErr」这条纪律再抄一份。
 func (sw *SSEWriter) writeEventLocked(event string, data []byte) error {
-	setWriteDeadline(sw.rw)
-	defer clearWriteDeadline(sw.rw)
+	sw.deadline.refresh(sw.rw)
 	if event != "" {
 		if _, err := fmt.Fprintf(sw.w, "event: %s\n", event); err != nil {
 			sw.noteWriteErr(err)
@@ -214,9 +231,11 @@ func (sw *SSEWriter) writeEventLocked(event string, data []byte) error {
 func (sw *SSEWriter) WriteComment(text string) error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
-	setWriteDeadline(sw.rw)
-	defer clearWriteDeadline(sw.rw)
-	if _, err := fmt.Fprintf(sw.w, ": %s\n\n", text); err != nil {
+	sw.deadline.refresh(sw.rw)
+	sw.frame = append(sw.frame[:0], ": "...)
+	sw.frame = append(sw.frame, text...)
+	sw.frame = append(sw.frame, '\n', '\n')
+	if _, err := sw.w.Write(sw.frame); err != nil {
 		sw.noteWriteErr(err)
 		return err
 	}
@@ -224,6 +243,13 @@ func (sw *SSEWriter) WriteComment(text string) error {
 		sw.flusher.Flush()
 	}
 	return nil
+}
+
+// clearDeadline 在流收尾时清掉底层连接的写截止时间。
+func (sw *SSEWriter) clearDeadline() {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	sw.deadline.clear(sw.rw)
 }
 
 // noteWriteErr 记下第一次写失败（后续的失败不覆盖第一次的原因：
@@ -278,36 +304,84 @@ func (sw *SSEWriter) writeChoiceChunk(deltaJSON []byte, finish *string) error {
 
 // appendJSONString 把 s 作为 JSON 字符串字面量追加到 dst。
 //
-// 用 strconv.AppendQuote 而不是 fmt：它直接处理转义（引号、反斜杠、
-// 控制字符），且不像 fmt 那样走反射 —— 热路径上每个事件都要用。
-// encoding/json 对字符串的转义规则与 strconv 的实现一致（都会转义
-// <、>、& 吗？见下方说明）。
+// # 为什么不再用 strconv.AppendQuote
 //
-// ⚠️ 两者对 U+2028/U+2029 与 HTML 敏感字符的处理**不同**：
-// strconv 不转义 `<> &` 与 U+2028/U+2029，而 encoding/json 会。
-// 对 SSE 的 data 段而言，这两者的产物都是合法 JSON，客户端解析后得到
-// 同一个字符串 —— 差别只在字节层面，不影响语义。为保持与旧实现
-// **逐字节一致**，凡是用 AppendQuote 拼接的位置都只用于
-// id/model/finish_reason 这类受控枚举值（不含用户输入）。模型输出
-// （content/arguments）一律走 json.Marshal。
+// strconv 的引号规则是 **Go 字符串字面量**，不是 JSON：控制字符会编码成
+// `\a`/`\v`/`\xNN` 这些 **JSON 不认识**的转义，非法 UTF-8 会变成 `\xNN`
+// 而不是替换成 U+FFFD。此前的前提是「只用于 id/model/finish_reason 这类
+// 受控枚举值」，但 SetResponseID 会把**上游返回的 id** 原样塞进来，
+// 前提并不成立。一旦 id 里出现这些字节，产出的就是解析不了的 chunk。
+//
+// 这里改走 encoding/json 保证转义合法（与旧实现逐字节一致）。调用点都很
+// 稀疏 —— 每个流最多重建一次信封、发一次 finish 分片 —— 因此这里的一次
+// Marshal 分配完全可以接受，正确性优先。
 func appendJSONString(dst []byte, s string) []byte {
-	return strconv.AppendQuote(dst, s)
+	encoded, err := json.Marshal(s)
+	if err != nil {
+		// 字符串永远不会让 Marshal 失败；守住契约，退化成空串而不是半截 JSON。
+		return append(dst, `""`...)
+	}
+	return append(dst, encoded...)
 }
 
-// ensureRole 在首个内容/工具分片前补发 delta.role="assistant"，符合 OpenAI 流式约定。
+// writeDeltaField 发一个「delta 里只有一个字符串字段」的分片
+// （content / reasoning_content / role）。
+//
+// # 为什么不复用 writeChunk(map[string]any)
+//
+// 那条路每个分片都要分配一个 map、让 encoding/json 反射遍历一次，再
+// Marshal 出与上一片几乎相同的字节。流式回答动辄成百上千片，这正是
+// 热路径上最稳定的分配与 CPU 来源。这里直接拼信封 + 一次 json.Marshal
+// （只编码变化的字符串，保证转义与旧实现逐字节一致）。
+//
+// ensureRole 与内容分片的「补 role」在**同一把锁**内完成：旧实现先在锁外
+// 判断/置位 roleSent，再进 writeChunk 加锁，心跳 goroutine 并发时可能
+// 观察到「role 已置位但 role 分片尚未写出」的中间态。
+func (sw *SSEWriter) writeDeltaField(field, value string) error {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if field != "role" && !sw.roleSent {
+		sw.roleSent = true
+		if err := sw.writeDeltaFieldLocked("role", []byte(`"assistant"`)); err != nil {
+			return err
+		}
+	}
+	return sw.writeDeltaFieldLocked(field, encoded)
+}
+
+// writeDeltaFieldLocked 在已持锁的前提下拼一个 delta 分片。
+//
+// 分片形状（与旧 map 版本逐字节一致）：
+//
+//	{"id":...,"choices":[{"index":0,"delta":{"<field>":<json>},"finish_reason":null}]}
+func (sw *SSEWriter) writeDeltaFieldLocked(field string, encodedValue []byte) error {
+	sw.buf = append(sw.buf[:0], sw.envelope...)
+	sw.buf = append(sw.buf, `{"index":0,"delta":{"`...)
+	sw.buf = append(sw.buf, field...)
+	sw.buf = append(sw.buf, `":`...)
+	sw.buf = append(sw.buf, encodedValue...)
+	sw.buf = append(sw.buf, `},"finish_reason":null}]}`...)
+	return sw.writeEventLocked("", sw.buf)
+}
+
+// ensureRole 在首个内容/工具分片前补发 delta.role="assistant"。
+// 单独的 role 分片仍然可能出现在工具调用首片之前，保留这个方法给工具路径。
 func (sw *SSEWriter) ensureRole() error {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
 	if sw.roleSent {
 		return nil
 	}
 	sw.roleSent = true
-	return sw.writeChunk(map[string]any{"role": "assistant"}, nil)
+	return sw.writeDeltaFieldLocked("role", []byte(`"assistant"`))
 }
 
 func (sw *SSEWriter) WriteTextDelta(delta string) error {
-	if err := sw.ensureRole(); err != nil {
-		return err
-	}
-	return sw.writeChunk(map[string]any{"content": delta}, nil)
+	return sw.writeDeltaField("content", delta)
 }
 
 // WriteThinkingDelta 把上游的推理（思维链）增量透传为 delta.reasoning_content。
@@ -321,10 +395,7 @@ func (sw *SSEWriter) WriteTextDelta(delta string) error {
 // finish_reason:"stop" + [DONE] 收尾，下游只能报出「流式响应中没有内容」这种
 // 指向不了任何一层的错误。
 func (sw *SSEWriter) WriteThinkingDelta(delta string) error {
-	if err := sw.ensureRole(); err != nil {
-		return err
-	}
-	return sw.writeChunk(map[string]any{"reasoning_content": delta}, nil)
+	return sw.writeDeltaField("reasoning_content", delta)
 }
 
 // WriteToolCallDelta 发一个工具调用增量分片。
@@ -364,13 +435,9 @@ func (sw *SSEWriter) WriteThinkingDelta(delta string) error {
 //
 // 内部字段的填法见下方实现处的注释，那里有个真实的覆盖隐患。
 func (sw *SSEWriter) WriteToolCallDelta(index int, id, name, argsDelta string) error {
-	if err := sw.ensureRole(); err != nil {
+	argsJSON, err := json.Marshal(argsDelta)
+	if err != nil {
 		return err
-	}
-	td := map[string]any{"index": index}
-	if id != "" {
-		td["id"] = id
-		td["type"] = "function"
 	}
 	// function 恒存在：缺失即触发严格客户端的 schema 校验失败（见函数注释）。
 	//
@@ -387,12 +454,48 @@ func (sw *SSEWriter) WriteToolCallDelta(index int, id, name, argsDelta string) e
 	// 但 name:"" 是「有定义的空串」，会被它覆盖到已收到的真实工具名上 ——
 	// 于是工具名丢失、工具调用失效。这个隐患是填空串**引入**的，
 	// 照 OpenAI 的格式省略该键则两种写法都安全。
-	fn := map[string]any{"arguments": argsDelta}
+	var nameJSON []byte
 	if name != "" {
-		fn["name"] = name
+		if nameJSON, err = json.Marshal(name); err != nil {
+			return err
+		}
 	}
-	td["function"] = fn
-	return sw.writeChunk(map[string]any{"tool_calls": []map[string]any{td}}, nil)
+	var idJSON []byte
+	if id != "" {
+		if idJSON, err = json.Marshal(id); err != nil {
+			return err
+		}
+	}
+
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if !sw.roleSent {
+		sw.roleSent = true
+		if err := sw.writeDeltaFieldLocked("role", []byte(`"assistant"`)); err != nil {
+			return err
+		}
+	}
+	// 键序刻意照 encoding/json 对 map 的排序（function, id, index, type）：
+	// 旧实现的 map 版本按字母序编码，保持逐字节一致，测试与下游缓存都不受影响。
+	sw.buf = append(sw.buf[:0], sw.envelope...)
+	sw.buf = append(sw.buf, `{"index":0,"delta":{"tool_calls":[{"function":{"arguments":`...)
+	sw.buf = append(sw.buf, argsJSON...)
+	if name != "" {
+		sw.buf = append(sw.buf, `,"name":`...)
+		sw.buf = append(sw.buf, nameJSON...)
+	}
+	sw.buf = append(sw.buf, '}')
+	if id != "" {
+		sw.buf = append(sw.buf, `,"id":`...)
+		sw.buf = append(sw.buf, idJSON...)
+	}
+	sw.buf = append(sw.buf, `,"index":`...)
+	sw.buf = strconv.AppendInt(sw.buf, int64(index), 10)
+	if id != "" {
+		sw.buf = append(sw.buf, `,"type":"function"`...)
+	}
+	sw.buf = append(sw.buf, `}]},"finish_reason":null}]}`...)
+	return sw.writeEventLocked("", sw.buf)
 }
 
 // WriteFinish 发出带 finish_reason 的收尾分片（delta 为空），必须在 [DONE] 之前。
@@ -525,6 +628,15 @@ func WriteNonStreamResponse(w http.ResponseWriter, resp *rosetta.ChatResponse, m
 		Model:   model,
 		Choices: choices,
 		Usage:   usage,
+		// 字段透传：SDK 已经解析出来的上游元信息，不在网关这一层丢弃。
+		SystemFingerprint: resp.SystemFingerprint,
+		ServiceTier:       resp.ServiceTier,
+	}
+	// logprobs 挂在 choice 上（OpenAI 的线格式），而 SDK 把它存在
+	// ChatResponse 顶层（各协议的原始载荷）。只有单候选时才搬得动：
+	// n>1 已在入口拒绝，所以这里恒为候选 0。
+	if len(resp.Logprobs) != 0 && len(out.Choices) > 0 {
+		out.Choices[0].Logprobs = resp.Logprobs
 	}
 
 	return encodeNonStreamPayload(w, out)

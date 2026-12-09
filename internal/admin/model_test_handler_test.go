@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,7 +15,56 @@ import (
 
 	"github.com/cn-maul/rosetta-gateway/internal/config"
 	"github.com/cn-maul/rosetta-gateway/internal/store"
+	"github.com/cn-maul/rosetta-gateway/internal/upstream"
 )
+
+func TestModelProtocolsUseModelEndpointAndConfiguredWire(t *testing.T) {
+	providerDefault := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(providerDefault.Close)
+	modelServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&body); err != nil || body.Model != "probe-model" {
+			t.Errorf("probe body: %+v, %v", body, err)
+		}
+		if request.URL.Path != "/sub/v1/responses" {
+			http.NotFound(writer, request)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(writer, `{"id":"resp_test","object":"response","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}`)
+	}))
+	t.Cleanup(modelServer.Close)
+	db := probeTestStore(t, providerDefault.URL, true)
+	ctx := t.Context()
+	model, err := db.GetUpstreamModel(ctx, "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	model.Endpoint, model.Protocol = modelServer.URL+"/sub/v1", "response"
+	if err := db.UpdateUpstreamModel(ctx, model.ID, model); err != nil {
+		t.Fatal(err)
+	}
+	probe := probeHandler(t, db)
+	recorder := httptest.NewRecorder()
+	probe.TestProtocols(recorder, httptest.NewRequest(http.MethodPost, "/admin/api/models/m1/protocols/test", nil), model.ID)
+	var results []modelProtocolTestResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &results); err != nil || recorder.Code != http.StatusOK || len(results) != 3 {
+		t.Fatalf("probe response %d: %s (%v)", recorder.Code, recorder.Body, err)
+	}
+	if results[0].Protocol != "chat" || results[0].Status != "error" || results[1].Protocol != "response" || results[1].Status != "ok" || results[1].OutputTokens != 1 || results[2].Protocol != "anthropic" || results[2].Status != "error" {
+		t.Fatalf("unexpected probe results: %+v", results)
+	}
+	pool := upstream.NewPool(slog.Default())
+	if err := pool.BuildFromStore(ctx, db, testCredentialKey, config.Default()); err != nil {
+		t.Fatal(err)
+	}
+	client, _, _, err := pool.ClientView().SelectModelClient("probe", model.ID, model.ModelID, "", "", [32]byte{})
+	if err != nil || client.Endpoint() != model.Endpoint || pool.ClientView().ModelProtocol("probe", model.ID) != "response" {
+		t.Fatalf("runtime override: client=%v err=%v", client, err)
+	}
+}
 
 // ---------------------------------------------------------------------------
 // 单模型可用性探测（ModelHandler.Test）

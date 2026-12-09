@@ -350,10 +350,35 @@ export function UsageStackedChart({
   )
 
   return (
-    <div
-      role="img"
-      aria-label={`用量趋势，按${DIMENSION_LABELS[dimension]}拆分为 ${model.series.length} 条序列`}
-    >
+    <div>
+      {/* 图例：堆叠柱/折线的颜色必须能对应到模型，否则颜色只是装饰。
+          可以点击时与柱体同一点击行为（下钻到该名称）。 */}
+      <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        {model.series.map((s) =>
+          onPickName ? (
+            <Button
+              key={s.key}
+              variant="ghost"
+              size="sm"
+              onPress={() => onPickName(s.name)}
+              className="text-muted hover:text-foreground h-6 min-h-6 max-w-[12rem] gap-1.5 px-1.5 text-[11.5px] font-normal"
+              aria-label={s.name}
+            >
+              <span className="size-2 shrink-0 rounded-full" style={{ background: s.color }} aria-hidden="true" />
+              <span className="truncate">{s.name}</span>
+            </Button>
+          ) : (
+            <span key={s.key} className="text-muted inline-flex max-w-[12rem] items-center gap-1.5 text-[11.5px]" title={s.name}>
+              <span className="size-2 shrink-0 rounded-full" style={{ background: s.color }} aria-hidden="true" />
+              <span className="truncate">{s.name}</span>
+            </span>
+          ),
+        )}
+      </div>
+      <div
+        role="img"
+        aria-label={`用量趋势，按${DIMENSION_LABELS[dimension]}拆分为 ${model.series.length} 条序列`}
+      >
       <ResponsiveContainer width="100%" height={300}>
         {stacked ? (
           <BarChart data={model.rows} margin={{ top: 10, right: 8, bottom: 0, left: -10 }}>
@@ -398,6 +423,7 @@ export function UsageStackedChart({
           </LineChart>
         )}
       </ResponsiveContainer>
+      </div>
     </div>
   )
 }

@@ -57,3 +57,22 @@ func TestSelectClientRejectsPinnedCredentialVersionChange(t *testing.T) {
 		t.Fatalf("pinned select must reject a credential whose key changed")
 	}
 }
+
+func TestModelCooldownKeepsOtherModelsAndCredentialsUsable(t *testing.T) {
+	pool, version := multiCredentialPool(t)
+	view := pool.ClientView()
+	primary, _, _, err := view.SelectClient("testprov", "", "testprov-first", version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.MarkModelCooldown("testprov-first", version, primary.Endpoint(), "chat", "limited", time.Minute)
+	if _, _, _, err := view.SelectModelClient("testprov", "m1", "limited", "", "testprov-first", version); err == nil {
+		t.Fatal("cooled combination selected")
+	}
+	if _, credential, _, err := view.SelectModelClient("testprov", "m1", "limited", "", "", [32]byte{}); err != nil || credential != "testprov-second" {
+		t.Fatalf("other credential = %q, err=%v", credential, err)
+	}
+	if _, credential, _, err := view.SelectModelClient("testprov", "m2", "another", "", "testprov-first", version); err != nil || credential != "testprov-first" {
+		t.Fatalf("other model = %q, err=%v", credential, err)
+	}
+}

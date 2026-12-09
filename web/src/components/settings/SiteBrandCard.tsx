@@ -117,26 +117,15 @@ export function SiteBrandCard({ onSaved }: { onSaved?: () => void }) {
   }
 
   return (
-    <SectionCard
-      title="站点标识"
-      description="显示在登录页上方与侧栏左上角。留空则使用默认名称与首字母方块。"
-    >
+    <SectionCard title="站点标识">
       <div className="flex max-w-[680px] flex-col gap-4">
-        <div className="flex items-center gap-3">
+        <div>
           <BrandMark size={44} />
-          <div className="text-muted text-[11px] leading-relaxed">
-            当前效果预览
-            <br />
-            {logo ? '已设置 LOGO' : '未设置 LOGO，显示站点名首字'}
-          </div>
         </div>
 
         <TextField aria-label="站点名称" value={name} onChange={setName}>
           <Label>站点名称</Label>
           <Input placeholder={DEFAULT_SITE_NAME} autoComplete="off" />
-          <span className="text-muted text-[11px]">
-            最多 {MAX_NAME_RUNES} 个字；留空则显示「{DEFAULT_SITE_NAME}」
-          </span>
         </TextField>
 
         <div className="flex flex-col gap-1">
@@ -151,9 +140,6 @@ export function SiteBrandCard({ onSaved }: { onSaved?: () => void }) {
               </Button>
             ) : null}
           </div>
-          <span className="text-muted text-[11px]">
-            支持 PNG / JPEG / SVG 等，{Math.round(MAX_LOGO_BYTES / 1024)}KB 以内；横版 LOGO 不会被裁切
-          </span>
         </div>
 
         <div>

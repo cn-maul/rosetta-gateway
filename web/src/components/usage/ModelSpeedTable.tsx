@@ -9,7 +9,7 @@ import type { UsageGroupEntry } from '../../types'
  * 与 KPI 带同一口径。最多 10 行，完整清单仍由下方「分组明细」承担。
  */
 export function ModelSpeedTable({ records }: { records: UsageGroupEntry[] }) {
-  const rows = [...records].sort((a, b) => b.tps - a.tps).slice(0, 10)
+  const rows = records.toSorted((a, b) => b.tps - a.tps).slice(0, 10)
 
   if (rows.length === 0) {
     return (

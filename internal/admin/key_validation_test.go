@@ -170,20 +170,19 @@ func TestKeyHandler_CannotClaimToAdmin(t *testing.T) {
 func snapshotWithRoute(t *testing.T, publicName string) {
 	t.Helper()
 	snap := &snapshot.Snapshot{
-		Routes:     routing.NewRouteIndex(),
+		Routes: routing.Compile(routing.Graph{
+			Providers: []routing.ProviderRef{{ID: "p1", Slug: "p1", Protocol: "chat", Enabled: true}},
+			Models:    []routing.UpstreamModel{{ID: "m1", ProviderID: "p1", ModelID: "m1"}},
+			Routes:    []routing.Route{{ID: "r1", PublicName: publicName, ProviderID: "p1", UpstreamModelID: "m1", Enabled: true}},
+		}),
 		Providers:  map[string]*snapshot.ProviderSnapshot{},
 		KeysByHash: map[string]*snapshot.KeySnapshot{},
 		UsersByID:  map[string]*snapshot.UserSnapshot{},
 	}
-	ri := routing.NewRouteIndex()
-	ri.AddProvider(&routing.ProviderRef{ID: "p1", Slug: "p1", Protocol: "chat", Enabled: true})
-	ri.AddUpstreamModel(&routing.UpstreamModel{ID: "m1", ProviderID: "p1", ModelID: "m1"})
-	ri.AddRoute(&routing.Route{ID: "r1", PublicName: publicName, ProviderID: "p1", UpstreamModelID: "m1", Enabled: true})
-	snap.Routes = ri
 	snapshot.Init(snap)
 	t.Cleanup(func() {
 		snapshot.Init(&snapshot.Snapshot{
-			Routes:     routing.NewRouteIndex(),
+			Routes:     &routing.RouteIndex{},
 			Providers:  map[string]*snapshot.ProviderSnapshot{},
 			KeysByHash: map[string]*snapshot.KeySnapshot{},
 			UsersByID:  map[string]*snapshot.UserSnapshot{},

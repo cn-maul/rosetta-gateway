@@ -5,7 +5,6 @@ import { api } from '../api'
 import { confirmBox } from '../ui/confirm'
 import { AppModal } from '../ui/AppModal'
 import { DataTable } from '../ui/DataTable'
-import { StatStrip } from '../ui/StatStrip'
 import { PageHeader } from '../ui/PageHeader'
 import type { Network } from '../types'
 
@@ -123,7 +122,7 @@ export function Networks() {
   return (
     <>
       <PageHeader
-        title="代理"
+        title="出站代理"
         actions={
           <>
             <Button variant="secondary" isDisabled={loading} onPress={reload}>
@@ -136,12 +135,17 @@ export function Networks() {
         }
       />
 
-      <StatStrip
-        ariaLabel="代理概况"
-        loading={loading}
-        className="mb-4 lg:grid-cols-3"
-        items={[{ label: '代理网络', value: rows.length }]}
-      />
+      {/* 这里只有一个读数：用整条 StatStrip 会留下 3 个空格子的灰色底板，
+          视觉上像半张表没加载出来。单读数收成一张小卡。 */}
+      <div
+        className="border-separator bg-surface mb-4 inline-flex items-baseline gap-2.5 rounded-xl border px-4 py-3"
+        role="group"
+        aria-label="代理概况"
+        aria-busy={loading || undefined}
+      >
+        <span className="text-muted text-[11.5px]">代理网络</span>
+        <span className="text-[22px] leading-none font-semibold tabular-nums">{rows.length}</span>
+      </div>
 
       <DataTable
         label="代理列表"

@@ -1,8 +1,8 @@
 import type { ReactNode } from 'react'
 import { Button, Switch } from '@heroui/react'
-import { protocolLabel } from '../../protocols'
+import { PROTOCOL_TONES, protocolLabel } from '../../protocols'
+import { connectionLabel } from './ProviderConnections'
 import { SectionCard } from '../../ui/SectionCard'
-import { StatusChip } from '../../ui/StatusChip'
 import type { Network, Provider } from '../../types'
 
 function fmtTimeoutSec(ms: number): string {
@@ -17,7 +17,7 @@ function fmtTimeoutSec(ms: number): string {
 function KvRow({ k, title, children }: { k: string; title?: string; children: ReactNode }) {
   return (
     <div className="border-separator flex min-w-0 items-center gap-3 border-b py-1.5 last:border-b-0">
-      <span className="text-muted w-[84px] shrink-0 text-[12.5px]">{k}</span>
+      <span className="text-muted w-[112px] shrink-0 text-[12.5px] whitespace-nowrap">{k}</span>
       <span title={title} className="min-w-0 flex-1 truncate text-[13px]">
         {children}
       </span>
@@ -33,6 +33,7 @@ function KvRow({ k, title, children }: { k: string; title?: string; children: Re
 export function ProviderOverviewCard({
   provider,
   networks,
+  defaultKeyLabel,
   toggling,
   onEdit,
   onRemove,
@@ -40,6 +41,7 @@ export function ProviderOverviewCard({
 }: {
   provider: Provider
   networks: Network[]
+  defaultKeyLabel?: string
   toggling: boolean
   onEdit: () => void
   onRemove: () => void
@@ -77,13 +79,27 @@ export function ProviderOverviewCard({
       }
     >
       <div className="flex flex-col">
-        <KvRow k="类型">
-          <StatusChip tone="dim">{protocolLabel(provider.protocol)}</StatusChip>
+        <KvRow k="默认协议">
+          <span className={`${PROTOCOL_TONES[provider.protocol] ?? 'tone-primary'} protocol-pill`}>
+            {protocolLabel(provider.protocol)}
+          </span>
         </KvRow>
         {/* Endpoint 的可辨识信息在路径尾巴上，掐尾省略（…）会把
             「chat/completions」这半截丢掉 —— 换行而不是省略。 */}
-        <KvRow k="Endpoint">
+        <KvRow k="EndPoint">
           <span className="font-mono break-all">{provider.endpoint}</span>
+        </KvRow>
+        {(provider.connections ?? []).slice(1).map((connection) => (
+          <KvRow key={connection.protocol} k={connectionLabel(connection.protocol)}>
+            <span className="font-mono break-all">{connection.endpoint}</span>
+          </KvRow>
+        ))}
+        <KvRow k="默认 Key">
+          <span className="text-muted">
+            {provider.default_credential_id
+              ? defaultKeyLabel || provider.default_credential_id.slice(0, 8)
+              : '自动 · 最早添加的可用 Key'}
+          </span>
         </KvRow>
         <KvRow k="代理" title={provider.proxy_url || '直连（不经过代理）'}>
           {provider.network_id ? (

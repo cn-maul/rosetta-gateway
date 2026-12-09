@@ -15,6 +15,7 @@ import (
 
 	"github.com/cn-maul/rosetta-gateway/internal/api"
 	"github.com/cn-maul/rosetta-gateway/internal/config"
+	"github.com/cn-maul/rosetta-gateway/internal/lifecycle"
 	"github.com/cn-maul/rosetta-gateway/internal/ratelimit"
 	"github.com/cn-maul/rosetta-gateway/internal/runtime"
 	"github.com/cn-maul/rosetta-gateway/internal/server"
@@ -22,7 +23,6 @@ import (
 	"github.com/cn-maul/rosetta-gateway/internal/store"
 	"github.com/cn-maul/rosetta-gateway/internal/upstream"
 	"github.com/cn-maul/rosetta-gateway/internal/usage"
-	"github.com/cn-maul/rosetta-gateway/internal/userauth"
 )
 
 type runtimeReloader = runtime.Reloader
@@ -109,47 +109,18 @@ func openTestStore(t *testing.T) *store.Store {
 
 // newDiscardApp 组一个只关心路由/管理面形状的 app：临时库、丢弃日志，
 // 空的 pool 与限流器。数据面语义由 handleIngress 侧用例覆盖。
-func newDiscardApp(t *testing.T) (*gatewayApp, *store.Store) {
+func newDiscardApp(t *testing.T) (*api.App, *store.Store) {
 	t.Helper()
 	db := openTestStore(t)
-	return buildApp(routeDeps{
-		db: db, cfg: config.Default(), logger: discardLogger(),
-		pool: upstream.NewPool(discardLogger()), rateLimiter: ratelimit.New(),
-		usage: newUsageRecorder(db, discardLogger()),
+	logger := discardLogger()
+	cfg := config.Default()
+	pool := upstream.NewPool(logger)
+	reloader := runtime.New(db, nil, pool, cfg, logger)
+	manager := lifecycle.NewManager(db, reloader)
+	return api.BuildApp(api.Deps{
+		DB: db, Config: cfg, Logger: logger, Pool: pool, Reloader: reloader,
+		RateLimiter: ratelimit.New(), Usage: newUsageRecorder(db, logger), Lifecycle: manager,
 	}), db
 }
 
-// routeDeps is the package-local compatibility shape used by the existing
-// end-to-end tests. The production assembler is owned by internal/api.
-type routeDeps struct {
-	db          *store.Store
-	cfg         *config.Config
-	logger      *slog.Logger
-	masterKey   []byte
-	pool        *upstream.Pool
-	reloader    *runtime.Reloader
-	sessionMgr  *userauth.Manager
-	rateLimiter *ratelimit.Limiter
-	usage       *usageRecorder
-}
-
-type gatewayApp = api.App
 type registeredRoute = api.Route
-
-func buildApp(d routeDeps) *gatewayApp {
-	return api.BuildApp(toAPIDeps(d))
-}
-
-func toAPIDeps(d routeDeps) api.Deps {
-	return api.Deps{
-		DB:          d.db,
-		Config:      d.cfg,
-		Logger:      d.logger,
-		MasterKey:   d.masterKey,
-		Pool:        d.pool,
-		Reloader:    d.reloader,
-		SessionMgr:  d.sessionMgr,
-		RateLimiter: d.rateLimiter,
-		Usage:       d.usage,
-	}
-}

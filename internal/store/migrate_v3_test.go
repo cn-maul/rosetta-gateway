@@ -149,17 +149,6 @@ func readCSVFile(t *testing.T, path string) [][]string {
 	return rows
 }
 
-func csvContains(rows [][]string, needle string) bool {
-	for _, row := range rows {
-		for _, cell := range row {
-			if strings.Contains(cell, needle) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // csvCell returns the value in the named column of data row idx (excluding the
 // header row), failing the test if the column is absent or the row too short.
 func csvCell(t *testing.T, name string, rows [][]string, idx int, column string) string {

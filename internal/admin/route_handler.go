@@ -48,7 +48,8 @@ type routeResponse struct {
 	Enabled         bool   `json:"enabled"`
 	CreatedAt       int64  `json:"created_at"`
 
-	FailoverEnabled bool `json:"failover_enabled"`
+	FailoverEnabled  bool   `json:"failover_enabled"`
+	PreferredModelID string `json:"preferred_model_id"`
 }
 
 // writeRouteWriteError 把 route 写操作的失败映射成合适的状态码。
@@ -218,6 +219,33 @@ func (h *RouteHandler) Delete(w http.ResponseWriter, r *http.Request, id string)
 	}
 }
 
+func (h *RouteHandler) SetPreferredModel(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireAdmin(w, r); !ok {
+		return
+	}
+	var req struct {
+		ModelID *string `json:"model_id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		if !decodeFailed(err) {
+			writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		}
+		return
+	}
+	if req.ModelID == nil {
+		writeError(w, http.StatusBadRequest, "model_id is required")
+		return
+	}
+	switch err := h.store.SetPreferredRouteModel(r.Context(), r.PathValue("id"), *req.ModelID); {
+	case errors.Is(err, store.ErrUnavailableRouteTarget):
+		writeError(w, http.StatusConflict, "该上游目标已停用或不在路由中，请刷新后重试")
+	case err != nil:
+		writeRouteWriteError(w, "select preferred route model", err)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func toRouteResponse(r store.Route) routeResponse {
 	return routeResponse{
 		ID:              r.ID,
@@ -227,6 +255,7 @@ func toRouteResponse(r store.Route) routeResponse {
 		Enabled:         r.Enabled,
 		CreatedAt:       r.CreatedAt,
 
-		FailoverEnabled: r.FailoverEnabled,
+		FailoverEnabled:  r.FailoverEnabled,
+		PreferredModelID: r.PreferredModelID,
 	}
 }

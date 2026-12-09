@@ -66,3 +66,38 @@ func TestAdminGateGuard_FailsClosed(t *testing.T) {
 		t.Fatalf("空 ID admin 必须 fail-closed，code=%d reached=%v", code, reached)
 	}
 }
+
+// 普通用户侧栏里的「用量统计 / 调用日志」会调这些端点。
+//
+// 白名单是**精确路由匹配**：少一条不是「降级」，而是打开页面就看到
+// 「加载用量趋势失败：需要管理员权限」。2026-12-08 实际发生过一次 ——
+// /usage/timeseries 是后来新增的端点，handler 早就用 callerScope 收窄了
+// 作用域，只差网关层这一行放行。
+func TestUserAccessibleRoutes_UsagePageEndpoints(t *testing.T) {
+	for _, pattern := range []string{
+		"GET /admin/api/stats",
+		"GET /admin/api/usage/by-day",
+		"GET /admin/api/usage/by-key",
+		"GET /admin/api/usage/by-model",
+		"GET /admin/api/usage/by-provider",
+		"GET /admin/api/usage/timeseries",
+		"GET /admin/api/usage/history",
+		"GET /admin/api/usage/history.csv",
+	} {
+		if !Allowed(pattern) {
+			t.Errorf("%s 必须对普通用户开放：用量统计/调用日志页依赖它", pattern)
+		}
+	}
+
+	// 反向：这几条必须保持 admin-only。放行它们等于把全站账单或不可逆操作
+	// 交给普通用户 —— 白名单是第一道，handler 内 requireAdmin 是第二道。
+	for _, pattern := range []string{
+		"GET /admin/api/usage/by-user",
+		"GET /admin/api/usage/targets",
+		"POST /admin/api/usage/prune",
+	} {
+		if Allowed(pattern) {
+			t.Errorf("%s 不该对普通用户开放", pattern)
+		}
+	}
+}

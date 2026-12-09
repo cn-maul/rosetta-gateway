@@ -113,36 +113,26 @@ export function UserCreateModal({ open, onClose, groups, onSaved }: UserCreateMo
     >
       <div className="grid grid-cols-1 gap-x-4.5 gap-y-3 sm:grid-cols-2">
         <TextField aria-label="用户名" isRequired value={name} onChange={setName}>
-          <Label>用户名 *</Label>
-          <Input placeholder="3-32 位字母数字-_." autoComplete="off" />
-          <span className="text-muted text-[11px]">登录用。不支持中文与空格。</span>
+          <Label>用户名</Label>
+          <Input autoComplete="off" />
         </TextField>
         <TextField aria-label="初始密码" isRequired value={password} onChange={setPassword}>
-          <Label>初始密码 *</Label>
-          <Input type="password" autoComplete="new-password" placeholder="至少 8 个字符" />
-          <span className="text-muted text-[11px]">创建后由用户自行登录修改。</span>
+          <Label>初始密码</Label>
+          <Input type="password" autoComplete="new-password" />
         </TextField>
         <div>
           <Label>角色</Label>
           <div className="mt-1.5">
             <RoleSelect value={role} onChange={setRole} />
           </div>
-          <span className="text-muted mt-1 block text-[11px]">管理员可见全部页面与所有用户的数据。</span>
         </div>
         <div>
           <Label>分组</Label>
           <div className="mt-1.5">
             <GroupSelect value={group} onChange={setGroup} groups={groups} />
           </div>
-          <span className="text-muted mt-1 block text-[11px]">分组决定能用哪些模型。未分组 = 不限制。</span>
         </div>
-        <TokenField
-          label="额度上限（token）"
-          value={quota}
-          onChange={setQuota}
-          placeholder="0"
-          hint="0 = 不限；可写 1M / 1B"
-        />
+        <TokenField label="额度上限（token）" value={quota} onChange={setQuota} placeholder="0" />
       </div>
       {err ? (
         <div className="text-danger mt-3 text-[12.5px]" role="alert">
@@ -263,30 +253,18 @@ export function UserEditModal({
                 <span className="text-warning mt-1 block text-[11px]">
                   该账号未设密码，请先重置密码再升级。
                 </span>
-              ) : (
-                <span className="text-muted mt-1 block text-[11px]">
-                  管理员可见全部页面与所有用户的数据。改角色会让该用户所有登录状态立即失效。
-                </span>
-              )}
+              ) : null}
             </div>
             <div>
               <Label>分组</Label>
               <div className="mt-1.5">
                 <GroupSelect value={group} onChange={setGroup} groups={groups} />
               </div>
-              <span className="text-muted mt-1 block text-[11px]">分组决定能用哪些模型。未分组 = 不限制。</span>
             </div>
-            <TokenField
-              label="额度上限（token）"
-              value={quota}
-              onChange={setQuota}
-              placeholder="0"
-              hint={`0 = 不限。已用 ${fmtTokens(user.used_tokens)}；可写 1M / 1B。`}
-            />
+            <TokenField label="额度上限（token）" value={quota} onChange={setQuota} placeholder="0" />
             <TextField aria-label="备注" value={remark} onChange={setRemark}>
               <Label>备注</Label>
-              <Input placeholder="可选，仅管理员可见" autoComplete="off" />
-              <span className="text-muted text-[11px]">用户名不可改。</span>
+              <Input autoComplete="off" />
             </TextField>
           </div>
           {err ? (
@@ -368,9 +346,7 @@ export function UserPasswordModal({
         <Input type="password" autoComplete="new-password" />
         {value && checkPasswordStrength(value) ? (
           <span className="text-muted text-[11px]">{checkPasswordStrength(value)}</span>
-        ) : (
-          <span className="text-muted text-[11px]">至少 8 个字符，且含字母/数字/符号中的至少两类。</span>
-        )}
+        ) : null}
       </TextField>
       {err ? (
         <div className="text-danger mt-2 text-[12.5px]" role="alert">

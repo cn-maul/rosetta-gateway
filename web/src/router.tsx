@@ -4,16 +4,18 @@ import { isAdmin, loadSession, session } from './api'
 import { AppRoot, Splash } from './ui/AppRoot'
 import { Login } from './ui/Login'
 import { Networks, networksLoader } from './pages/Networks'
-const UsageStats = lazy(() => import('./pages/UsageStats').then((m) => ({ default: m.UsageStats })))
-const Overview = lazy(() => import('./pages/Overview').then((m) => ({ default: m.Overview })))
-const Connections = lazy(() => import('./pages/Connections').then((m) => ({ default: m.Connections })))
-const Models = lazy(() => import('./pages/Models').then((m) => ({ default: m.Models })))
-const Providers = lazy(() => import('./pages/Providers').then((m) => ({ default: m.Providers })))
-const Routes = lazy(() => import('./pages/Routes').then((m) => ({ default: m.Routes })))
-const ProviderDetail = lazy(() => import('./pages/ProviderDetail').then((m) => ({ default: m.ProviderDetail })))
-const Settings = lazy(() => import('./pages/Settings').then((m) => ({ default: m.Settings })))
-const AccessControl = lazy(() => import('./pages/AccessControl').then((m) => ({ default: m.AccessControl })))
-const AccountSettings = lazy(() => import('./pages/AccountSettings').then((m) => ({ default: m.AccountSettings })))
+
+import { pageLoaders } from './pageLoaders'
+
+const UsageStats = lazy(() => pageLoaders.usageStats().then((m) => ({ default: m.UsageStats })))
+const Overview = lazy(() => pageLoaders.overview().then((m) => ({ default: m.Overview })))
+const Models = lazy(() => pageLoaders.models().then((m) => ({ default: m.Models })))
+const Providers = lazy(() => pageLoaders.providers().then((m) => ({ default: m.Providers })))
+const Routes = lazy(() => pageLoaders.routes().then((m) => ({ default: m.Routes })))
+const ProviderDetail = lazy(() => pageLoaders.providerDetail().then((m) => ({ default: m.ProviderDetail })))
+const Settings = lazy(() => pageLoaders.settings().then((m) => ({ default: m.Settings })))
+const AccessControl = lazy(() => pageLoaders.accessControl().then((m) => ({ default: m.AccessControl })))
+const AccountSettings = lazy(() => pageLoaders.accountSettings().then((m) => ({ default: m.AccountSettings })))
 
 export interface RouteHandle {
   title: string
@@ -39,6 +41,9 @@ const authedLoader = (adminOnly: boolean) => async ({ request }: LoaderFunctionA
   if (!session.get().me) {
     // redirect 只接受站内相对路径（在 loginLoader 里二次校验），防开放重定向
     throw redirect('/login?redirect=' + encodeURIComponent(url.pathname + url.search))
+  }
+  if (url.pathname === '/users' && url.searchParams.get('tab') === 'keys') {
+    throw redirect('/keys')
   }
   // 个人改密的旧地址对两种角色都映射到账号页（先于管理员判断，对齐旧守卫）
   if (url.pathname === '/settings' && url.searchParams.get('tab') === 'password') {
@@ -87,12 +92,7 @@ export const router = createHashRouter([
         handle: { title: '总览' },
         loader: authedLoader(false),
       },
-      {
-        path: '/connections',
-        element: <Connections />,
-        handle: { title: '连接' },
-        loader: authedLoader(false),
-      },
+      { path: '/connections', loader: () => redirect('/history') },
       {
         path: '/history',
         element: <UsageStats />,
@@ -126,20 +126,23 @@ export const router = createHashRouter([
       {
         path: '/providers',
         element: <Providers />,
-        handle: { title: '供应商', adminOnly: true },
+        handle: { title: '上游服务', adminOnly: true },
         loader: providersLoader,
       },
       {
         path: '/routes',
         element: <Routes />,
-        handle: { title: '路由', adminOnly: true },
+        handle: { title: '模型路由', adminOnly: true },
         loader: authedLoader(true),
       },
       {
         path: '/networks',
         element: <Networks />,
-        handle: { title: '代理', adminOnly: true },
-        loader: networksLoader,
+        handle: { title: '出站代理', adminOnly: true },
+        loader: async (args) => {
+          await authedLoader(true)(args)
+          return networksLoader(args)
+        },
       },
       {
         path: '/providers/:id',

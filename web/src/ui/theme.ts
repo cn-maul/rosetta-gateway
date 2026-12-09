@@ -5,12 +5,13 @@
 // 首帧防闪（同步脚本），这里负责运行期：切换、系统主题跟随、meta color-scheme 同步。
 // 改主题语义时两处要同步改。
 import { useEffect, useState } from 'react'
+import { oneOf, usePersistedState } from './usePersistedState'
 
-export type ThemePref = 'dark' | 'light' | 'system'
+type ThemePref = 'dark' | 'light' | 'system'
 
 const THEME_KEY = 'rosetta_gw_theme'
 
-export function readStoredTheme(): ThemePref {
+function readStoredTheme(): ThemePref {
   try {
     const saved = localStorage.getItem(THEME_KEY)
     if (saved === 'dark' || saved === 'light') return saved
@@ -72,4 +73,18 @@ export function useTheme() {
     })
 
   return { dark, toggle }
+}
+
+const palettes = ['hero', 'mist', 'sand'] as const
+const parsePalette = oneOf(palettes)
+
+export function usePalette() {
+  // 新键让旧的三色实验不覆盖 HeroUI 原生默认；用户主动选择后仍会持久化。
+  const [palette, setPalette] = usePersistedState('palette.v2', 'hero', parsePalette)
+
+  useEffect(() => {
+    document.documentElement.dataset.palette = palette
+  }, [palette])
+
+  return { palette, setPalette }
 }

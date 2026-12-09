@@ -88,8 +88,7 @@ func auditActor(ctx context.Context) string {
 // 触发规则：
 //   - 只对写方法（POST/PATCH/PUT/DELETE）触发，GET 一律跳过；
 //   - 只在响应状态码 < 400（业务成功）时触发，失败的写入不重建；
-//   - models/{id}/test 与 providers/discover 是只读探测，不触发。
-//     首次设置密码（/admin/api/bootstrap）要审计但同样不重建 —— 见下方。
+//   - 模型测试、模型发现与上游协议检测是只读探测，不触发。
 //
 // 重建与请求生命周期解耦（context.Background() + 超时）：客户端写完就断开
 // 不该把重建一起取消，否则这次写入会悬空到下一次触发。
@@ -151,7 +150,8 @@ func AutoReload(next http.Handler, reload func(context.Context) error, audit Wri
 		// 多一次开销、多一次失败机会（重建失败还会点亮 dirty 标志，让后台
 		// 兜底重试被一个与配置无关的探测请求触发）。
 		if p == "/admin/api/providers/probe-protocols" ||
-			strings.HasSuffix(p, "/test") || strings.HasSuffix(p, "/discover") {
+			strings.HasSuffix(p, "/test") || strings.HasSuffix(p, "/discover") ||
+			strings.HasSuffix(p, "/capabilities") {
 			return
 		}
 		status := http.StatusOK
@@ -159,22 +159,12 @@ func AutoReload(next http.Handler, reload func(context.Context) error, audit Wri
 			status = sg.StatusCode()
 		}
 
-		// 首次设置管理员密码（/admin/api/bootstrap）**必须审计但绝不重建**：
-		// 它是免鉴权写接口，是整个系统最敏感的一步；而它只改 users 表的密码
-		// 哈希，不动快照，重建纯属无谓开销。
-		// （2026-10-06 起接替已删除的 /admin/api/password/set —— 后者的豁免
-		//  窗口正是那个「任何人可劫持管理员密码」的漏洞入口。）
-		isBootstrap := p == "/admin/api/bootstrap"
-		if status >= http.StatusBadRequest && !isBootstrap {
+		if status >= http.StatusBadRequest {
 			return
 		}
 		if audit != nil {
 			audit(auditActor(r.Context()), r.Method, p, status, httpx.ClientIPOf(r), auditFields)
 		}
-		if isBootstrap || status >= http.StatusBadRequest {
-			return
-		}
-
 		ctx, cancel := context.WithTimeout(context.Background(), autoReloadTimeout)
 		defer cancel()
 		if err := reload(ctx); err != nil {
@@ -256,17 +246,7 @@ func appendQueryAuditFields(fields string, r *http.Request) string {
 	return fields + "," + detail
 }
 
-// AuditOnly 给免鉴权的 bootstrap 端点单独挂审计。
-//
-// 为什么需要它：POST /admin/api/bootstrap 走 publicAdminMux，**不经过**
-// AutoReload —— 而 AutoReload 里那个 `isBootstrap` 审计分支恰恰是为它写的，
-// 于是成为死代码：整个系统最敏感的一步（设置管理员密码）零审计留痕。
-//
-// 为什么不用 AutoReload：它会在审计之后触发快照重建，而 bootstrap 只改
-// users 表的密码哈希、不动任何快照，重建纯属无谓开销（且首次部署时
-// provider 池还没建，重建反而可能报错）。
-//
-// 只审计不重建，是这个端点需要的全部语义。
+// AuditOnly 为首次设置管理员密码记录成功及失败的审计条目。
 func AuditOnly(next http.Handler, audit WriteAuditor) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if audit == nil || r.Method != http.MethodPost {
@@ -285,7 +265,7 @@ func AuditOnly(next http.Handler, audit WriteAuditor) http.Handler {
 			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
 
-		sw := &statusResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+		sw := &statusResponseWriter{ResponseWriter: w}
 		next.ServeHTTP(sw, r)
 
 		// 审计 A7-15：bootstrap 的成功和失败都要留痕。失败意味着有人在猜

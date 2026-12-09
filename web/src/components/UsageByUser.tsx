@@ -102,19 +102,9 @@ export function UsageByUser({ days }: { days: number }) {
                 value: truncated
                   ? `${fmtNum(rows.length)} / ${fmtNum(total ?? 0)}`
                   : fmtNum(rows.length),
-                hint: truncated ? '合计只覆盖当前展示的行' : '有调用记录的用户',
               },
             ]}
           />
-          {truncated ? (
-            <div
-              className="text-muted border-separator bg-default-soft rounded-lg border px-2.5 py-1.5 text-xs"
-              role="note"
-            >
-              按用量只显示前 {fmtNum(rows.length)} 位，共 {fmtNum(total ?? 0)} 位用户；上面的合计是这{' '}
-              {fmtNum(rows.length)} 位的合计，不是整个区间的合计。
-            </div>
-          ) : null}
         </div>
       }
     >

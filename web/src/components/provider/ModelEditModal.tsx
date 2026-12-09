@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   Button,
+  Checkbox,
+  Disclosure,
   Input,
   Label,
   ListBox,
   ListBoxItem,
+  Radio,
+  RadioGroup,
   Select,
   SelectIndicator,
   SelectPopover,
@@ -24,9 +28,9 @@ import { fmtTokens } from '../../fmt'
 import { parseTokenCount } from '../../tokenCount'
 import {
   THINKING_DIALECT_OPTIONS,
-  thinkingDialectSourceHint,
 } from '../../thinkingDialect'
-import type { DiscoveredModel, UpstreamModel } from '../../types'
+import { connectionLabel } from './ProviderConnections'
+import type { Credential, DiscoveredModel, Provider, UpstreamModel } from '../../types'
 
 const is401 = (e: unknown): boolean => (e as { status?: number }).status === 401
 
@@ -42,6 +46,21 @@ type Thinking = 'unset' | 'yes' | 'no'
 
 const knownEffortLevels = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 
+const PROTOCOL_PATHS: Record<string, string> = {
+  chat: '/chat/completions',
+  response: '/responses',
+  anthropic: '/messages',
+}
+
+/** 把连接基础地址拼成实际请求地址，供管理员核对选中的连接。 */
+function fullConnectionURL(endpoint: string, protocol: string): string {
+  const base = endpoint.trim().replace(/\/+$/, '')
+  const path = PROTOCOL_PATHS[protocol]
+  if (!base) return ''
+  if (!path || base.endsWith(path)) return base
+  return base + path
+}
+
 const thinkingOptions: { v: Thinking; label: string }[] = [
   { v: 'unset', label: '未配置' },
   { v: 'yes', label: '支持' },
@@ -54,11 +73,15 @@ const thinkingOptions: { v: Thinking; label: string }[] = [
  */
 export function ModelEditModal({
   original,
+  provider,
+  creds,
   open,
   onClose,
   onSaved,
 }: {
   original: UpstreamModel
+  provider: Provider
+  creds: Credential[]
   open: boolean
   onClose: () => void
   onSaved: () => Promise<void>
@@ -71,10 +94,33 @@ export function ModelEditModal({
   const [dialect, setDialect] = useState('')
   const [canDisable, setCanDisable] = useState<Thinking>('unset')
   const [saving, setSaving] = useState(false)
+  const [loadingCapabilities, setLoadingCapabilities] = useState(false)
+  const [connection, setConnection] = useState('default')
+  const [credentialId, setCredentialId] = useState('')
+  const [nativeProtocol, setNativeProtocol] = useState(false)
+  const [compact, setCompact] = useState(false)
+  const hasLegacyConnection = !!(original.protocol || original.endpoint)
+  const defaultConnection = provider.connections[0]
+  const defaultProtocol = defaultConnection?.protocol ?? provider.protocol
+  const selectedProtocol = connection === 'default' ? defaultProtocol : connection === 'legacy' ? (original.protocol || defaultProtocol) : connection
+  const selectedConnection = provider.connections.find(({ protocol }) => protocol === selectedProtocol)
+  const selectedEndpoint = connection === 'legacy'
+    ? (original.endpoint || provider.endpoint)
+    : (selectedConnection?.endpoint ?? provider.endpoint)
+  const selectedURL = fullConnectionURL(selectedEndpoint, selectedProtocol)
+  const connectionOptions = [
+    { value: 'default', label: `上游默认 · ${connectionLabel(defaultProtocol)}` },
+    ...provider.connections.map(({ protocol }) => ({ value: protocol, label: connectionLabel(protocol) })),
+  ]
 
   useEffect(() => {
     if (!open) return
     setModelId(original.model_id)
+    const savedConnection = original.connection_protocol || (original.protocol || original.endpoint ? 'legacy' : 'default')
+    setConnection(savedConnection)
+    setCredentialId(original.credential_id ?? '')
+    setNativeProtocol(original.native_protocol ?? false)
+    setCompact(original.native_responses_compact ?? false)
     setContextWindow(String(original.context_window ?? 0))
     setMaxOutputTokens(String(original.max_output_tokens ?? 0))
     // unknown 档位附在后面：它们是网关不认、但可能是上游认得的厂商私有值，
@@ -97,6 +143,7 @@ export function ModelEditModal({
           ? 'yes'
           : 'no',
     )
+    setLoadingCapabilities(false)
   }, [open, original])
 
   const hasEffortLevel = (l: string): boolean =>
@@ -157,6 +204,10 @@ export function ModelEditModal({
     try {
       await api.updateModel(original.id, {
         model_id: modelId.trim(),
+        ...(connection === 'legacy' ? {} : { connection_protocol: connection === 'default' ? '' : connection }),
+        credential_id: credentialId,
+        native_protocol: nativeProtocol,
+        native_responses_compact: compact && (selectedProtocol === 'response' || (selectedProtocol === 'auto' && original.native_responses_compact)),
         context_window: ctxTokens,
         max_output_tokens: outTokens,
         // 空串 = 清除（回到未配置），与界面上「一个都不勾选」是同一个动作。
@@ -180,6 +231,48 @@ export function ModelEditModal({
     }
   }
 
+  const fetchCapabilities = async () => {
+    if (loadingCapabilities || saving) return
+    if (!modelId.trim()) {
+      toast.danger('先填写上游模型名（model_id）')
+      return
+    }
+    setLoadingCapabilities(true)
+    try {
+      const capability = await api.modelCapabilities(original.id, {
+        model_id: modelId.trim(),
+        // legacy 不传：让后端按模型已保存的专用连接探测。
+        ...(connection === 'legacy' ? {} : {
+          connection_protocol: connection === 'default' ? '' : connection,
+        }),
+        credential_id: credentialId,
+      })
+      if (capability.status !== 'ok') {
+        toast.danger('获取失败：' + (capability.message || '上游未返回能力信息'))
+        return
+      }
+      if (capability.context_window > 0) setContextWindow(String(capability.context_window))
+      if (capability.max_output_tokens > 0) setMaxOutputTokens(String(capability.max_output_tokens))
+      if (capability.supports_thinking !== undefined) {
+        setThinkingState(capability.supports_thinking ? 'yes' : 'no')
+        if (!capability.supports_thinking) setEffortCsv('')
+      }
+      if (capability.effort_levels) {
+        setEffortCsv(capability.effort_levels)
+        if (capability.supports_thinking === undefined) setThinkingState('yes')
+      }
+      const filled = [
+        capability.context_window > 0 ? `上下文 ${capability.context_window}` : '',
+        capability.effort_levels ? `挡位 ${capability.effort_levels}` : '',
+      ].filter(Boolean)
+      toast.success(filled.length ? `已读取：${filled.join(' · ')}` : '已读取，但上游没有报告上下文/挡位')
+    } catch (e) {
+      if (!is401(e)) toast.danger('获取失败：' + (e as Error).message)
+    } finally {
+      setLoadingCapabilities(false)
+    }
+  }
+
   return (
     <AppModal
       open={open}
@@ -189,16 +282,17 @@ export function ModelEditModal({
       dismissable={false}
       footer={
         <>
-          <Button variant="ghost" isDisabled={saving} onPress={onClose}>
+          <Button type="button" variant="ghost" isDisabled={saving} onPress={onClose}>
             取消
           </Button>
-          <Button variant="primary" isDisabled={saving} onPress={() => void submit()}>
+          <Button type="submit" form="edit-model-form" variant="primary" isDisabled={saving}>
             {saving ? '保存中…' : '保存'}
           </Button>
         </>
       }
     >
       <form
+        id="edit-model-form"
         onSubmit={(e) => {
           e.preventDefault()
           void submit()
@@ -206,16 +300,106 @@ export function ModelEditModal({
         className="flex flex-col gap-4"
       >
         <TextField aria-label="上游模型名（model_id）" isRequired value={modelId} onChange={setModelId}>
-          <Label>上游模型名（model_id）*</Label>
+          <Label>上游模型名（model_id）</Label>
           <Input placeholder="deepseek-chat" className="font-mono" autoComplete="off" />
         </TextField>
+        <RadioGroup name="connection_protocol" value={connection} onChange={setConnection} className="gap-2">
+          <Label className="text-sm font-semibold">
+            上游协议
+            <span className="text-muted ml-3 break-all font-mono text-[11px] font-normal">
+              {selectedURL || '—'}
+            </span>
+          </Label>
+          {[
+            ...connectionOptions,
+            ...(hasLegacyConnection ? [{ value: 'legacy', label: '保留原模型专用连接' }] : []),
+          ].map(({ value, label }) => (
+            <Radio key={value} value={value}>
+              <Radio.Content className="min-h-8">
+                <Radio.Control><Radio.Indicator /></Radio.Control>
+                <Label>{label}</Label>
+              </Radio.Content>
+            </Radio>
+          ))}
+        </RadioGroup>
+        <div className="flex flex-col gap-1">
+          <Label>使用 Key</Label>
+          <Select
+            aria-label="使用 Key"
+            selectedKey={credentialId || 'auto'}
+            onSelectionChange={(key) => {
+              if (key !== null) setCredentialId(String(key) === 'auto' ? '' : String(key))
+            }}
+          >
+            <SelectTrigger>
+              <SelectValue />
+              <SelectIndicator />
+            </SelectTrigger>
+            <SelectPopover>
+              <ListBox aria-label="使用 Key">
+                <ListBoxItem id="auto">
+                  上游默认 Key
+                  {provider.default_credential_id
+                    ? ` · ${creds.find((credential) => credential.id === provider.default_credential_id)?.label || provider.default_credential_id.slice(0, 8)}`
+                    : ' · 最早添加的可用 Key'}
+                </ListBoxItem>
+                {credentialId && !creds.some((credential) => credential.id === credentialId) ? (
+                  <ListBoxItem id={credentialId}>{credentialId.slice(0, 8)}（不存在）</ListBoxItem>
+                ) : null}
+                {creds.map((credential) => (
+                  <ListBoxItem key={credential.id} id={credential.id}>
+                    {credential.label || credential.id.slice(0, 8)}
+                    {credential.enabled ? '' : '（已停用）'}
+                  </ListBoxItem>
+                ))}
+              </ListBox>
+            </SelectPopover>
+          </Select>
+        </div>
+        <Disclosure>
+          <Disclosure.Heading>
+            <Disclosure.Trigger>高级协议能力</Disclosure.Trigger>
+          </Disclosure.Heading>
+          <Disclosure.Content>
+            <Disclosure.Body>
+              <fieldset className="min-w-0 space-y-3" disabled={saving}>
+                <Checkbox name="native_protocol" isSelected={nativeProtocol} onChange={setNativeProtocol}>
+                  <Checkbox.Content className="gap-2">
+                    <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
+                    <Label>同协议原生转发</Label>
+                  </Checkbox.Content>
+                </Checkbox>
+                {selectedProtocol === 'response' ? (
+                  <Checkbox name="native_responses_compact" isSelected={compact} onChange={setCompact}>
+                    <Checkbox.Content className="gap-2">
+                      <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
+                      <Label>原生 Responses 压缩</Label>
+                    </Checkbox.Content>
+                  </Checkbox>
+                ) : null}
+              </fieldset>
+            </Disclosure.Body>
+          </Disclosure.Content>
+        </Disclosure>
+        <div className="border-separator flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5">
+          <div className="text-sm font-semibold">上下文与思考能力</div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            isDisabled={saving || loadingCapabilities}
+            onPress={() => void fetchCapabilities()}
+          >
+            {loadingCapabilities ? '获取中…' : '从上游获取'}
+          </Button>
+        </div>
         <div className="grid grid-cols-2 gap-4">
           <TokenField label="上下文窗口" value={contextWindow} onChange={setContextWindow} />
           <TokenField label="最大输出" value={maxOutputTokens} onChange={setMaxOutputTokens} />
         </div>
         <fieldset className="min-w-0" disabled={saving}>
           <div>
-            <div className="text-muted text-[11px]">思考模式</div>
+            <Label>思考模式</Label>
             <ToggleButtonGroup
               aria-label="思考模式"
               className="mt-2"
@@ -236,7 +420,7 @@ export function ModelEditModal({
           </div>
           {thinking !== 'no' ? (
             <div className="mt-4">
-              <div className="text-muted text-[11px]">思考挡位</div>
+              <Label>思考挡位</Label>
               <ToggleButtonGroup
                 aria-label="思考挡位"
                 className="mt-2"
@@ -284,11 +468,6 @@ export function ModelEditModal({
               </ListBox>
             </SelectPopover>
           </Select>
-          <span className="text-muted text-[11px]">
-            {dialect === '' && original.effective_thinking_dialect
-              ? `当前生效：${THINKING_DIALECT_OPTIONS.find((o) => o.value === original.effective_thinking_dialect)?.label ?? original.effective_thinking_dialect}（${thinkingDialectSourceHint(original.thinking_dialect_source)}）`
-              : THINKING_DIALECT_OPTIONS.find((o) => o.value === dialect)?.hint}
-          </span>
         </div>
 
         {/* 能否关闭思考：厂商文档说 GLM-5.3 / Kimi K3 / MiniMax-M3.1-Flash
@@ -310,11 +489,6 @@ export function ModelEditModal({
             <ToggleButton id="yes">能关</ToggleButton>
             <ToggleButton id="no">不能关</ToggleButton>
           </ToggleButtonGroup>
-          <span className="text-muted text-[11px]">
-            {canDisable === 'unset'
-              ? `当前生效：${original.effective_can_disable_thinking ? '能关' : '不能关（会降级到最低档）'}（按厂商文档表）`
-              : '以你的实测为准；改完保存后立即生效'}
-          </span>
         </div>
       </form>
     </AppModal>
@@ -560,25 +734,23 @@ export function ModelDiscoverModal({
               value={mModelId}
               onChange={setMModelId}
             >
-              <Label>上游模型名（model_id）*</Label>
+              <Label>上游模型名（model_id）</Label>
               <Input placeholder="deepseek-chat" className="font-mono" autoComplete="off" />
             </TextField>
             <TextField aria-label="显示名称" value={mDisplayName} onChange={setMDisplayName}>
               <Label>显示名称</Label>
-              <Input placeholder="留空 = 用模型名" autoComplete="off" />
+              <Input autoComplete="off" />
             </TextField>
             <div className="grid grid-cols-2 gap-3">
               <TokenField
                 label="上下文窗口"
                 value={mContextWindow}
                 onChange={setMContextWindow}
-                placeholder="0 = 用默认值"
               />
               <TokenField
                 label="最大输出"
                 value={mMaxOutput}
                 onChange={setMMaxOutput}
-                placeholder="0 = 用默认值"
               />
             </div>
             <div className="flex flex-col gap-1">
@@ -602,14 +774,7 @@ export function ModelDiscoverModal({
                   </ListBox>
                 </SelectPopover>
               </Select>
-              <span className="text-muted text-[11px]">
-                {THINKING_DIALECT_OPTIONS.find((o) => o.value === mDialect)?.hint}
-              </span>
             </div>
-            <span className="text-muted text-[11px]">
-              上游不实现 /models 或不给列表权限时用这一档。上下文窗口与最大输出填 0
-              会套用「模型默认值」；思考挡位请在添加后到列表里逐个编辑。
-            </span>
           </form>
         ) : (
           <>
@@ -683,9 +848,7 @@ export function ModelDiscoverModal({
                 ))}
               </div>
             ) : !discovering && !discoverMsg ? (
-              <p className="text-muted py-4 text-center text-xs">
-                点击「获取模型列表」拉取上游可用模型；上游不支持列表时用「手动添加模型」
-              </p>
+              <p className="text-muted py-4 text-center text-xs">暂无模型</p>
             ) : null}
           </>
         )}

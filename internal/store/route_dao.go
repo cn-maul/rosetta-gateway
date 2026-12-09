@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 )
 
@@ -18,7 +19,8 @@ type Route struct {
 	// 故障转移的**策略参数**（最多尝试几个目标、熔断阈值、各类超时）不按 route 存：
 	// 它们是全局的，由「设置」页写入 app_settings，运行时经快照读取（见 DESIGN §10）。
 	// 这样避免了「界面上看不到、却仍在生效」的隐形按路由覆盖。
-	FailoverEnabled bool
+	FailoverEnabled  bool
+	PreferredModelID string
 
 	CreatedAt int64
 }
@@ -33,14 +35,14 @@ func nullIfEmpty(s string) any {
 }
 
 // routeColumns 是 routes 三处读路径共用的列清单。
-const routeColumns = `id, public_name, provider_id, upstream_model_id, enabled, failover_enabled, created_at`
+const routeColumns = `id, public_name, provider_id, upstream_model_id, enabled, failover_enabled, created_at, COALESCE(preferred_model_id, '')`
 
 // scanRoute 承接一行 route。
 func scanRoute(sc scanner) (Route, error) {
 	var r Route
 	var enabled, failover int
 	err := sc.Scan(&r.ID, &r.PublicName, &r.ProviderID, &r.UpstreamModelID, &enabled,
-		&failover, &r.CreatedAt)
+		&failover, &r.CreatedAt, &r.PreferredModelID)
 	if err != nil {
 		return r, err
 	}
@@ -132,4 +134,31 @@ func updateRoute(ctx context.Context, ex execer, id string, r *Route) error {
 // DeleteRoute 删除一条 route；id 不存在时返回 ErrNotFound。
 func (s *Store) DeleteRoute(ctx context.Context, id string) error {
 	return deleteByID(ctx, s.db, "routes", id)
+}
+
+var ErrUnavailableRouteTarget = errors.New("target is not enabled on this route")
+
+func (s *Store) SetPreferredRouteModel(ctx context.Context, routeID, modelID string) error {
+	if modelID == "" {
+		return checkAffected(s.db.ExecContext(ctx, `UPDATE routes SET preferred_model_id = NULL WHERE id = ?`, routeID))
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE routes SET preferred_model_id = ? WHERE id = ? AND EXISTS (
+		SELECT 1 FROM route_targets AS target
+		JOIN providers AS provider ON provider.id = target.provider_id AND provider.enabled = 1
+		JOIN upstream_models AS model ON model.id = target.upstream_model_id AND model.provider_id = provider.id
+		WHERE target.route_id = routes.id AND target.upstream_model_id = ? AND target.enabled = 1
+	)`, modelID, routeID, modelID)
+	if err := checkAffected(result, err); errors.Is(err, ErrNotFound) {
+		return ErrUnavailableRouteTarget
+	} else {
+		return err
+	}
+}
+
+func clearDetachedPreferredModel(ctx context.Context, tx Tx, routeID string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE routes SET preferred_model_id = NULL
+		WHERE id = ? AND preferred_model_id IS NOT NULL AND NOT EXISTS (
+			SELECT 1 FROM route_targets WHERE route_id = routes.id AND upstream_model_id = routes.preferred_model_id AND enabled = 1
+		)`, routeID)
+	return err
 }

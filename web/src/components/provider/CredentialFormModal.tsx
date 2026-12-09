@@ -91,28 +91,19 @@ export function CredentialFormModal({
           <Input placeholder="主账号 / 备用池" autoComplete="off" />
         </TextField>
         <TextField
-          aria-label={editing ? 'API Key（留空则不更换）' : 'API Key'}
+          aria-label="API Key"
           isRequired={!editing}
           value={apiKey}
           onChange={setApiKey}
         >
-          <Label>API Key {editing ? '（留空则不更换）' : '*'}</Label>
+          <Label>API Key</Label>
           <Input
             type="password"
             placeholder="sk-..."
             className="font-mono"
             autoComplete="new-password"
           />
-          <span className="text-muted mt-1 block text-[11px]">
-            保存后加密入库，仅显示掩码，不再可见明文
-          </span>
         </TextField>
-        {!editing ? (
-          <p className="text-muted text-[11px] leading-relaxed">
-            同一上游同时只启用一把 key：若该上游已有启用的凭据，新建的这把会先以
-            <b>停用</b>状态保存 —— 确认可用后在凭据列表里打开它的开关即可切换。
-          </p>
-        ) : null}
       </form>
     </AppModal>
   )

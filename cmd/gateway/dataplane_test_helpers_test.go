@@ -19,7 +19,14 @@ func handleIngress(
 	limiter *ratelimit.Limiter,
 	codec ingress.Codec,
 ) http.HandlerFunc {
-	return dataplane.NewHandler(dataplane.Deps{
+	handler := dataplane.NewHandler(dataplane.Deps{
 		Pool: pool, Config: cfg, Usage: usage, Limiter: limiter,
-	}).Handle(codec)
+	})
+	if codec == nil {
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /v1/responses/compact", handler.HandleResponsesCompact())
+		mux.HandleFunc("POST /v1/responses", handler.Handle(ingress.NewResponses()))
+		return mux.ServeHTTP
+	}
+	return handler.Handle(codec)
 }

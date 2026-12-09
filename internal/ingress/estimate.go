@@ -19,17 +19,11 @@ func EstimateRequestTokens(req *rosetta.ChatRequest, outputCeiling int64) int64 
 
 // RequestOutputCeiling returns the client's cap when present, otherwise the
 // largest configured output ceiling in the resolved candidate chain.
-func RequestOutputCeiling(req *rosetta.ChatRequest, maxByCandidate []int) int64 {
+func RequestOutputCeiling(req *rosetta.ChatRequest, modelLimit int) int64 {
 	if req != nil && req.MaxOutputTokens > 0 {
 		return int64(req.MaxOutputTokens)
 	}
-	var ceiling int
-	for _, n := range maxByCandidate {
-		if n > ceiling {
-			ceiling = n
-		}
-	}
-	return int64(ceiling)
+	return int64(modelLimit)
 }
 
 // EstimateInputTokensOnly estimates only the input side, excluding

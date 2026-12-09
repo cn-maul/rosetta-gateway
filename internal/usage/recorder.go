@@ -234,12 +234,21 @@ const (
 	QueueSize = usageQueueSize
 )
 
-// ctxBackground 是 context.Background 的短别名。
+// usageFlushTimeout 是单次批量落库的上限。
 //
-// 落库是异步的、与请求无关，用 Background 而不是请求的 ctx：
-// 客户端断开**不该**取消用量落库（那次调用真的发生了、真的要记账）。
-// 抽成常量只是为了不重复 import context 后到处敲长名字。
-func ctxBackground() context.Context { return context.Background() }
+// 落库是异步的、与请求无关，所以不能用请求的 ctx（客户端断开不该取消
+// 记账）；但也不能用裸 Background —— 写连接被 prune/reservation 回收等
+// 长事务占住时，worker 会永久挂在一次 INSERT 上，队列只进不出，所有
+// 后续请求退化到同步写。10s 对一个 50 行的批量事务足够宽松，超时后走
+// 既有的「保留批次 → 退避重试 → 降级逐条」路径。
+const usageFlushTimeout = 10 * time.Second
+
+// flushBatch 用统一的超时预算执行一次落库。
+func (u *Recorder) flushBatch(batch []persistJob) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), usageFlushTimeout)
+	defer cancel()
+	return u.flush(ctx, batch)
+}
 
 // worker 消费队列并落库，直到队列关闭。
 //
@@ -281,7 +290,7 @@ func (u *Recorder) worker() {
 		if len(stillPending) > 0 {
 			batch = append(batch[:0], stillPending...)
 			stillPending = stillPending[:0]
-			if u.flush(ctxBackground(), batch) {
+			if u.flushBatch(batch) {
 				// 全部落库成功，继续取新记录。
 			} else {
 				// 又失败：留到下一轮，且**不再从队列取新记录**，
@@ -311,7 +320,7 @@ func (u *Recorder) worker() {
 			if len(stillPending) > 0 {
 				batch = append(batch[:0], stillPending...)
 				stillPending = stillPending[:0]
-				u.flush(ctxBackground(), batch)
+				u.flushBatch(batch)
 			}
 			return
 		}
@@ -339,7 +348,7 @@ func (u *Recorder) worker() {
 			}
 		}
 
-		if u.flush(ctxBackground(), batch) {
+		if u.flushBatch(batch) {
 			u.clearFlushFailed()
 		} else {
 			// 整批（含降级逐条）仍有失败 → 把整批留作下一轮重试。

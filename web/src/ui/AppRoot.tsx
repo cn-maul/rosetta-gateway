@@ -1,28 +1,17 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { Outlet, useLocation, useMatches, useNavigate } from 'react-router-dom'
 import { Spinner } from '@heroui/react'
-import { isAdmin, session } from '../api'
+import { session } from '../api'
 import { ConfirmDialog } from './ConfirmDialog'
 import { Shell } from './Shell'
 import type { RouteHandle } from '../router'
 
-// 角色相关的标题与旧 router.ts 的 updateDocumentTitle 对齐：
-// 同一路由在管理员与普通用户眼里叫法不同。
-const ROLE_TITLES: [string, (admin: boolean) => string][] = [
-  ['/', (admin) => (admin ? '网关总览' : '我的总览')],
-  ['/history', () => '调用日志'],
-]
-
 function useDocumentTitle() {
   const matches = useMatches()
-  const location = useLocation()
   useEffect(() => {
-    const leaf = matches[matches.length - 1]
-    let title = (leaf?.handle as RouteHandle | undefined)?.title ?? ''
-    const override = ROLE_TITLES.find(([p]) => p === location.pathname)
-    if (override) title = override[1](isAdmin())
+    const title = (matches.at(-1)?.handle as RouteHandle | undefined)?.title
     document.title = title ? title + ' · Rosetta Gateway' : 'Rosetta Gateway'
-  }, [matches, location.pathname])
+  }, [matches])
 }
 
 // 运行中掉登录（api.ts 在 401 里把 me 置空）→ 送回登录页并带上 redirect。

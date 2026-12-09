@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Spinner, toast } from '@heroui/react'
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api'
 import { useNetworks } from '../useNetworks'
 import { ChevronLeft } from 'lucide-react'
@@ -11,14 +11,14 @@ import { confirmBox } from '../ui/confirm'
 import { CredentialPanel } from '../components/CredentialPanel'
 import { UpstreamModelPanel } from '../components/UpstreamModelPanel'
 import { ProviderOverviewCard } from '../components/provider/ProviderOverviewCard'
-import { ProviderEditModal } from '../components/provider/ProviderEditModal'
+import { ProviderFormModal } from '../components/provider/ProviderFormModal'
 import { CredentialFormModal } from '../components/provider/CredentialFormModal'
 import { ModelEditModal, ModelDiscoverModal } from '../components/provider/ModelEditModal'
 import type {
   Provider,
   Credential,
   UpstreamModel,
-  ModelTestResult,
+  ModelProtocolTestResult,
 } from '../types'
 
 const is401 = (e: unknown): boolean => (e as { status?: number }).status === 401
@@ -35,16 +35,6 @@ const is404 = (e: unknown): boolean => (e as { status?: number }).status === 404
  *
  * 状态从路由参数拿 provider id，因此刷新与分享链接都成立。
  */
-
-function modelTestToast(m: UpstreamModel, r: ModelTestResult): string {
-  if (r.status === 'ok') {
-    const parts = [`${m.model_id} · 正常`, `${r.latency_ms}ms`]
-    if (r.output_tokens) parts.push(`输出 ${r.output_tokens} tok`)
-    return parts.join(' · ')
-  }
-  const base = r.in_band ? `${r.message}（上游以 HTTP 200 返回错误）` : r.message
-  return `${m.model_id} · 测试失败：${r.hint ? `${base} → ${r.hint}` : base}`
-}
 
 export function ProviderDetail() {
   const { id = '' } = useParams()
@@ -82,9 +72,7 @@ export function ProviderDetail() {
   const [credToggling, setCredToggling] = useState<Set<string>>(new Set())
   const [testing, setTesting] = useState<Set<string>>(new Set())
 
-  // 模型探测的客户端超时必须大于运行时的上游超时，否则后端还没报真实原因，
-  // 浏览器先掐成一句无信息的「请求超时」。设置读取失败时退回保守值。
-  const [testTimeoutMs, setTestTimeoutMs] = useState(150_000 + 5_000)
+  const [protocolResults, setProtocolResults] = useState<Record<string, ModelProtocolTestResult[]>>({})
 
   // 网络清单不参与成败判定：只用于概览「代理」行与编辑表单下拉的展示辅助，
   // 读不到时那两处退化即可，不该让整页变成错误态。
@@ -173,6 +161,7 @@ export function ProviderDetail() {
     setNotFound(false)
     setCreds([])
     setModels([])
+    setProtocolResults({})
     setCredsErr('')
     setModelsErr('')
     subsLoadedRef.current = { credentials: false, models: false }
@@ -185,18 +174,6 @@ export function ProviderDetail() {
     void loadNetworks()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id])
-
-  // 只取设置里的上游超时这一个字段；拉不到就保持保守值，不阻塞页面。
-  useEffect(() => {
-    api
-      .settings()
-      .then((s) => {
-        if (s.upstream_timeout_ms > 0) setTestTimeoutMs(s.upstream_timeout_ms + 5_000)
-      })
-      .catch(() => {
-        /* 保持 150s 保守值 */
-      })
-  }, [])
 
   // 主档到手后，凭据与模型两块同时开拉：成败互不牵连，各自出骨架/错误态。
   useEffect(() => {
@@ -288,7 +265,7 @@ export function ProviderDetail() {
     try {
       await api.deleteCredential(c.id)
       toast.success('已删除')
-      await reloadSub()
+      await Promise.all([reloadSub(), loadProviderOnly()])
     } catch (e) {
       if (!is401(e)) toast.danger('删除失败：' + (e as Error).message)
     }
@@ -297,22 +274,33 @@ export function ProviderDetail() {
   const toggleCred = async (c: Credential) => {
     if (credToggling.has(c.id)) return
     const turningOn = !c.enabled
-    // 启是「切换」语义，连点两次的结果与点一次完全相反，且期间池真的换过 key。
-    // 先数一遍本来开着的是谁：这次请求会把它们一并关掉，而响应只描述这一把。
-    const previouslyOn = creds.filter((x) => x.enabled && x.id !== c.id)
 
     setCredToggling((prev) => new Set(prev).add(c.id))
     try {
       await api.updateCredential(c.id, { enabled: turningOn })
-      if (turningOn && previouslyOn.length > 0) {
-        toast.success(`已切到「${c.label || c.id}」，原启用的 ${previouslyOn.length} 把已停用`)
-      } else {
-        toast.success(turningOn ? '已启用' : '已停用')
-      }
-      // 必须整表重载：同 provider 的其它行状态也变了，而 PATCH 响应只带这一把。
+      toast.success(turningOn ? '已启用' : '已停用')
       await reloadSub()
+      await loadProviderOnly()
     } catch (e) {
       if (!is401(e)) toast.danger('操作失败：' + (e as Error).message)
+    } finally {
+      setCredToggling((prev) => {
+        const next = new Set(prev)
+        next.delete(c.id)
+        return next
+      })
+    }
+  }
+
+  const setDefaultCred = async (c: Credential) => {
+    if (credToggling.has(c.id) || provider?.default_credential_id === c.id) return
+    setCredToggling((prev) => new Set(prev).add(c.id))
+    try {
+      await api.updateProvider(idRef.current, { default_credential_id: c.id })
+      toast.success(`已将「${c.label || c.id}」设为默认 Key`)
+      await Promise.all([reloadSub(), loadProviderOnly()])
+    } catch (e) {
+      if (!is401(e)) toast.danger('设置失败：' + (e as Error).message)
     } finally {
       setCredToggling((prev) => {
         const next = new Set(prev)
@@ -351,13 +339,15 @@ export function ProviderDetail() {
 
   const testModel = async (m: UpstreamModel) => {
     if (testing.has(m.id)) return
+    const providerId = idRef.current
+    setProtocolResults((previous) => ({ ...previous, [m.id]: [] }))
     setTesting((prev) => new Set(prev).add(m.id))
     try {
-      const result = await api.testModel(m.id, testTimeoutMs)
-      const message = modelTestToast(m, result)
-      toast[message.includes('· 正常') ? 'success' : 'danger'](message)
+      const results = await api.testModelProtocols(m.id)
+      if (idRef.current !== providerId) return
+      setProtocolResults((previous) => ({ ...previous, [m.id]: results }))
     } catch (e) {
-      if (is401(e)) return
+      if (is401(e) || idRef.current !== providerId) return
       toast.danger(`${m.model_id} · 测试失败：${(e as Error).message}`)
     } finally {
       setTesting((prev) => {
@@ -390,6 +380,7 @@ export function ProviderDetail() {
   }, [models, searchParams])
 
   const credTogglingIds = useMemo(() => [...credToggling], [credToggling])
+  const defaultKey = creds.find((credential) => credential.id === provider?.default_credential_id)
   const backTo = { pathname: '/providers', search: searchParams.toString() }
   const editingModel = modelModal.editing
 
@@ -398,10 +389,10 @@ export function ProviderDetail() {
       <PageHeader
         title={provider?.name ?? '上游详情'}
         breadcrumb={
-          <Button variant="outline" size="sm" onPress={() => navigate(backTo)}>
+          <Link to={backTo} className="inline-flex items-center gap-1 text-sm text-muted hover:text-accent">
             <ChevronLeft size={14} aria-hidden />
-            ← 供应商
-          </Button>
+            上游服务
+          </Link>
         }
         actions={
           <>
@@ -482,6 +473,7 @@ export function ProviderDetail() {
             <ProviderOverviewCard
               provider={provider}
               networks={networks}
+              defaultKeyLabel={defaultKey ? `${defaultKey.label || defaultKey.id.slice(0, 8)}${defaultKey.enabled ? '' : '（已停用）'}` : undefined}
               toggling={togglingProvider}
               onEdit={() => setEditOpen(true)}
               onRemove={() => void removeProvider()}
@@ -497,6 +489,7 @@ export function ProviderDetail() {
             ) : (
               <CredentialPanel
                 creds={creds}
+                defaultId={provider.default_credential_id}
                 toggling={credTogglingIds}
                 error={credsErr}
                 onRetry={() => void loadCredentials(true)}
@@ -504,6 +497,7 @@ export function ProviderDetail() {
                 onEdit={(c) => setCredModal({ open: true, editing: c })}
                 onRemove={(c) => void removeCred(c)}
                 onToggle={(c) => void toggleCred(c)}
+                onSetDefault={(c) => void setDefaultCred(c)}
               />
             )}
           </div>
@@ -517,7 +511,9 @@ export function ProviderDetail() {
           ) : (
             <UpstreamModelPanel
               models={models}
+              defaultProtocol={provider.connections[0]?.protocol ?? provider.protocol}
               testing={testing}
+              protocolResults={protocolResults}
               error={modelsErr}
               onRetry={() => void loadModels(true)}
               onAdd={() => setModelModal({ open: true, editing: null, discover: true })}
@@ -530,12 +526,16 @@ export function ProviderDetail() {
         </>
       ) : null}
 
-      <ProviderEditModal
+      <ProviderFormModal
         provider={provider}
+        creds={creds}
         open={editOpen && !!provider}
         networks={networks}
         onClose={() => setEditOpen(false)}
-        onSaved={loadProviderOnly}
+        onSaved={async () => {
+          setProtocolResults({})
+          await Promise.all([loadProviderOnly(), reloadSub()])
+        }}
       />
 
       <CredentialFormModal
@@ -548,12 +548,17 @@ export function ProviderDetail() {
         }}
       />
 
-      {editingModel ? (
+      {editingModel && provider ? (
         <ModelEditModal
           original={editingModel}
+          provider={provider}
+          creds={creds}
           open={modelModal.open}
           onClose={() => setModelModal((f) => ({ ...f, open: false }))}
-          onSaved={() => reloadSub()}
+          onSaved={() => {
+            setProtocolResults((previous) => ({ ...previous, [editingModel.id]: [] }))
+            return reloadSub()
+          }}
         />
       ) : (
         <ModelDiscoverModal

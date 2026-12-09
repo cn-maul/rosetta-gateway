@@ -175,9 +175,10 @@ OpenAI 系客户端。
 | [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) | 开发环境与协作约定：本机 `-race` 的 CC 陷阱、纯 Go 交叉编译、代理与 SSH、`sync-embed`、TS 版本上界、代码风格 |
 | [docs/MULTIUSER.md](docs/MULTIUSER.md) | ⚠️ **历史归档**（冻结于 2026-10-07）：多用户 / 分组 / 权限模型的设计记录。保留是因为代码与设计文档中有多处注释以它的章节号为锚点（`§5.1` / `§4.3` / `§4.8` 等） |
 
-仓库里还有两个本机脚本（不进文档表格，Windows 开发用）：`build.ps1`
+仓库里还有几个本机脚本（不进文档表格）：Windows 开发用 `build.ps1`
 （纯编译，产物 `bin\gateway.exe`）与 `gateway.ps1`（编译 + 启动/停止，
-前台 / `-Detached` / `-Stop`）。
+前台 / `-Detached` / `-Stop`）；Linux / macOS 用 `./gateway.sh`
+（`--detached` / `--stop` / `--status`），产物是 `bin/gateway`。
 
 ## 开发
 

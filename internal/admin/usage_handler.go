@@ -356,7 +356,7 @@ type usageHistoryEntry struct {
 	Effort string `json:"effort"`
 }
 
-// usageHistoryColumns / usageHistorySource 是 History 与 CSV 共用的读取口径。
+// usageHistoryColumns / usageHistoryJoins 是 History 与 CSV 共用的读取口径。
 //
 // 两处以前各写一份 SELECT，新增字段时只改页面接口、忘了 CSV 的情况很难
 // 在编译期发现；把列顺序与 FROM 收成一处后，页面和导出件读到的就是同一批
@@ -374,11 +374,11 @@ const (
 		COALESCE(u.route_trace, ''), COALESCE(u.request_id, ''),
 		COALESCE(u.request_ip, ''), COALESCE(u.effort, ''),
 		CASE WHEN COALESCE(u.access_key_id, '') <> '' AND a.id IS NULL THEN 1 ELSE 0 END,
-		CASE WHEN COALESCE(u.provider_id, '') <> ''
-		          AND NOT EXISTS (SELECT 1 FROM providers p WHERE p.id = u.provider_id)
-		     THEN 1 ELSE 0 END,
+		CASE WHEN COALESCE(u.provider_id, '') <> '' AND p.id IS NULL THEN 1 ELSE 0 END,
 		COALESCE(u.user_id, ''), COALESCE(ur.username, '')`
-	usageHistorySource = ` FROM usage_records u
+	// LEFT JOIN 而不是每行一次 NOT EXISTS 子查询：CSV 一页 1000 行就是
+	// 1000 次 providers 主键查找，而 LEFT JOIN 只查一次。
+	usageHistoryJoins = ` LEFT JOIN providers p ON p.id = u.provider_id
 		LEFT JOIN access_keys a ON a.id = u.access_key_id
 		LEFT JOIN users ur ON ur.id = u.user_id`
 )
@@ -543,8 +543,22 @@ func (h *UsageHandler) ExportCSV(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rows, err := h.store.Reader().QueryContext(ctx,
-		`SELECT `+usageHistoryColumns+usageHistorySource+where+
-			` ORDER BY u.ts DESC, u.id DESC LIMIT ?`, append(args, limit)...)
+		// 先在子查询里 LIMIT 再 JOIN：深页 offset 时旧写法要把 offset+limit
+		// 行全部 JOIN 一遍再丢掉前 offset 行。rowid 作 tiebreak 让排序直接
+		// 走 (ts, rowid) 索引，不再建临时 B 树。
+		//
+		// 外层**显式**再写一次 ORDER BY：SQL 标准不保证子查询的顺序会被
+		// 外层的 LEFT JOIN 保留（当前 SQLite 把子查询当 co-routine 保序，
+		// 但这是实现细节，换 JOIN 顺序或升级优化器都可能变）。行数上限
+		// 是 limit（≤ maxUsageLimit），多一次排序的代价可以忽略。
+		//
+		// rowid 必须在子查询里**显式**取别名：`SELECT *` 不包含 rowid，
+		// 外层直接写 u.rowid 会报 no such column。别名只用于排序，不参与
+		// 列契约，也不会和 usage_records 的任何列重名。
+		`SELECT `+usageHistoryColumns+` FROM (SELECT rowid AS __rowid, * FROM usage_records u`+where+
+			` ORDER BY u.ts DESC, u.rowid DESC LIMIT ?) u`+usageHistoryJoins+
+			` ORDER BY u.ts DESC, u.__rowid DESC`,
+		append(args, limit)...)
 	if err != nil {
 		writeServerError(w, "usage export", err)
 		return
@@ -670,8 +684,10 @@ func (h *UsageHandler) History(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rows, err := h.store.Reader().QueryContext(r.Context(),
-		`SELECT `+usageHistoryColumns+usageHistorySource+where+
-			` ORDER BY u.ts DESC, u.id DESC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+		`SELECT `+usageHistoryColumns+` FROM (SELECT rowid AS __rowid, * FROM usage_records u`+where+
+			` ORDER BY u.ts DESC, u.rowid DESC LIMIT ? OFFSET ?) u`+usageHistoryJoins+
+			` ORDER BY u.ts DESC, u.__rowid DESC`,
+		append(args, limit, offset)...)
 	if err != nil {
 		writeServerError(w, "usage history", err)
 		return

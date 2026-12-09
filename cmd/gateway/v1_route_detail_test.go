@@ -8,14 +8,6 @@ import (
 	"testing"
 )
 
-// routeTestApp 只用于验证**路由层**行为（pattern 匹配与兜底响应形状），
-// 不参与鉴权/数据面语义 —— 那些由 handleIngress 侧的用例覆盖。
-func routeTestApp(t *testing.T) *gatewayApp {
-	t.Helper()
-	app, _ := newDiscardApp(t)
-	return app
-}
-
 // 模型详情必须能寻址含 "/" 的模型 id。
 //
 // 列表端点（catalog.List）在 ?include=upstream 时下发的 id 就是
@@ -24,7 +16,7 @@ func routeTestApp(t *testing.T) *gatewayApp {
 // 路径，请求会落到兜底 404 —— 症状是「模型能列出来，点进去说模型不存在」，
 // 恰好是「先列模型、再拉详情拿 context_length」的那类客户端必踩。
 func TestV1Route_ModelDetailMatchesSlashContainingIDs(t *testing.T) {
-	app := routeTestApp(t)
+	app, _ := newDiscardApp(t)
 	cases := []string{
 		"/v1/models/gpt-4",                     // 普通 id
 		"/v1/models/acme/gpt-4",                // ?include=upstream 形态 / 分客户命名的 public_name
@@ -48,7 +40,7 @@ func TestV1Route_ModelDetailMatchesSlashContainingIDs(t *testing.T) {
 // 客户端 SDK 对 text/plain 的 "404 page not found" 调 res.json() 会抛
 // SyntaxError，在客户端日志里看起来像网关崩了，而真相只是路径拼错。
 func TestV1Route_UnknownPathReturnsJSONNotFound(t *testing.T) {
-	app := routeTestApp(t)
+	app, _ := newDiscardApp(t)
 	cases := []struct {
 		path        string
 		anthropic   bool

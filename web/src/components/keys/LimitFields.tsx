@@ -104,7 +104,7 @@ export function LimitFields({
   const setMode = (mode: LimitMode) => onChange({ ...state, mode })
   return (
     <div>
-      <div className="text-muted mb-1.5 text-[11px]">限额方式（同时只能启用一种）</div>
+      <span className="mb-1.5 block text-[13px] font-medium">限额方式</span>
       <ToggleButtonGroup
         aria-label="限额方式"
         selectionMode="single"
@@ -131,7 +131,6 @@ export function LimitFields({
           >
             <Label>每分钟请求数</Label>
             <Input type="number" min={1} step={1} placeholder="如 60" />
-            <span className="text-muted text-[11px]">超过后 /v1 返回 429，下个整分钟恢复。</span>
           </TextField>
         ) : null}
         {state.mode === 'tpm' ? (
@@ -140,7 +139,6 @@ export function LimitFields({
             value={state.tpm}
             onChange={(v) => onChange({ ...state, tpm: v })}
             placeholder="如 100K"
-            hint="按请求前估算预占、请求后按真实用量校正；可写 100K / 1M。"
           />
         ) : null}
         {state.mode === 'daily_requests' ? (
@@ -151,9 +149,6 @@ export function LimitFields({
           >
             <Label>每天请求数</Label>
             <Input type="number" min={1} step={1} placeholder="如 1000" />
-            <span className="text-muted text-[11px]">
-              按本地日界计数，跨天自动归零；计数落库，重启不清零。
-            </span>
           </TextField>
         ) : null}
         {state.mode === 'daily_tokens' ? (
@@ -162,13 +157,7 @@ export function LimitFields({
             value={state.dailyTokens}
             onChange={(v) => onChange({ ...state, dailyTokens: v })}
             placeholder="如 5M"
-            hint="按本地日界计数，跨天自动归零；计数落库，重启不清零。可写 1M / 1B。"
           />
-        ) : null}
-        {state.mode === 'none' ? (
-          <span className="text-muted text-[11px]">
-            不限制速率与每日用量。终身 Token 配额仍然独立生效。
-          </span>
         ) : null}
       </div>
     </div>

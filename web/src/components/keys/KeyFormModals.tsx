@@ -204,7 +204,7 @@ export function KeyCreateModal({
         className="flex flex-col gap-4"
       >
         <TextField aria-label="名称" isRequired value={name} onChange={setName}>
-          <Label>名称 *</Label>
+          <Label>名称</Label>
           <Input placeholder="cursor-主力 / 内部测试" autoComplete="off" />
         </TextField>
         {/* 归属不是一个可选字段，界面上不给任何改归属的入口：任何人（含管理员）
@@ -213,7 +213,6 @@ export function KeyCreateModal({
         <TextField aria-label="归属用户" value={meName} onChange={() => {}}>
           <Label>归属用户</Label>
           <Input disabled />
-          <span className="text-muted text-[11px]">密钥始终归属你自己。需要给别人用，请让对方自行创建。</span>
         </TextField>
         <div>
           <span className="mb-1.5 block text-[13px] font-medium">可用模型</span>
@@ -232,15 +231,10 @@ export function KeyCreateModal({
             <TextField aria-label="有效期（天）" value={days} onChange={setDays}>
               <Label>有效期（天）</Label>
               <Input type="number" min={0} step={1} placeholder="0" />
-              <span className="text-muted text-[11px]">0 = 永不过期。到期后该密钥请求返回 403。</span>
             </TextField>
             <TextField aria-label="来源 IP 白名单" value={ips} onChange={setIps}>
               <Label>来源 IP 白名单</Label>
-              <Input placeholder="留空 = 不限制" autoComplete="off" />
-              <span className="text-muted text-[11px]">
-                逗号分隔的 CIDR 或单 IP，如 <code>10.0.0.0/8, 203.0.113.7</code>。按直连地址判定，不认{' '}
-                <code>X-Forwarded-For</code>。
-              </span>
+              <Input autoComplete="off" />
             </TextField>
             {isAdmin() ? (
               <div>
@@ -248,9 +242,6 @@ export function KeyCreateModal({
                 <div className="mt-1.5">
                   <GroupCoverSelect value={groupId} onChange={setGroupId} groupOptions={groupOptions} />
                 </div>
-                <span className="text-muted mt-1.5 block text-[11px]">
-                  让这把密钥用另一个组的模型范围，常用于「给某个人的某把密钥单独收紧」。
-                </span>
               </div>
             ) : null}
           </div>
@@ -261,16 +252,11 @@ export function KeyCreateModal({
                 value={quota}
                 onChange={setQuota}
                 placeholder="0"
-                hint="终身累计 input+output 上限，用尽后返回 429；0 = 不限，可写 1M / 1B。与下面的速率限额相互独立。"
               />
             ) : (
               <TextField aria-label="Token 配额" value={quotaHint} onChange={() => {}}>
                 <Label>Token 配额</Label>
                 <Input disabled />
-                <span className="text-muted text-[11px]">
-                  你的密钥额度不能超过管理员为你设置的用户级配额。有效期与 IP 白名单可以自己设 ——
-                  那只会让你的密钥更受限，不会更宽松。
-                </span>
               </TextField>
             )}
             {isAdmin() ? <LimitFields state={limit} onChange={setLimit} /> : null}
@@ -310,9 +296,6 @@ export function KeyEditModal({
   // 被顺延），已过期的 key 会被 0 值静默改写成「永不过期」—— 等于凭空复活。
   // PATCH 语义下「不传 = 保持原值」正是这里需要的。
   const [daysOrig, setDaysOrig] = useState('0')
-  // 打开编辑框时这把 key 是否已过期。影响编辑框里的提示文案：
-  // 「已过期」与「永不过期」在 daysLeft 里都是 0，不看这个标记就会混为一谈。
-  const [keyExpired, setKeyExpired] = useState(false)
   const [ips, setIps] = useState('')
   const [groupId, setGroupId] = useState('')
 
@@ -343,7 +326,6 @@ export function KeyEditModal({
     const d = String(daysLeft(k.expires_at ?? 0))
     setDays(k.expires_at > 0 ? d : '0')
     setDaysOrig(k.expires_at > 0 ? d : '0')
-    setKeyExpired((k.expires_at ?? 0) > 0 && k.expires_at <= Date.now())
     setIps(k.allowed_ips ?? '')
     setGroupId(k.group_id ?? '')
   }, [k])
@@ -422,7 +404,7 @@ export function KeyEditModal({
         className="flex flex-col gap-4"
       >
         <TextField aria-label="名称" isRequired value={name} onChange={setName}>
-          <Label>名称 *</Label>
+          <Label>名称</Label>
           <Input autoComplete="off" />
         </TextField>
         <div>
@@ -444,20 +426,10 @@ export function KeyEditModal({
             <TextField aria-label="有效期（天）" value={days} onChange={setDays}>
               <Label>有效期（天）</Label>
               <Input type="number" min={0} step={1} placeholder="0" />
-              {keyExpired ? (
-                <span className="text-muted text-[11px]">
-                  该密钥已过期。改动天数会重新设定有效期（从现在起 N 天）；不改动则维持过期状态。
-                </span>
-              ) : (
-                <span className="text-muted text-[11px]">
-                  0 = 永不过期。改动天数会按「从现在起 N 天」重设截止时间；不改动则保持原值。
-                </span>
-              )}
             </TextField>
             <TextField aria-label="来源 IP 白名单" value={ips} onChange={setIps}>
               <Label>来源 IP 白名单</Label>
-              <Input placeholder="留空 = 不限制" autoComplete="off" />
-              <span className="text-muted text-[11px]">逗号分隔的 CIDR 或单 IP。写错会让这把密钥从所有地址都连不上。</span>
+              <Input autoComplete="off" />
             </TextField>
             {isAdmin() ? (
               <div>
@@ -465,7 +437,6 @@ export function KeyEditModal({
                 <div className="mt-1.5">
                   <GroupCoverSelect value={groupId} onChange={setGroupId} groupOptions={groupOptions} />
                 </div>
-                <span className="text-muted mt-1.5 block text-[11px]">这把密钥用哪个组的模型范围。</span>
               </div>
             ) : null}
           </div>
@@ -476,7 +447,6 @@ export function KeyEditModal({
                 value={quota}
                 onChange={setQuota}
                 placeholder="0"
-                hint="终身累计 input+output 上限，用尽后返回 429；0 = 不限，可写 1M / 1B。与下面的速率限额相互独立。"
               />
               <LimitFields state={limit} onChange={setLimit} />
             </div>

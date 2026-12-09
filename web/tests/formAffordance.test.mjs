@@ -65,18 +65,76 @@ test('输入控件的底色与边框在 theme.css 里被显式覆盖', async () 
   )
 })
 
-test('上游表单里并排的「显示名称 / 接口方式」都带可见标签', async () => {
-  for (const rel of ['src/components/provider/ProviderEditModal.tsx', 'src/pages/Providers.tsx']) {
+test('上游表单的协议区域固定三行且带可见标签', async () => {
+  for (const rel of ['src/components/provider/ProviderFormModal.tsx']) {
     const src = await read(rel)
     assert.ok(
-      src.includes('<Label>接口方式</Label>'),
-      `${rel}: 接口方式这个 Select 缺少可见 Label（只有 aria-label 时它会和左边的输入框错开一行）`,
+      src.includes('ProviderConnections'),
+      `${rel}: 应使用统一的协议连接编辑器`,
     )
     assert.ok(
-      !src.includes('aria-label="类型"'),
-      `${rel}: 还有只给 aria-label="类型" 的 Select —— 没有 Label 占位会与同排输入框错位`,
+      !src.includes('<Label>默认协议</Label>') && !src.includes('aria-label="默认协议"'),
+      `${rel}: 旧的“默认协议”单字段应移除，默认连接由连接顺序决定`,
     )
   }
+  const connections = await read('src/components/provider/ProviderConnections.tsx')
+  assert.match(connections, /<legend[\s\S]*?协议与 EndPoint[\s\S]*?<\/legend>/, '协议区域必须有可见的 legend 标签')
+  assert.ok(!connections.includes('<Label>EndPoint</Label>'), 'EndPoint 只在 legend 出现，协议行不应重复标签')
+  assert.ok(
+    connections.includes('aria-label={`${connectionLabel(protocol)} EndPoint`}'),
+    '去掉可见标签后，输入框仍需保留带协议名的可访问名称',
+  )
+  assert.ok(connections.includes('检测协议'), '协议区域必须提供检测按钮')
+  assert.ok(!connections.includes('添加协议'), '协议行固定三行，不应再有添加协议按钮')
+  assert.ok(!connections.includes('>删除</Button>'), '协议行不应再有删除按钮')
+
+  const form = await read('src/components/provider/ProviderFormModal.tsx')
+  assert.ok(
+    !form.includes('<Label>默认 Key</Label>') && !form.includes('aria-label="默认 Key"'),
+    '上游表单不应再提供默认 Key 下拉；默认 Key 只在上游详情页手动切换',
+  )
+})
+
+test('说明文案由布局与组件承担，表单不再堆解释性小字', async () => {
+  const card = await read('src/ui/SectionCard.tsx')
+  assert.ok(!card.includes('description'), 'SectionCard 不应再提供说明副标题入口')
+
+  const token = await read('src/ui/TokenField.tsx')
+  assert.ok(!token.includes('hint'), 'TokenField 不应再提供额外说明文案')
+  assert.ok(!token.includes('0 = 未设置'), 'TokenField 不应在占位符里解释空值含义')
+
+  const provider = await read('src/components/provider/ProviderFormModal.tsx')
+  assert.ok(!provider.includes('slot="description"'), '上游表单不应再渲染字段说明')
+  assert.ok(!provider.includes('将作为第一把凭据'), '上游表单不应再解释凭据行为')
+
+  const connections = await read('src/components/provider/ProviderConnections.tsx')
+  assert.ok(!connections.includes('填写需要接入'), '协议区不应再解释 EndPoint 用法')
+
+  for (const page of ['Overview', 'Providers', 'Routes', 'Models', 'AccessControl']) {
+    const source = await read(`src/pages/${page}.tsx`)
+    assert.ok(!/sub=/.test(source), `${page} 不应再挂页面副标题说明`)
+  }
+
+  for (const rel of [
+    'src/pages/Settings.tsx',
+    'src/components/keys/KeyFormModals.tsx',
+    'src/components/provider/ModelEditModal.tsx',
+  ]) {
+    const source = await read(rel)
+    assert.ok(!/placeholder="[^"]*(留空|0 =)/.test(source), `${rel}: 占位符不应解释空值语义`)
+  }
+})
+
+test('必填星号只由 TextField 渲染一次', async () => {
+  const files = (await listTsx('src'))
+  const violations = []
+  for (const rel of files) {
+    const source = await read(rel)
+    for (const match of source.matchAll(/<TextField[^>]*\bisRequired\b[\s\S]{0,260}?<Label>[^<]*\*/g)) {
+      violations.push(`${rel}: ${match[0].replace(/\s+/g, ' ').slice(0, 120)}`)
+    }
+  }
+  assert.deepEqual(violations, [], 'TextField 已自动渲染必填星号，标签里不要再手写：\n' + violations.join('\n'))
 })
 
 test('发现到的模型按单列渲染', async () => {
@@ -90,6 +148,16 @@ test('发现到的模型按单列渲染', async () => {
     `模型列表不许再切成两列（模型名长，两列会截断并挤掉右侧提示）：${tag}`,
   )
   assert.ok(tag.includes('grid-cols-1'), `模型列表应显式声明 grid-cols-1：${tag}`)
+})
+
+test('模型编辑：协议显示完整地址，并可走所选协议/Key 刷新能力', async () => {
+  const src = await read('src/components/provider/ModelEditModal.tsx')
+  assert.ok(src.includes('上游协议'), '「协议连接」应改名为「上游协议」')
+  assert.ok(src.includes('fullConnectionURL('), '协议标题后应显示拼接后的完整请求地址')
+  assert.ok(src.includes('api.modelCapabilities('), '缺少按所选协议/Key 拉取模型能力的调用')
+  assert.ok(src.includes('从上游获取'), '缺少能力刷新按钮')
+  assert.ok(src.includes('connection_protocol'), '能力刷新必须把当前选择的协议发给后端')
+  assert.ok(src.includes('credential_id'), '能力刷新必须把当前选择的 Key 发给后端')
 })
 
 test('探测不到列表时能手动添加模型', async () => {

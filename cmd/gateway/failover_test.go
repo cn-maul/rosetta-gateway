@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cn-maul/rosetta-gateway/internal/config"
+	"github.com/cn-maul/rosetta-gateway/internal/effort"
 	"github.com/cn-maul/rosetta-gateway/internal/ingress"
 	"github.com/cn-maul/rosetta-gateway/internal/ratelimit"
 	"github.com/cn-maul/rosetta-gateway/internal/routing"
@@ -92,6 +93,9 @@ type harnessChain struct {
 	slug     string
 	url      string
 	protocol string
+	efforts  []effort.Level
+	native   bool
+	compact  bool
 }
 
 // buildHarnessChain 组一套「pool + 快照 + 临时库」，链顺序由 chain 入参决定
@@ -152,40 +156,15 @@ func buildHarnessChain(t *testing.T, chain []harnessChain, failover bool, codec 
 		t.Fatalf("seed access key: %v", err)
 	}
 
-	ri := routing.NewRouteIndex()
-	var targets []*routing.Target
-	for i, c := range chain {
-		protocol := c.protocol
-		if protocol == "" {
-			protocol = "chat"
-		}
-		ri.AddProvider(&routing.ProviderRef{ID: c.slug, Slug: c.slug, Endpoint: c.url, Protocol: protocol, Enabled: true})
-		ri.AddUpstreamModel(&routing.UpstreamModel{ID: c.slug + "/m", ProviderID: c.slug, ModelID: c.slug + "-model"})
-		targets = append(targets, &routing.Target{
-			ID: c.slug + "#t" + string(rune('0'+i)), RouteID: "r1",
-			ProviderID: c.slug, UpstreamModelID: c.slug + "/m", Position: i,
-			// 生产写入路径（CreateRouteWithHeadTarget / ReplaceRouteTargets）
-			// 默认 enabled=1；快照的 buildCandidates 会跳过 !Enabled 的目标，
-			// 夹具漏写这一位就等于「链上一个可用目标都没有」。
-			Enabled: true})
-	}
+	index := routing.Compile(harnessRouteGraph(chain, failover))
 	ttft := 0
 	if len(ttftMs) > 0 {
 		ttft = ttftMs[0]
 	}
-	ri.AddRoute(&routing.Route{
-		ID: "r1", PublicName: "flash",
-		ProviderID: chain[0].slug, UpstreamModelID: chain[0].slug + "/m",
-		Enabled: true, FailoverEnabled: failover,
-	})
-	for _, tg := range targets {
-		ri.AddRouteTarget(tg)
-	}
-
 	sum := sha256.Sum256([]byte(testAccessKey))
 	sumHex := hex.EncodeToString(sum[:])
 	snap := &snapshot.Snapshot{
-		Routes:     ri,
+		Routes:     index,
 		Providers:  map[string]*snapshot.ProviderSnapshot{},
 		KeysByHash: map[string]*snapshot.KeySnapshot{sumHex: {ID: "k1", KeyHash: sumHex, Name: "t", Enabled: true, UserID: testUserID, AllowedModels: snapshot.AllowAll(), GroupModelAllow: snapshot.AllowAll()}},
 		UsersByID:  snapshotUsersForTest(),
@@ -217,6 +196,27 @@ func buildHarnessChain(t *testing.T, chain []harnessChain, failover bool, codec 
 		}
 	})
 	return handleIngress(pool, cfg, usageRec, rl, codec), db, pool
+}
+
+func harnessRouteGraph(chain []harnessChain, failover bool) routing.Graph {
+	graph := routing.Graph{Routes: []routing.Route{{
+		ID: "r1", PublicName: "flash", ProviderID: chain[0].slug, UpstreamModelID: chain[0].slug + "/m",
+		Enabled: true, FailoverEnabled: failover,
+	}}}
+	for index, target := range chain {
+		protocol := target.protocol
+		if protocol == "" {
+			protocol = "chat"
+		}
+		modelID := target.slug + "/m"
+		graph.Providers = append(graph.Providers, routing.ProviderRef{ID: target.slug, Slug: target.slug, Endpoint: target.url, Protocol: protocol, Enabled: true})
+		graph.Models = append(graph.Models, routing.UpstreamModel{ID: modelID, ProviderID: target.slug, ModelID: target.slug + "-model", EffortLevels: target.efforts, NativeProtocol: target.native, NativeResponsesCompact: target.compact})
+		graph.Targets = append(graph.Targets, routing.Target{
+			ID: fmt.Sprintf("%s#t%d", target.slug, index), RouteID: "r1",
+			ProviderID: target.slug, UpstreamModelID: modelID, Position: index, Enabled: true,
+		})
+	}
+	return graph
 }
 
 // buildHarness 组一套「pool + 快照 + 临时库」，链顺序由 chain 入参决定（第一个=链首）。
@@ -346,6 +346,45 @@ func TestFailover_DisabledKeepsSingleTarget(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), "pong") {
 		t.Fatalf("should NOT have reached good upstream, body=%s", rec.Body.String())
+	}
+}
+
+func TestPreferredModelDirectsNewRequests(t *testing.T) {
+	var primaryHits, secondaryHits, selectedHits int64
+	primary := fakeCountingGood(&primaryHits)
+	secondary := fakeCountingGood(&secondaryHits)
+	selected := fakeCountingGood(&selectedHits)
+	defer primary.Close()
+	defer secondary.Close()
+	defer selected.Close()
+
+	chain := []harnessChain{
+		{slug: "primary", url: primary.URL},
+		{slug: "secondary", url: secondary.URL},
+		{slug: "selected", url: selected.URL},
+	}
+	handler, _ := buildHarness(t, chain, false)
+	graph := harnessRouteGraph(chain, false)
+	graph.Routes[0].PreferredModelID = "selected/m"
+	updated := *snapshot.Get()
+	updated.Routes = routing.Compile(graph)
+	snapshot.Swap(&updated)
+	if response := postChat(handler, "flash"); response.Code != http.StatusOK {
+		t.Fatalf("request failed: %d %s", response.Code, response.Body)
+	}
+	if atomic.LoadInt64(&primaryHits) != 0 || atomic.LoadInt64(&secondaryHits) != 0 || atomic.LoadInt64(&selectedHits) != 1 {
+		t.Fatal("request did not reach the selected target exclusively")
+	}
+
+	graph.Routes[0].PreferredModelID = ""
+	restored := updated
+	restored.Routes = routing.Compile(graph)
+	snapshot.Swap(&restored)
+	if response := postChat(handler, "flash"); response.Code != http.StatusOK {
+		t.Fatalf("request failed: %d %s", response.Code, response.Body)
+	}
+	if atomic.LoadInt64(&primaryHits) != 1 || atomic.LoadInt64(&secondaryHits) != 0 || atomic.LoadInt64(&selectedHits) != 1 {
+		t.Fatal("automatic selection did not return to the configured chain head")
 	}
 }
 

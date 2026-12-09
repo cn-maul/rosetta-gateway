@@ -72,7 +72,7 @@ export function AccountSettings() {
     <div>
       <PageHeader title="账号设置" />
       <div className="flex flex-col gap-4">
-      <SectionCard title="Token 配额" description="按 token 计量；0 表示不限">
+      <SectionCard title="Token 配额">
         <div className="flex flex-wrap items-baseline gap-2.5 text-[13px]">
           <span className="text-muted">已用</span>
           <span className="text-[28px] leading-tight font-semibold tabular-nums">
@@ -91,11 +91,8 @@ export function AccountSettings() {
             />
           </div>
         ) : null}
-        <p className="text-muted mt-3 text-[12px] leading-relaxed">
-          额度耗尽后请求会被拒绝；如需调整请联系管理员。
-        </p>
       </SectionCard>
-      <SectionCard title="修改密码" description="修改后需要重新登录">
+      <SectionCard title="修改密码">
         <form
           className="flex max-w-[480px] flex-col gap-4.5"
           onSubmit={(e) => {
@@ -110,7 +107,6 @@ export function AccountSettings() {
           <TextField aria-label="新密码" isRequired value={newPwd} onChange={setNewPwd}>
             <Label>新密码</Label>
             <Input type="password" autoComplete="new-password" />
-            <span className="text-muted text-[11px]">{checkPasswordStrength(newPwd) || '强度符合要求'}</span>
           </TextField>
           <TextField aria-label="确认新密码" isRequired value={confirmPwd} onChange={setConfirmPwd}>
             <Label>确认新密码</Label>

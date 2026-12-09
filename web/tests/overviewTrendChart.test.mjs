@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { buildUsageSeries, bucketDaysFor, bucketForPoint, labelStrideFor } from '../src/usageSeries.ts'
+import { buildUsageSeries, bucketDaysFor, bucketForPoint } from '../src/usageSeries.ts'
 
 // 2026-11-01 需求：总览页改叫「总览」，用量趋势不再用表格而用图表。
 //
@@ -36,9 +36,9 @@ test('用量趋势用一张可切换图表，不再渲染表格，也不再是�
   assert.ok(!page.includes('<DataTable'), '趋势区仍在用 DataTable —— 表格应被图表取代')
   assert.ok(!page.includes('<Table'), '趋势区仍在渲染 Table')
   assert.ok(!page.includes("from '../ui/DataTable'"), 'DataTable 的 import 没有清掉')
-  // 主图一份，其余三个是不同问题（质量 / 性能 / 缓存），不是七个同质趋势。
   assert.equal(page.match(/<TrendChart/g).length, 1, '用量趋势应当只有一张主趋势图')
-  assert.ok(page.includes('OutcomeChart') && page.includes('PerformanceChart') && page.includes('CacheChart'))
+  assert.ok(page.includes('<RequestOutcomes'), '成功、失败和取消应在同一处呈现')
+  assert.ok(!page.includes('<PieChart'), '请求结果采用列表')
   assert.ok(!page.includes('TrendCard'), '七张小图的 TrendCard 已废弃，应合回一张')
 })
 
@@ -53,7 +53,7 @@ test('旧手写柱图已下线，主趋势图点击用桶的真实起止时间',
   // `*`、`~` 与中文，一旦格式变化就会静默跳到错误区间。
   assert.ok(page.includes('bucket.startTs') && page.includes('bucket.endTs'), '点击桶没有使用真实起止时间')
   assert.ok(!page.includes('parseDayKey'), '仍从标签反解析日期')
-  assert.ok(page.includes('role="img"'), '主趋势图缺少 role="img"')
+  assert.ok(page.includes('<figure aria-label') && page.includes('accessibilityLayer'), '趋势图需要命名和键盘访问')
 })
 
 test('序列按本地日历日补齐，缺的日期补 0 而不是被跳过', () => {
@@ -94,13 +94,6 @@ test('桶宽随区间变化：日 / 周 / 月', () => {
   assert.equal(bucketDaysFor(30), 1)
   assert.equal(bucketDaysFor(365), 7)
   assert.equal(bucketDaysFor(0), 30)
-})
-
-test('横轴标签抽稀到约 12 个', () => {
-  assert.equal(labelStrideFor(7), 1)
-  assert.equal(labelStrideFor(12), 1)
-  assert.equal(labelStrideFor(24), 2)
-  assert.equal(labelStrideFor(365), 31)
 })
 
 test('Recharts 3 的字符串索引也能命中时间桶', () => {

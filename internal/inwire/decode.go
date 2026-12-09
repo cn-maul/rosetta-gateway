@@ -6,7 +6,92 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 )
+
+const defaultMaxBodyBytes = 32 * 1024 * 1024
+
+// preallocBodyBytes 是按 Content-Length 预分配时的**上限**。
+//
+// 头里的长度是客户端声明的，不可信：声明 32 MiB 却一个字节都不发，
+// 也能让服务端在读到第一个字节之前就分配满整个上限。非流式路径在
+// 预检（RPM/配额）之后、且没有并发准入上限，N 个并发慢请求就是
+// N×maxBytes —— 旧实现用 io.ReadAll 渐进扩容，攻击者必须**真的**
+// 上传那么多字节才有同样效果。超过这个值时退回渐进扩容：多几轮
+// 拷贝，远好过被一个头部打爆内存。
+const preallocBodyBytes = 64 << 10
+
+var ErrNativeOnly = errors.New("feature requires a native protocol target")
+
+func decodeRequestBody(req *http.Request, maxBytes int64, dst any) error {
+	body, err := readRequestBody(req, maxBytes)
+	if err != nil {
+		return err
+	}
+	if err := decodeTopLevelObject(body, dst); err != nil {
+		return fmt.Errorf("decode body: %w", err)
+	}
+	return nil
+}
+
+func readRequestBody(req *http.Request, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxBodyBytes
+	}
+	// 按 Content-Length 预分配：大 prompt（几十 KB 到几 MB）在 io.ReadAll
+	// 的默认扩容策略下要经历多轮翻倍拷贝。上限仍然由 LimitReader 兜底，
+	// 声明的长度不可信（可能远大于实际，也可能为 -1），所以预分配量
+	// 另有一个小上限（见 preallocBodyBytes）。
+	reader := io.Reader(io.LimitReader(req.Body, maxBytes+1))
+	if req.ContentLength > 0 && req.ContentLength <= maxBytes {
+		size := req.ContentLength + 1
+		if size > preallocBodyBytes {
+			size = preallocBodyBytes
+		}
+		buf := bytes.NewBuffer(make([]byte, 0, size))
+		if _, err := io.Copy(buf, reader); err != nil {
+			return nil, fmt.Errorf("read body: %w", err)
+		}
+		body := buf.Bytes()
+		if int64(len(body)) > maxBytes {
+			return nil, &http.MaxBytesError{Limit: maxBytes}
+		}
+		return body, nil
+	}
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, fmt.Errorf("read body: %w", err)
+	}
+	if int64(len(body)) > maxBytes {
+		return nil, &http.MaxBytesError{Limit: maxBytes}
+	}
+	return body, nil
+}
+
+func ReadNativeObject(req *http.Request, maxBytes int64) ([]byte, map[string]json.RawMessage, error) {
+	body, err := readRequestBody(req, maxBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	var object map[string]json.RawMessage
+	if err := decodeTopLevelObject(body, &object); err != nil {
+		return nil, nil, err
+	}
+	if object == nil {
+		return nil, nil, errors.New("request body must be a JSON object")
+	}
+	for name := range object {
+		switch strings.ToLower(name) {
+		case "model", "stream", "max_tokens", "max_completion_tokens", "max_output_tokens", "previous_response_id", "conversation", "store", "input", "messages", "instructions", "tools", "prompt_cache_key", "reasoning", "reasoning_effort", "thinking", "enable_thinking", "output_config", "response_format", "text", "background", "n", "stream_options":
+			if name != strings.ToLower(name) {
+				return nil, nil, fmt.Errorf("%s must use its canonical field name", name)
+			}
+		}
+	}
+	return body, object, nil
+}
 
 // ErrDuplicateJSONKey 表示请求体顶层对象里出现了重复键。
 //
@@ -38,7 +123,7 @@ func rejectDuplicateTopLevelKeys(body []byte) error {
 	// AllowDuplicateNames(true) 关闭 jsontext 自己的“全对象递归去重”，
 	// 因为本函数只对决定路由/计费的顶层字段负责；嵌套 schema 中出现重复名
 	// 由最终 Unmarshal 的语义处理。顶层集合这里仍显式检查。
-	dec := jsontext.NewDecoder(bytes.NewReader(body), jsontext.AllowDuplicateNames(true))
+	dec := jsontext.NewDecoder(bytes.NewBuffer(body), jsontext.AllowDuplicateNames(true))
 
 	tok, err := dec.ReadToken()
 	if err != nil {
@@ -51,7 +136,9 @@ func rejectDuplicateTopLevelKeys(body []byte) error {
 		return nil
 	}
 
-	seen := make(map[string]struct{})
+	// 顶层键通常不到十个，按 8 预分配：避免一次扩容，同时让常见的
+	// 「无重复」路径只付一次小 map 分配。
+	seen := make(map[string]struct{}, 8)
 	for dec.PeekKind() != '}' {
 		keyTok, err := dec.ReadToken()
 		if err != nil {

@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Button, Input, Spinner, Table, TextField } from '@heroui/react'
+import { Button, Input, Spinner, Table, TextField, toast } from '@heroui/react'
 import { Copy } from 'lucide-react'
 import { api, ApiFail, isAdmin } from '../api'
 import { copyText } from '../fmt'
 import type { ModelMeta } from '../types'
 import { PageHeader } from '../ui/PageHeader'
-import { StatStrip } from '../ui/StatStrip'
 import { SectionCard } from '../ui/SectionCard'
 import { StatusChip } from '../ui/StatusChip'
 
@@ -80,22 +79,17 @@ export function Models() {
         }
       />
 
-      <StatStrip
-        ariaLabel="可用模型概况"
-        loading={loading}
-        className="mb-4 lg:grid-cols-3"
-        items={[{ label: '可用模型', value: models.length }]}
-      />
-
       <SectionCard
         title="模型清单"
-        description={sorted.length ? `${sorted.length} 个` : undefined}
         actions={
-          admin ? (
-            <Link to="/routes" className="text-link text-xs hover:underline">
-              管理路由
-            </Link>
-          ) : undefined
+          <>
+            {sorted.length ? <StatusChip tone="dim">{sorted.length} 个</StatusChip> : null}
+            {admin ? (
+              <Link to="/routes" className="text-link text-xs hover:underline">
+                管理路由
+              </Link>
+            ) : null}
+          </>
         }
       >
         {loading && sorted.length === 0 ? (
@@ -112,10 +106,7 @@ export function Models() {
             </div>
           </div>
         ) : sorted.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted">
-            目前没有可调用的模型。可能的原因：管理员尚未配置路由，或你的分组白名单与现有路由没有交集 ——
-            请联系管理员确认。
-          </p>
+          <p className="py-6 text-center text-sm text-muted">目前没有可调用的模型</p>
         ) : (
           <>
             <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -127,7 +118,7 @@ export function Models() {
             </div>
             <Table aria-label="可用模型">
               <Table.ScrollContainer>
-                <Table.Content className="min-w-[520px]">
+                <Table.Content>
                   <Table.Header>
                     <Table.Column isRowHeader>模型</Table.Column>
                     <Table.Column>操作</Table.Column>
@@ -140,7 +131,10 @@ export function Models() {
                           {providerOf(m) ? <span className="text-muted block text-[11.5px]">{providerOf(m)}</span> : null}
                         </Table.Cell>
                         <Table.Cell>
-                          <Button isIconOnly variant="ghost" size="sm" aria-label={`复制模型名 ${m}`} onPress={() => void copyText(m)}>
+                          <Button isIconOnly variant="ghost" size="sm" aria-label={`复制模型名 ${m}`} onPress={async () => {
+                            if (await copyText(m)) toast.success('模型名已复制')
+                            else toast.danger('复制失败，可手动选择模型名')
+                          }}>
                             <Copy size={15} aria-hidden />
                           </Button>
                         </Table.Cell>

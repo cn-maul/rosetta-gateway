@@ -178,30 +178,21 @@ func generateTargetID() string {
 	return hex.EncodeToString(b)
 }
 
-// SyncHeadTarget 把链首（position 0 目标）对齐到 route 的 provider/model 列。
-//
-// 运行时以链为准（buildCandidates 一旦见到目标行就不再看 routes 主目标列），
-// 所以当有人绕过目标链接口、直接 PATCH route.provider_id/upstream_model_id 时，
-// 必须把这次改动落到链首 —— 否则 DB 列变了、响应回显新值，实际流量仍打旧目标，
-// 静默失效。链为空（异常缺失）则补一条 position 0。幂等：已一致直接返回。
-func (s *Store) SyncHeadTarget(ctx context.Context, routeID, providerID, modelID string) error {
-	return syncHeadTarget(ctx, s.db, routeID, providerID, modelID)
-}
-
-// syncHeadTarget 接受 execer：这里的「读链首 → 改链首」是两条语句，
+// syncHeadTarget 把链首对齐到 routes 的 provider/model 列。
+// 这里的「读链首 → 改链首」包含多条语句，
 // 必须与调用方处在同一事务里。否则两个并发 PATCH 各自读到同一个链首、
 // 后提交的覆盖先提交的，丢一次更新 —— SetMaxOpenConns(1) 只保证单条语句串行，
 // 覆盖不了「两条语句为一组」的组合。
-func syncHeadTarget(ctx context.Context, ex execer, routeID, providerID, modelID string) error {
+func syncHeadTarget(ctx context.Context, tx Tx, routeID, providerID, modelID string) error {
 	var headID, headProvider, headModel string
 	var headPosition int
-	err := ex.QueryRowContext(ctx,
+	err := tx.QueryRowContext(ctx,
 		`SELECT id, provider_id, upstream_model_id, position
 		   FROM route_targets WHERE route_id = ? ORDER BY position LIMIT 1`,
 		routeID).Scan(&headID, &headProvider, &headModel, &headPosition)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return createRouteTarget(ctx, ex, &RouteTarget{
+		return createRouteTarget(ctx, tx, &RouteTarget{
 			RouteID:         routeID,
 			ProviderID:      providerID,
 			UpstreamModelID: modelID,
@@ -220,18 +211,18 @@ func syncHeadTarget(ctx context.Context, ex execer, routeID, providerID, modelID
 	// 两个相同目标，既被唯一索引拒绝，也会在运行时重复尝试、重复计费。
 	var existingID string
 	var existingPosition int
-	err = ex.QueryRowContext(ctx,
+	err = tx.QueryRowContext(ctx,
 		`SELECT id, position FROM route_targets
 		  WHERE route_id = ? AND provider_id = ? AND upstream_model_id = ? AND id <> ?`,
 		routeID, providerID, modelID, headID).Scan(&existingID, &existingPosition)
 	switch {
 	case err == nil:
-		if _, err := ex.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			`UPDATE route_targets SET position = ? WHERE id = ?`,
 			headPosition, existingID); err != nil {
 			return err
 		}
-		_, err = ex.ExecContext(ctx,
+		_, err = tx.ExecContext(ctx,
 			`UPDATE route_targets SET position = ? WHERE id = ?`,
 			existingPosition, headID)
 		return err
@@ -239,7 +230,7 @@ func syncHeadTarget(ctx context.Context, ex execer, routeID, providerID, modelID
 		return err
 	}
 
-	_, err = ex.ExecContext(ctx,
+	_, err = tx.ExecContext(ctx,
 		`UPDATE route_targets SET provider_id = ?, upstream_model_id = ? WHERE id = ?`,
 		providerID, modelID, headID)
 	return err
@@ -295,5 +286,5 @@ func replaceRouteTargets(ctx context.Context, tx Tx, routeID string, targets []R
 		}
 	}
 
-	return nil
+	return clearDetachedPreferredModel(ctx, tx, routeID)
 }

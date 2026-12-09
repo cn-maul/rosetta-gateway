@@ -87,6 +87,7 @@ func (h *RouteHandler) Catalog(w http.ResponseWriter, r *http.Request) {
 		providerNames[p.ID] = p.Name
 	}
 	for _, m := range models {
+		m.Endpoint = ""
 		resp.Models = append(resp.Models, toModelResponse(m))
 		modelNames[m.ID] = m.ModelID
 	}

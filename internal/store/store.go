@@ -49,8 +49,23 @@ func Open(dbPath string, logger *slog.Logger) (*Store, error) {
 	// _synchronous=NORMAL 是 WAL 模式的官方推荐搭配：WAL 下 FULL 只多保护
 	// 「掉电丢最近几个已提交事务」这一种情形（不损坏），代价是每次 commit 都
 	// fsync —— 本表的用量 INSERT 每请求一条，NORMAL 省掉这笔开销且无完整性风险。
-	dsn := dbPath + "?_journal_mode=WAL&_synchronous=NORMAL&_foreign_keys=ON&_busy_timeout=5000"
-	db, err := sql.Open("sqlite", dsn)
+	// 连接级 PRAGMA 一次配好，避免每条连接各自用默认值：
+	//   - cache_size=-8192：8 MiB 页缓存（负数 = KiB，每个连接一份）。
+	//     默认 2 MiB 对用量聚合、管理面列表这类多表扫描明显偏小；8 MiB
+	//     在 9 条连接的上限下最多占 72 MiB，对局域网单机部署是可接受的。
+	//   - mmap_size=256 MiB：只读页走内存映射，WAL 下读放大显著下降。
+	//   - temp_store=MEMORY：排序/临时表（用量报表的 GROUP BY）不写临时文件。
+	//   - wal_autocheckpoint=1000：默认值，显式写出，避免驱动/环境差异。
+	// 这些都不改变持久性语义：synchronous=NORMAL 的取舍见下方注释。
+	dsn := dbPath + "?_journal_mode=WAL&_synchronous=NORMAL&_foreign_keys=ON&_busy_timeout=5000" +
+		"&_pragma=cache_size(-8192)&_pragma=mmap_size(268435456)" +
+		"&_pragma=temp_store(2)&_pragma=wal_autocheckpoint(1000)"
+	// 写池用 BEGIN IMMEDIATE：DEFERRED 事务「先读后写」时，若读快照与第一次
+	// 写之间有其它连接提交，升级写事务会返回 SQLITE_BUSY_SNAPSHOT —— 而
+	// _busy_timeout 对这种「快照已失效」不生效，整批写直接失败。把写事务
+	// 提前到 BEGIN 拿锁，语义等价且不会撞上这个窗口。
+	writeDSN := dsn + "&_txlock=immediate"
+	db, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
@@ -62,14 +77,15 @@ func Open(dbPath string, logger *slog.Logger) (*Store, error) {
 
 	// 读池：WAL 允许任意多读者与单写者并行。用量看板的重查询（全区间聚合、
 	// 窗口函数）走读池，不再阻塞写池上的配额预检与用量 INSERT —— 这是读写
-	// 分池的全部意义。读多写少的局域网网关给 4 条已绰绰有余。
+	// 分池的全部意义。8 条足够覆盖「多个管理页同时刷新 + 数据面鉴权」的峰值，
+	// 又不至于让 SQLite 为每个连接维持一份 8 MiB 页缓存。
 	read, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("open db (read pool): %w", err)
 	}
-	read.SetMaxOpenConns(4)
-	read.SetMaxIdleConns(4)
+	read.SetMaxOpenConns(8)
+	read.SetMaxIdleConns(8)
 	read.SetConnMaxLifetime(0)
 
 	s := &Store{db: db, read: read, logger: logger, dbPath: dbPath}

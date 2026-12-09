@@ -23,6 +23,7 @@ import type { AccessKey, User, UsageHistoryEntry } from '../types'
 import { DataTable } from '../ui/DataTable'
 import { StatusChip } from '../ui/StatusChip'
 import { keyName, newInputTokens, statusTone, totalTimeTone, upstreamName, UsageDetailDrawer } from '../components/UsageDetailDrawer'
+import { useMinWidth } from '../ui/useMinWidth'
 import { oneOfInt, readPref, writePref } from '../ui/usePersistedState'
 
 /**
@@ -98,23 +99,6 @@ function traceNodeTone(step: ReturnType<typeof parseRouteTrace>[number]): string
   return 'text-danger'
 }
 
-/** 视口断点。表格列必须按断点**增删列**而不是给单元格加 hidden：
- *  react-aria 的 Table 用 grid 布局，display:none 的格子会留下空列轨道，
- *  行与表头之间还会错位。 */
-function useMinWidth(query: string): boolean {
-  const [match, setMatch] = useState(() =>
-    typeof window === 'undefined' ? true : window.matchMedia(query).matches,
-  )
-  useEffect(() => {
-    const mq = window.matchMedia(query)
-    const onChange = (e: MediaQueryListEvent) => setMatch(e.matches)
-    setMatch(mq.matches)
-    mq.addEventListener('change', onChange)
-    return () => mq.removeEventListener('change', onChange)
-  }, [query])
-  return match
-}
-
 function PathFlow({ entry }: { entry: UsageHistoryEntry }) {
   const steps = useMemo(() => parseRouteTrace(entry.route_trace), [entry])
   if (!steps.length) return null
@@ -164,12 +148,17 @@ export function UsageDetail({
   const [fKey, setFKey] = useState('')
   const [fUser, setFUser] = useState('')
   // 窄屏优先保留「哪条请求 / 成没成 / 多久 / 用了多少」，其余列按宽度补回。
-  const showKey = useMinWidth('(min-width: 768px)')
-  // 11 列在 1024px 就全开时，长模型名（DeepSeek-V4.1-Flash 这类）会被压成
-  // 一字一行，连「上游」表头都竖排。宽列必须等到真正放得下再出现。
-  const showLg = useMinWidth('(min-width: 1280px)')
-  const showXl = useMinWidth('(min-width: 1440px)')
-  const show2xl = useMinWidth('(min-width: 1536px)')
+  //
+  // 阈值按**可用内容宽度**而不是视口宽度估算（侧栏 219px + 两侧留白）：
+  // 1024 视口只剩 ~725px，1280 约 ~965px，1440 约 ~1124px。列的最小宽度
+  // 加起来超过可用宽度时，浏览器会把「密钥 / 模式」这类列压成一字一行 ——
+  // 所以每多一列都必须真的放得下才显示。
+  const showUser = useMinWidth('(min-width: 1100px)')
+  const showKey = useMinWidth('(min-width: 1400px)')
+  const showXl = useMinWidth('(min-width: 1536px)')
+  // 协议列与模式列同宽，1440 下再加一列就会挤出横向滚动；1536 起再出现。
+  const showLg = useMinWidth('(min-width: 1800px)')
+  const show2xl = useMinWidth('(min-width: 2000px)')
 
   const queryText = (key: string) => searchParams.get(key) ?? ''
   const request = useMemo(() => {
@@ -561,23 +550,21 @@ export function UsageDetail({
         <Table aria-label="调用日志">
           <Table.ScrollContainer>
             <Table.Content
-              className={
-                showLg
-                  ? 'min-w-[1130px] text-[13px]'
-                  : 'min-w-[760px] text-[13px] [&_td]:px-2.5 [&_th]:px-2.5'
-              }
+              className={`text-[13px] [&_td]:px-1.5 [&_th]:px-1.5 ${
+                showXl ? 'min-w-[1000px]' : showKey ? 'min-w-[900px]' : 'min-w-[700px]'
+              }`}
             >
               <Table.Header>
                 <Table.Column isRowHeader className="min-w-[104px] whitespace-nowrap">请求时间</Table.Column>
-                <Table.Column className="whitespace-nowrap">状态</Table.Column>
-                <Table.Column className="min-w-[150px]">模型</Table.Column>
+                <Table.Column className="min-w-[64px] whitespace-nowrap">状态</Table.Column>
+                <Table.Column className="min-w-[132px] whitespace-nowrap">模型</Table.Column>
                 <Table.Column className="min-w-[112px] whitespace-nowrap">Token 用量</Table.Column>
-                <Table.Column className="whitespace-nowrap">耗时</Table.Column>
-                {admin ? <Table.Column className="min-w-[96px] whitespace-nowrap">上游</Table.Column> : null}
-                {admin ? <Table.Column className="whitespace-nowrap">用户</Table.Column> : null}
-                {showKey ? <Table.Column className="whitespace-nowrap">密钥</Table.Column> : null}
-                {showXl ? <Table.Column className="whitespace-nowrap">模式</Table.Column> : null}
-                {showLg ? <Table.Column className="whitespace-nowrap">协议</Table.Column> : null}
+                <Table.Column className="min-w-[120px] whitespace-nowrap">首字 / 总耗时（秒）</Table.Column>
+                {admin ? <Table.Column className="min-w-[110px] whitespace-nowrap">上游</Table.Column> : null}
+                {admin && showUser ? <Table.Column className="min-w-[90px] whitespace-nowrap">用户</Table.Column> : null}
+                {showKey ? <Table.Column className="min-w-[100px] whitespace-nowrap">密钥</Table.Column> : null}
+                {showXl ? <Table.Column className="min-w-[80px] whitespace-nowrap">模式</Table.Column> : null}
+                {showLg ? <Table.Column className="min-w-[80px] whitespace-nowrap">协议</Table.Column> : null}
                 {show2xl ? <Table.Column className="whitespace-nowrap">速度</Table.Column> : null}
                 {show2xl ? <Table.Column className="whitespace-nowrap">请求 IP</Table.Column> : null}
               </Table.Header>
@@ -617,9 +604,9 @@ export function UsageDetail({
                         ) : null}
                       </span>
                     </Table.Cell>
-                    <Table.Cell>
+                    <Table.Cell className="whitespace-nowrap">
                       <span title={tokenTitle(h)} className="flex flex-col">
-                        <span className="tabular-nums">
+                        <span className="whitespace-nowrap tabular-nums">
                           <span aria-hidden="true" className="text-muted">↑</span>
                           <span className="sr-only">输入</span> {fmtTokens(newInputTokens(h))}{' '}
                           <span aria-hidden="true" className="text-muted">↓</span>
@@ -628,7 +615,7 @@ export function UsageDetail({
                         <span className="text-[11px] text-muted">缓存命中 {fmtTokens(h.cached_tokens)}</span>
                       </span>
                     </Table.Cell>
-                    <Table.Cell>
+                    <Table.Cell className="whitespace-nowrap">
                       <span title={timingTitle(h)} className="flex items-center gap-1.5 tabular-nums">
                         <span className={h.ttfb_ms <= 0 ? 'text-muted' : h.ttfb_ms <= 5000 ? 'text-success' : h.ttfb_ms <= 10000 ? 'text-warning' : 'text-danger'}>
                           {h.ttfb_ms > 0 ? fmtSec(h.ttfb_ms) : '—'}
@@ -655,22 +642,25 @@ export function UsageDetail({
                         )}
                       </Table.Cell>
                     ) : null}
-                    {admin ? (
-                      <Table.Cell>
+                    {admin && showUser ? (
+                      <Table.Cell className="whitespace-nowrap">
                         <span title={h.user_id || '这条记录没有归属用户'}>
                           {h.user_name || h.user_id || '无归属'}
                         </span>
                       </Table.Cell>
                     ) : null}
                     {showKey ? (
-                      <Table.Cell>
-                        <span title={keyName(h) + (h.user_name || h.user_id ? `（归属 ${h.user_name || h.user_id}）` : '')}>
+                      <Table.Cell className="whitespace-nowrap">
+                        <span
+                          className="block max-w-[140px] truncate"
+                          title={keyName(h) + (h.user_name || h.user_id ? `（归属 ${h.user_name || h.user_id}）` : '')}
+                        >
                           {keyName(h)}
                         </span>
                       </Table.Cell>
                     ) : null}
                     {showXl ? (
-                      <Table.Cell>
+                      <Table.Cell className="whitespace-nowrap">
                         <span className="flex flex-col items-start gap-1">
                           <StatusChip tone={h.stream ? 'info' : 'dim'}>{h.stream ? '流式' : '非流式'}</StatusChip>
                           {h.effort ? (

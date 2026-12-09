@@ -3,7 +3,6 @@ package inwire
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -226,8 +225,8 @@ func validateResponsesInputItems(input json.RawMessage) error {
 	for i, item := range items {
 		if !responsesSupportedItemTypes[item.Type] {
 			return fmt.Errorf("input[%d]: 不支持的 item 类型 %q"+
-				"（内建工具由服务端执行，无法转译给上游；请改用 function 工具自行实现）",
-				i, item.Type)
+				"（内建工具由服务端执行，无法转译给上游；请改用 function 工具自行实现）: %w",
+				i, item.Type, ErrNativeOnly)
 		}
 	}
 	return nil
@@ -295,28 +294,17 @@ func validateResponsesTool(t ResponsesTool, path string) error {
 		return nil
 	default:
 		return fmt.Errorf("%s: unsupported tool type %q "+
-			"(supported types: function, custom, local_shell, namespace)",
-			path, t.Type)
+			"(supported types: function, custom, local_shell, namespace): %w",
+			path, t.Type, ErrNativeOnly)
 	}
 }
 
 // DecodeResponsesRequest 解析 /v1/responses 请求体。超限以 *http.MaxBytesError
 // 报出（调用方映射 413），与其他入口同一套纪律。
 func DecodeResponsesRequest(r *http.Request, maxBytes int64) (*ResponsesRequest, error) {
-	if maxBytes <= 0 {
-		maxBytes = defaultMaxBodyBytes
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read body: %w", err)
-	}
-	if int64(len(body)) > maxBytes {
-		return nil, &http.MaxBytesError{Limit: maxBytes}
-	}
-
 	var req ResponsesRequest
-	if err := decodeTopLevelObject(body, &req); err != nil {
-		return nil, fmt.Errorf("decode body: %w", err)
+	if err := decodeRequestBody(r, maxBytes, &req); err != nil {
+		return nil, err
 	}
 	if req.Model == "" {
 		return nil, fmt.Errorf("model is required")

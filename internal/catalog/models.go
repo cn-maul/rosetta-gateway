@@ -56,7 +56,7 @@ func List(forceShape string) http.HandlerFunc {
 					"type": "model", "id": id, "display_name": id,
 					"created_at": "1970-01-01T00:00:00Z",
 				}
-				appendModelMetadata(entry, snap, id)
+				appendModelMetadata(entry, snap, resolveModel(snap, id))
 				entries = append(entries, entry)
 			}
 			var first, last any
@@ -74,7 +74,7 @@ func List(forceShape string) http.HandlerFunc {
 			entry := map[string]any{
 				"id": id, "object": "model", "created": 0, "owned_by": "gateway",
 			}
-			appendModelMetadata(entry, snap, id)
+			appendModelMetadata(entry, snap, resolveModel(snap, id))
 			entries = append(entries, entry)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -117,14 +117,14 @@ func Get(forceShape string) http.HandlerFunc {
 				"type": "model", "id": modelID, "display_name": modelID,
 				"created_at": "1970-01-01T00:00:00Z",
 			}
-			appendModelMetadata(entry, snap, modelID)
+			appendModelMetadata(entry, snap, res.Candidate(0).UpstreamModel)
 			_ = json.NewEncoder(w).Encode(entry)
 			return
 		}
 		entry := map[string]any{
 			"id": modelID, "object": "model", "created": 0, "owned_by": "gateway",
 		}
-		appendModelMetadata(entry, snap, modelID)
+		appendModelMetadata(entry, snap, res.Candidate(0).UpstreamModel)
 		_ = json.NewEncoder(w).Encode(entry)
 	}
 }
@@ -139,8 +139,17 @@ func responseShape(r *http.Request, forceShape string) string {
 	return "openai"
 }
 
-func appendModelMetadata(entry map[string]any, snap *snapshot.Snapshot, modelID string) {
-	cw, mo := modelCapacity(snap, modelID)
+func appendModelMetadata(entry map[string]any, snap *snapshot.Snapshot, model *routing.UpstreamModel) {
+	if model == nil {
+		return
+	}
+	cw, mo := model.ContextWindow, model.MaxOutputTokens
+	if cw <= 0 {
+		cw = snap.Runtime.DefaultContextWindow
+	}
+	if mo <= 0 {
+		mo = snap.Runtime.DefaultMaxOutputTokens
+	}
 	if cw > 0 {
 		entry["context_length"] = cw
 		entry["max_input_tokens"] = cw
@@ -148,47 +157,18 @@ func appendModelMetadata(entry map[string]any, snap *snapshot.Snapshot, modelID 
 	if mo > 0 {
 		entry["max_output_tokens"] = mo
 	}
-	if m := modelThinkingCapability(snap, modelID); m != nil {
-		supports := true
-		if m.SupportsThinking != nil {
-			supports = *m.SupportsThinking
-		}
-		entry["supports_thinking"] = supports
-		if len(m.EffortLevels) > 0 {
-			out := make([]string, 0, len(m.EffortLevels))
-			for _, level := range m.EffortLevels {
-				out = append(out, string(level))
-			}
-			entry["supported_reasoning"] = out
-		}
+	entry["supports_thinking"] = model.SupportsThinking == nil || *model.SupportsThinking
+	if len(model.EffortLevels) > 0 {
+		entry["supported_reasoning"] = model.EffortLevels
 	}
 }
 
-func modelThinkingCapability(snap *snapshot.Snapshot, modelID string) *routing.UpstreamModel {
+func resolveModel(snap *snapshot.Snapshot, modelID string) *routing.UpstreamModel {
 	res, err := snap.Routes.Resolve(modelID)
-	if err != nil || len(res.Candidates) == 0 {
+	if err != nil {
 		return nil
 	}
-	return res.Candidates[0].UpstreamModel
-}
-
-func modelCapacity(snap *snapshot.Snapshot, modelID string) (contextWindow, maxOutput int) {
-	res, err := snap.Routes.Resolve(modelID)
-	if err != nil || len(res.Candidates) == 0 {
-		return 0, 0
-	}
-	m := res.Candidates[0].UpstreamModel
-	if m == nil {
-		return 0, 0
-	}
-	cw, mo := m.ContextWindow, m.MaxOutputTokens
-	if cw <= 0 {
-		cw = snap.Runtime.DefaultContextWindow
-	}
-	if mo <= 0 {
-		mo = snap.Runtime.DefaultMaxOutputTokens
-	}
-	return cw, mo
+	return res.Candidate(0).UpstreamModel
 }
 
 func hasBearer(r *http.Request) bool {
