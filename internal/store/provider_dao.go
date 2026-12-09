@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -18,9 +20,17 @@ type Provider struct {
 	// DefaultCredentialID 是该上游默认使用的共享凭据。
 	// 空串 = 自动选择最早添加的启用凭据。
 	DefaultCredentialID string
-	Enabled             bool
-	TimeoutMs           int
-	MaxRetries          int
+	// ConnectionHealth 是每条连接协议**最近一次**实测的结论（协议 → 结论）。
+	//
+	// 只由「测试连接」写入，是持久化的历史记录，不是运行时健康度：
+	//   - Ready 回答「凭据池能不能建起来」；
+	//   - ConnectionHealth 回答「这条协议上次测通没有」。
+	// 没测过的协议不会出现在这里 —— 界面必须把「未知」和「失败」分开画，
+	// 否则新加的上游会满屏红点。
+	ConnectionHealth map[string]ConnectionHealth
+	Enabled          bool
+	TimeoutMs        int
+	MaxRetries       int
 	// NetworkID 是该 provider 走的出站网络（指向 networks.id）。
 	// 空串 = 直连（等价于 store.NetworkDirectID）。
 	//
@@ -69,7 +79,7 @@ const proxyExpr = `COALESCE(n.proxy_url, '')`
 // 列顺序必须与 scanProvider 的 Scan 顺序**逐字对应**：派生出来的代理地址
 // 在 providerColumns 之后、两个派生计数之前被扫 —— 那正是 providerSelect
 // 里 proxy_expr 写在那里的原因，不是随手排的。
-const providerColumns = `providers.id, providers.slug, providers.name, providers.protocol, providers.endpoint, providers.enabled, providers.timeout_ms, providers.max_retries, providers.network_id, providers.created_at, providers.updated_at, providers.connections, providers.default_credential_id`
+const providerColumns = `providers.id, providers.slug, providers.name, providers.protocol, providers.endpoint, providers.enabled, providers.timeout_ms, providers.max_retries, providers.network_id, providers.created_at, providers.updated_at, providers.connections, providers.default_credential_id, providers.connection_health`
 
 // providerCounts 是两个派生计数（见 Provider.ModelCount 的注释）。
 const providerCounts = `
@@ -84,11 +94,12 @@ func scanProvider(sc scanner) (Provider, error) {
 	var networkID sql.NullString
 	var proxyURL string
 	var connections string
+	var connectionHealth string
 	// 派生计数来自 COALESCE 出来的非空值，扫进 int 即可。
 	var defaultCredentialID sql.NullString
 	err := sc.Scan(&p.ID, &p.Slug, &p.Name, &p.Protocol, &p.Endpoint, &enabled,
 		&p.TimeoutMs, &p.MaxRetries, &networkID, &p.CreatedAt, &p.UpdatedAt, &connections,
-		&defaultCredentialID,
+		&defaultCredentialID, &connectionHealth,
 		&proxyURL,
 		&p.ModelCount, &p.CredCount)
 	if err != nil {
@@ -100,6 +111,14 @@ func scanProvider(sc scanner) (Provider, error) {
 	p.DefaultCredentialID = defaultCredentialID.String
 	if err := json.Unmarshal([]byte(connections), &p.Connections); err != nil {
 		return p, err
+	}
+	// 空串/NULL 表示这个库还没有过任何连接实测：给空 map 而不是 nil，
+	// 前端拿到的永远是对象，不必区分「没测过」与「字段缺失」。
+	p.ConnectionHealth = make(map[string]ConnectionHealth)
+	if strings.TrimSpace(connectionHealth) != "" {
+		if err := json.Unmarshal([]byte(connectionHealth), &p.ConnectionHealth); err != nil {
+			return p, fmt.Errorf("decode connection_health: %w", err)
+		}
 	}
 	normalizeProviderConnections(&p)
 	return p, nil

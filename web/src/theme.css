@@ -327,6 +327,13 @@ body {
   --tone-strong: var(--highlight-strong);
   --tone-soft: var(--highlight-soft);
 }
+/* 连接协议「已测通」：小圆点与文字转绿。
+   没测过的协议保持它自身的色相 —— 未知不等于失败，不能画成红/灰了事。 */
+.tone-ok {
+  --tone: var(--success);
+  --tone-strong: var(--success);
+  --tone-soft: color-mix(in oklab, var(--success) 14%, transparent);
+}
 .tone-soft {
   background: var(--tone-soft);
   color: var(--tone-strong);

@@ -1055,9 +1055,26 @@ func resolveCredential(ctx context.Context, st *store.Store, providerID string, 
 // 解析出一把可解密的明文 Key。显式 Key 不存在/停用/解密失败时直接报错，
 // 不静默改用其它账号的 Key；默认 Key 损坏则回落到下一把可用 Key。
 func resolveAPIKeyForProvider(ctx context.Context, st *store.Store, provider *store.Provider, credentialID string, masterKey []byte) (string, error) {
+	_, key, err := resolveCredentialForProvider(ctx, st, provider, credentialID, masterKey)
+	return key, err
+}
+
+// resolveCredentialForProvider 选凭据的规则与 resolveAPIKeyForProvider 完全
+// 相同，但把**选中的那一条凭据**一起带出来。
+//
+// # 为什么探测需要知道「用的是哪把 Key」
+//
+// 探测与真实流量选凭据的规则**不同**，这是「测试绿、真用 403」的一个真实成因：
+//   - 探测：模型指定 Key → 提供商默认 Key → 最早添加的启用 Key（确定性）；
+//   - 数据面：在**健康**凭据里按权重 + 会话亲和挑（见 SelectModelClient）。
+//
+// 同一个上游挂多把 Key 而它们权限不同时（最典型：某把 Key 所在地区不提供
+// 该模型、或免费模型额度按 Key 计），探测可能恰好打在那把能用的 Key 上，
+// 真实请求却轮到了不能用的那把。把凭据回显出来，这种分歧才有迹可循。
+func resolveCredentialForProvider(ctx context.Context, st *store.Store, provider *store.Provider, credentialID string, masterKey []byte) (store.Credential, string, error) {
 	creds, err := st.ListCredentials(ctx, provider.ID)
 	if err != nil {
-		return "", err
+		return store.Credential{}, "", err
 	}
 
 	decrypt := func(c store.Credential) (string, error) {
@@ -1078,9 +1095,10 @@ func resolveAPIKeyForProvider(ctx context.Context, st *store.Store, provider *st
 			if c.ID != credentialID {
 				continue
 			}
-			return decrypt(c)
+			key, err := decrypt(c)
+			return c, key, err
 		}
-		return "", fmt.Errorf("所选 API Key 不存在或不属于该上游")
+		return store.Credential{}, "", fmt.Errorf("所选 API Key 不存在或不属于该上游")
 	}
 	if provider.DefaultCredentialID != "" {
 		for _, c := range creds {
@@ -1088,7 +1106,7 @@ func resolveAPIKeyForProvider(ctx context.Context, st *store.Store, provider *st
 				continue
 			}
 			if key, err := decrypt(c); err == nil {
-				return key, nil
+				return c, key, nil
 			}
 			break
 		}
@@ -1102,10 +1120,10 @@ func resolveAPIKeyForProvider(ctx context.Context, st *store.Store, provider *st
 			continue
 		}
 		if key != "" {
-			return key, nil
+			return c, key, nil
 		}
 	}
-	return "", fmt.Errorf("该上游没有可用凭据，请先添加 API Key")
+	return store.Credential{}, "", fmt.Errorf("该上游没有可用凭据，请先添加 API Key")
 }
 
 // probeMaxTokens 是单模型可用性探测的 max_tokens。
@@ -1125,6 +1143,49 @@ const probeMaxTokens = 1
 // （Messages must not be empty），而空 content 又被部分上游当成非法输入。
 // "hi" 是最短的、所有协议都接受的输入，输入 token 数约 1~2 个。
 const probeInput = "hi"
+
+// ModelProbeMode 决定探测请求的形态。
+type ModelProbeMode string
+
+const (
+	// ModelProbeQuick 是最小请求：单条 "hi" + max_tokens=1。
+	//
+	// 它回答的是「这个名字现在能不能推理」，成本几乎为零 —— 但它**不能**
+	// 代表真实对话：请求里没有 system、响应只要求一个 token，而上游对
+	// 「能不能用」的判定（地区限制、免费模型限流、必须有 system 的模型）
+	// 可能恰好不在这条路径上体现。
+	ModelProbeQuick ModelProbeMode = "probe"
+
+	// ModelProbeChat 走真实对话形态：system + user、max_tokens 足够产出一段
+	// 正文，并且要求响应里**真的有非空回答**（200 + 空正文也算失败）。
+	//
+	// 这是默认模式：「测试通过但真用 403 / 没内容」正是它要消灭的那类假绿。
+	ModelProbeChat ModelProbeMode = "chat"
+)
+
+// ParseModelProbeMode 解析 mode 参数，空串按 chat 处理。
+func ParseModelProbeMode(raw string) (ModelProbeMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "chat", "conversation":
+		return ModelProbeChat, nil
+	case "probe", "quick":
+		return ModelProbeQuick, nil
+	default:
+		return "", fmt.Errorf("mode 只能是 chat 或 probe，收到 %q", raw)
+	}
+}
+
+// chatProbeMaxTokens 是对话探测的 max_tokens。
+//
+// 32 而不是 1：对话探测买的不是那点 token，而是**真实形态** —— 带 system
+// 提示、要求一段非空正文。上游的地区限制、免费模型限流、对 system 的强制
+// 要求都只会在这种请求上显形。仍然很小，单模型成本可忽略。
+const chatProbeMaxTokens = 32
+
+const (
+	chatProbeSystem = "You are a connectivity probe for an API gateway. Follow the instruction exactly."
+	chatProbeInput  = "Reply with exactly: PONG"
+)
 
 // ModelProbeResult 是一次单模型可用性探测的结果。
 //
@@ -1146,6 +1207,26 @@ type ModelProbeResult struct {
 	Err error
 	// InBand 为真表示上游以 2xx 返回了错误体（InBand=true 的 APIError）。
 	InBand bool
+	// HTTPStatus 是上游返回的 HTTP 状态码（0 = 没拿到响应，例如建连失败）。
+	//
+	// 与 Err 并存而不是替代它：错误原文回答「上游说了什么」，状态码回答
+	// 「是哪一类问题」。地区限制这类 403 的原文千变万化，只有状态码稳定。
+	HTTPStatus int
+	// Protocol 是这次探测实际走的线上协议（chat / response / anthropic）。
+	Protocol string
+	// CredentialID / CredentialLabel 是这次探测实际用的那一条凭据。
+	//
+	// 探测与数据面选凭据的规则不同（见 resolveCredentialForProvider），
+	// 多把 Key 权限不一致时，把它们回显出来才能解释「测试绿、真用红」。
+	CredentialID    string
+	CredentialLabel string
+	// Mode 是这次探测用的形态（chat / probe）。
+	Mode ModelProbeMode
+	// Reply 是模型真的回答了什么都（已截断）。
+	//
+	// 「能不能对话」的最终证据不是状态码而是这段文字：空回答、报错文案、
+	// 拒绝话术都能被一眼看出来。
+	Reply string
 }
 
 // TestUpstreamModel 对**单个上游模型**做一次最小真实推理，验证它现在可用。
@@ -1169,7 +1250,10 @@ type ModelProbeResult struct {
 //
 // 注意：这里的开销走的是 **provider 自带凭据**（resolveCredential 取的那把），
 // 与请求它的管理员账号余额无关，因此不经 usage_recorder、不扣任何网关用户的钱。
-func TestUpstreamModel(ctx context.Context, st *store.Store, m *store.UpstreamModel, masterKey []byte, cfg *config.Config) ModelProbeResult {
+//
+// mode 决定请求形态：ModelProbeChat（默认）走真实对话并要求非空回答，
+// ModelProbeQuick 只验证「能推理」。
+func TestUpstreamModel(ctx context.Context, st *store.Store, m *store.UpstreamModel, masterKey []byte, cfg *config.Config, mode ModelProbeMode) ModelProbeResult {
 	provider, err := st.GetProvider(ctx, m.ProviderID)
 	if err != nil {
 		return ModelProbeResult{Err: err}
@@ -1181,11 +1265,76 @@ func TestUpstreamModel(ctx context.Context, st *store.Store, m *store.UpstreamMo
 	if !ok {
 		return ModelProbeResult{Err: store.ErrProviderConnectionMissing}
 	}
-	key, err := resolveAPIKeyForProvider(ctx, st, provider, m.CredentialID, masterKey)
+	credential, key, err := resolveCredentialForProvider(ctx, st, provider, m.CredentialID, masterKey)
 	if err != nil {
 		return ModelProbeResult{Err: err}
 	}
-	return probeModelConnection(ctx, cfg, provider, key, nil, m, connection).ModelProbeResult
+	return probeModelConnection(ctx, cfg, provider, credential, key, nil, m, connection, mode).ModelProbeResult
+}
+
+// ProviderModelProbe 是「批量测试某上游全部模型」里的一行。
+type ProviderModelProbe struct {
+	ModelID   string
+	ModelName string
+	ModelProbeResult
+}
+
+// TestProviderModels 对某个上游下的**全部模型**各做一次探测。
+//
+// 并发上限 3：一次批量测试可能同时打到同一个上游，无上限会把它当成压测
+// （免费模型/低额度账号会直接 429，把「模型不可用」误报出来）。3 是
+// 「等待可接受」与「不打爆上游」的折中。
+//
+// 每个模型独立的超时：一个卡住的目标不该让整批等到外层预算耗尽 ——
+// 那会让「全部测试」这种交互变成一次长阻塞。
+func TestProviderModels(ctx context.Context, st *store.Store, providerID string, masterKey []byte, cfg *config.Config, mode ModelProbeMode) ([]ProviderModelProbe, error) {
+	provider, err := st.GetProvider(ctx, providerID)
+	if err != nil {
+		return nil, err
+	}
+	if provider == nil {
+		return nil, errors.New("provider not found")
+	}
+	models, err := st.ListUpstreamModels(ctx, providerID)
+	if err != nil {
+		return nil, err
+	}
+	if len(models) == 0 {
+		return []ProviderModelProbe{}, nil
+	}
+
+	timeout := cfg.UpstreamTimeout()
+	if provider.TimeoutMs > 0 {
+		timeout = time.Duration(provider.TimeoutMs) * time.Millisecond
+	}
+	// 与单模型测试同一口径：一次对话探测不该超过 60s，否则是上游卡住了。
+	if timeout <= 0 || timeout > 60*time.Second {
+		timeout = 60 * time.Second
+	}
+
+	const maxParallel = 3
+	sem := make(chan struct{}, maxParallel)
+	results := make([]ProviderModelProbe, len(models))
+	var workers sync.WaitGroup
+	for index := range models {
+		workers.Add(1)
+		go func(index int) {
+			defer workers.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			modelCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			model := models[index]
+			results[index] = ProviderModelProbe{
+				ModelID:          model.ModelID,
+				ModelName:        model.DisplayName,
+				ModelProbeResult: TestUpstreamModel(modelCtx, st, &model, masterKey, cfg, mode),
+			}
+		}(index)
+	}
+	workers.Wait()
+	return results, nil
 }
 
 func ProbeModelProtocols(ctx context.Context, st *store.Store, model *store.UpstreamModel, masterKey []byte, cfg *config.Config) ([]ModelProtocolProbe, error) {
@@ -1214,12 +1363,14 @@ func ProbeModelProtocols(ctx context.Context, st *store.Store, model *store.Upst
 	default:
 		connections = append(connections, provider.Connections...)
 	}
-	key, keyErr := resolveAPIKeyForProvider(ctx, st, provider, model.CredentialID, masterKey)
+	credential, key, keyErr := resolveCredentialForProvider(ctx, st, provider, model.CredentialID, masterKey)
 	results := make([]ModelProtocolProbe, len(connections))
 	var workers sync.WaitGroup
 	for index, connection := range connections {
 		workers.Go(func() {
-			results[index] = probeModelConnection(ctx, cfg, provider, key, keyErr, model, connection)
+			// 协议探测用 quick 模式：它要回答的是「哪条协议能通」，
+			// 每协议跑一次真实对话会成倍放大成本，且不能改变协议判定。
+			results[index] = probeModelConnection(ctx, cfg, provider, credential, key, keyErr, model, connection, ModelProbeQuick)
 		})
 	}
 	workers.Wait()
@@ -1227,22 +1378,74 @@ func ProbeModelProtocols(ctx context.Context, st *store.Store, model *store.Upst
 }
 
 type ModelProtocolProbe struct {
-	Protocol string
 	ModelProbeResult
 }
 
-func probeModelConnection(ctx context.Context, cfg *config.Config, provider *store.Provider, key string, keyErr error, model *store.UpstreamModel, connection store.ProviderConnection) ModelProtocolProbe {
-	result := ModelProtocolProbe{Protocol: connection.Protocol}
+func probeModelConnection(ctx context.Context, cfg *config.Config, provider *store.Provider, credential store.Credential, key string, keyErr error, model *store.UpstreamModel, connection store.ProviderConnection, mode ModelProbeMode) ModelProtocolProbe {
+	result := ModelProtocolProbe{ModelProbeResult: ModelProbeResult{
+		Protocol:        connection.Protocol,
+		CredentialID:    credential.ID,
+		CredentialLabel: credential.Label,
+		Mode:            mode,
+	}}
 	if keyErr != nil {
 		result.Err = keyErr
 		return result
 	}
-	result.ModelProbeResult = testModelConnection(ctx, cfg, provider, key, model, connection)
+	result.ModelProbeResult = testModelConnection(ctx, cfg, provider, credential, key, model, connection, mode)
 	return result
 }
 
-func testModelConnection(ctx context.Context, cfg *config.Config, provider *store.Provider, apiKey string, model *store.UpstreamModel, connection store.ProviderConnection) ModelProbeResult {
+// newModelProbeRequest 按模式构造探测请求。
+func newModelProbeRequest(model *store.UpstreamModel, mode ModelProbeMode, wire rosetta.Protocol) *rosetta.ChatRequest {
+	// 显式不请求思考：推理模型的思考预算会绕过 max_tokens 下限
+	// （Anthropic 侧 budget >= max_tokens 时会把 max_tokens 顶到
+	// budget+4096），一次「最小」探测会因此变成几千 token。探测要的是
+	// 「能不能对话」，不是「思考得对不对」。
+	if mode == ModelProbeChat {
+		zero := 0.0
+		return &rosetta.ChatRequest{
+			Model:           model.ModelID,
+			Messages:        []rosetta.Message{rosetta.System(chatProbeSystem), rosetta.User(chatProbeInput)},
+			MaxOutputTokens: chatProbeMaxTokens,
+			Temperature:     &zero,
+			Thinking:        nil,
+		}
+	}
+	maxTokens := probeMaxTokens
+	if wire == rosetta.ProtoOpenAIResponses {
+		// Responses 的 max_output_tokens 语义比 chat 的 max_tokens 更"硬"：
+		// 16 足够产出一个 token，又不会触发某些上游的最小值校验。
+		maxTokens = 16
+	}
+	return &rosetta.ChatRequest{
+		Model:           model.ModelID,
+		Messages:        []rosetta.Message{rosetta.User(probeInput)},
+		MaxOutputTokens: maxTokens,
+		Thinking:        nil,
+	}
+}
+
+// truncateProbeReply 截断回显的回答，避免一段长回答把管理接口撑大。
+// 按 rune 截断而不是字节：中文/emoji 被切一半会变成非法 UTF-8。
+func truncateProbeReply(s string) string {
+	s = strings.TrimSpace(s)
+	const maxRunes = 160
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+func testModelConnection(ctx context.Context, cfg *config.Config, provider *store.Provider, credential store.Credential, apiKey string, model *store.UpstreamModel, connection store.ProviderConnection, mode ModelProbeMode) ModelProbeResult {
 	start := time.Now()
+	result := ModelProbeResult{
+		Protocol:        connection.Protocol,
+		CredentialID:    credential.ID,
+		CredentialLabel: credential.Label,
+		Mode:            mode,
+	}
 	timeout := cfg.UpstreamTimeout()
 	if provider.TimeoutMs > 0 {
 		timeout = time.Duration(provider.TimeoutMs) * time.Millisecond
@@ -1250,7 +1453,8 @@ func testModelConnection(ctx context.Context, cfg *config.Config, provider *stor
 	entry := &ProviderEntry{Slug: provider.Slug, Endpoint: connection.Endpoint, Protocol: connection.Protocol, Timeout: timeout, ProxyURL: provider.ProxyURL}
 	client, err := buildClient(ctx, entry, apiKey, cfg)
 	if err != nil {
-		return ModelProbeResult{Err: err}
+		result.Err = err
+		return result
 	}
 
 	// OpenCode Go rejects chat requests without a conversation session. Model
@@ -1261,42 +1465,36 @@ func testModelConnection(ctx context.Context, cfg *config.Config, provider *stor
 		probeSession = fmt.Sprintf("%d", start.UnixNano())
 	}
 	ctx = WithOpenCodeSession(ctx, "probe-"+probeSession)
-	maxTokens := probeMaxTokens
-	if client.Protocol() == rosetta.ProtoOpenAIResponses {
-		maxTokens = 16
-	}
 
-	req := &rosetta.ChatRequest{
-		Model:           model.ModelID,
-		Messages:        []rosetta.Message{rosetta.User(probeInput)},
-		MaxOutputTokens: maxTokens,
-		// 显式不请求思考：推理模型的思考预算会绕过 max_tokens 下限
-		// （Anthropic 侧 budget >= max_tokens 时会把 max_tokens 顶到
-		// budget+4096），一次「最小」探测会因此变成几千 token。探测要的是
-		// 「能不能推理」，不是「思考得对不对」。
-		Thinking: nil,
-	}
-
-	resp, err := client.Chat(ctx, req)
-	latency := time.Since(start).Milliseconds()
+	resp, err := client.Chat(ctx, newModelProbeRequest(model, mode, client.Protocol()))
+	result.LatencyMs = time.Since(start).Milliseconds()
 	if err != nil {
 		// 把上游错误原样带出：那是管理员唯一能据以行动的信息（401 换 key、
 		// 404 改模型名、403 开权限）。rosetta 的 APIError.Error() 已对凭据
 		// 做掩码（httpx.MaskSecrets），不会把 key 回显出来。
 		var apiErr *rosetta.APIError
-		return ModelProbeResult{
-			LatencyMs: latency,
-			Err:       err,
-			InBand:    errors.As(err, &apiErr) && apiErr.InBand,
+		if errors.As(err, &apiErr) {
+			result.InBand = apiErr.InBand
+			result.HTTPStatus = apiErr.StatusCode
 		}
+		result.Err = err
+		return result
 	}
 
-	return ModelProbeResult{
-		OK:           true,
-		LatencyMs:    latency,
-		InputTokens:  resp.Usage.InputTokens,
-		OutputTokens: resp.Usage.OutputTokens,
+	result.OK = true
+	result.HTTPStatus = http.StatusOK
+	result.InputTokens = resp.Usage.InputTokens
+	result.OutputTokens = resp.Usage.OutputTokens
+	result.Reply = truncateProbeReply(resp.Text())
+
+	// 对话模式的额外判据：HTTP 成功不等于「能对话」。
+	// 有些中转站对不可用模型返回 200 + 空正文（或 200 + 一句"model unavailable"
+	// 却放在非正文位置），只看状态码就会变成假绿 —— 而这正是这个模式存在的理由。
+	if mode == ModelProbeChat && strings.TrimSpace(resp.Text()) == "" && len(resp.ToolCalls()) == 0 {
+		result.OK = false
+		result.Err = errors.New("上游返回成功，但响应里既没有正文也没有工具调用")
 	}
+	return result
 }
 
 // ModelCandidate 是模型发现返回的原始条目；容量字段为 0 表示上游未暴露。

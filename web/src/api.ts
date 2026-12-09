@@ -464,6 +464,9 @@ import type {
   ModelImportItem,
   ModelTestResult,
   ModelProtocolTestResult,
+  ModelProbeMode,
+  ProviderModelTestResponse,
+  ProviderConnectionsProbeResponse,
   Route,
   RouteCatalog,
   RouteTarget,
@@ -552,8 +555,24 @@ export const api = {
    * 慢模型可能吃满 upstream_timeout_ms，不能沿用管理 API 的默认 30s
    * （否则后端还在等、浏览器先掐断，报出来的是假超时）。
    */
-  testModel: (id: string, timeoutMs?: number) =>
-    post<ModelTestResult>(`/models/${id}/test`, undefined, timeoutMs),
+  /**
+   * 模型对话测试。
+   *
+   * 默认 `chat`：真的发一次「system + user」的对话，并校验响应里**有非空回答**
+   * （HTTP 200 + 空正文也算失败）。这才能测出「测试绿、真用 403 / 没内容」。
+   * `probe` 只发 max_tokens=1 的最小推理，省额度，但不代表能对话。
+   *
+   * 超时 90s：后端单模型预算 60s，留余量给排队与建连。
+   */
+  testModel: (id: string, mode: ModelProbeMode = 'chat', timeoutMs = 90_000) =>
+    post<ModelTestResult>(`/models/${id}/test?mode=${mode}`, undefined, timeoutMs),
+  /** 批量对话测试：一次跑完该上游下全部模型（后端并发 3、单模型 60s、整批 5min）。 */
+  testProviderModels: (providerId: string, mode: ModelProbeMode = 'chat') =>
+    post<ProviderModelTestResponse>(
+      `/providers/${providerId}/models/test?mode=${mode}`,
+      undefined,
+      320_000,
+    ),
   testModelProtocols: (id: string) =>
     post<ModelProtocolTestResult[]>(`/models/${id}/protocols/test`, undefined, 25_000),
   modelCapabilities: (id: string, b: ModelCapabilityPayload) =>
@@ -746,8 +765,27 @@ export const api = {
   // 协议探测：拿 endpoint + key 去问「这台上游支持哪几种协议」。
   // 探测结论不是错误 —— 三条结果都在 200 的 results 里，只有参数非法才 400。
   // 超时给 25s：后端并发跑三条（单条 10s、总 15s），留一点余量。
-  probeProtocols: (b: { endpoint: string; api_key?: string; credential_id?: string; network_id: string }) =>
+  probeProtocols: (b: {
+    endpoint: string
+    api_key?: string
+    credential_id?: string
+    network_id: string
+    /** 带上已保存上游的 id 时，结论会落库用于列表页标绿。 */
+    provider_id?: string
+  }) =>
     post<ProtocolProbeResult>('/providers/probe-protocols', b, 25_000),
+  /**
+   * 测试该上游已配置的连接协议，并把结论落库。
+   *
+   * 结果会写进 providers.connection_health，上游列表据此把测通的协议标绿。
+   * 走空 body 的路径探测，不产生推理计费。
+   */
+  testProviderConnections: (providerId: string) =>
+    post<ProviderConnectionsProbeResponse>(
+      `/providers/${providerId}/connections/test`,
+      undefined,
+      60_000,
+    ),
   // 设置里含运行时全局默认（超时 + 故障转移策略），这些值由快照驱动转发路径，
   // 所以写后由服务端 AutoReload 重建才能即时生效（模型容量默认也一并保存）。
   saveSettings: (b: Settings) => mutate(() => put<Settings>('/settings', b)),

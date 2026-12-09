@@ -31,8 +31,13 @@ import {
 } from '../../thinkingDialect'
 import { connectionLabel } from './ProviderConnections'
 import type { Credential, DiscoveredModel, Provider, UpstreamModel } from '../../types'
+import type { ModelProtocolTestResult } from '../../types'
 
 const is401 = (e: unknown): boolean => (e as { status?: number }).status === 401
+
+/** 协议 key → 展示名。与列表页保持同一套称呼。 */
+const protocolLabels: Record<string, string> = { chat: 'Chat', response: 'Responses', anthropic: 'Messages' }
+const protocolLabelOf = (protocol: string) => protocolLabels[protocol] ?? protocol
 
 /** 上游自报的挡位是逗号分隔原文，逐枚上色前先拆开去空。 */
 function splitLevels(csv: string): string[] {
@@ -99,6 +104,11 @@ export function ModelEditModal({
   const [credentialId, setCredentialId] = useState('')
   const [nativeProtocol, setNativeProtocol] = useState(false)
   const [compact, setCompact] = useState(false)
+  // 协议测试：对**已保存**的连接列表逐个试 Chat / Responses / Messages。
+  // 搬进编辑弹窗是为了让「这条连接到底支持哪种协议」与「我就改这一条」在同一处；
+  // 它读的是库里的配置，因此表单里改了模型名/连接但没保存时，测的仍是旧值。
+  const [testingProtocols, setTestingProtocols] = useState(false)
+  const [protocolResults, setProtocolResults] = useState<ModelProtocolTestResult[]>([])
   const hasLegacyConnection = !!(original.protocol || original.endpoint)
   const defaultConnection = provider.connections[0]
   const defaultProtocol = defaultConnection?.protocol ?? provider.protocol
@@ -273,6 +283,26 @@ export function ModelEditModal({
     }
   }
 
+  const runProtocolTest = async () => {
+    if (testingProtocols || saving) return
+    setTestingProtocols(true)
+    setProtocolResults([])
+    try {
+      const results = await api.testModelProtocols(original.id)
+      setProtocolResults(results)
+      const ok = results.filter((r) => r.status === 'ok').length
+      if (ok === 0) {
+        toast.danger('三种协议都没测通，详情见下方结果')
+      } else {
+        toast.success(`${ok} / ${results.length} 种协议可用`)
+      }
+    } catch (e) {
+      if (!is401(e)) toast.danger('协议测试失败：' + (e as Error).message)
+    } finally {
+      setTestingProtocols(false)
+    }
+  }
+
   return (
     <AppModal
       open={open}
@@ -392,6 +422,46 @@ export function ModelEditModal({
           >
             {loadingCapabilities ? '获取中…' : '从上游获取'}
           </Button>
+        </div>
+        {/* 协议测试：原来在模型列表的每一行里。搬到编辑弹窗，是因为它回答的
+            是「这条连接支持哪种协议」，而连接恰恰是在这个表单里选的；
+            放在列表行上既挤，又容易让人以为测的是表单里尚未保存的选择。 */}
+        <div className="border-separator rounded-md border px-3 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-sm font-semibold">协议测试</div>
+              <div className="text-muted text-[11px]">
+                逐个试 Chat / Responses / Messages，找出上游真正支持哪种协议。
+                使用<b>已保存</b>的连接与 Key（表单里未保存的改动不参与）。
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              isDisabled={saving || testingProtocols}
+              aria-label={`测试 ${original.model_id} 的协议连接，会产生少量上游用量`}
+              onPress={() => void runProtocolTest()}
+            >
+              {testingProtocols ? '测试中…' : '测试协议'}
+            </Button>
+          </div>
+          {protocolResults.length > 0 ? (
+            <ul className="mt-2 flex flex-col gap-1">
+              {protocolResults.map((result) => (
+                <li key={result.protocol} className="flex items-start gap-2">
+                  <StatusChip tone={result.status === 'ok' ? 'ok' : 'err'}>
+                    {protocolLabelOf(result.protocol)}
+                  </StatusChip>
+                  <span className="text-muted min-w-0 text-[11px] break-all">
+                    {result.status === 'ok'
+                      ? `${result.latency_ms} ms`
+                      : result.hint || result.message}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </div>
         <div className="grid grid-cols-2 gap-4">
           <TokenField label="上下文窗口" value={contextWindow} onChange={setContextWindow} />

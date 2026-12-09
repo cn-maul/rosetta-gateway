@@ -18,7 +18,7 @@ import type {
   Provider,
   Credential,
   UpstreamModel,
-  ModelProtocolTestResult,
+  ModelTestResult,
 } from '../types'
 
 const is401 = (e: unknown): boolean => (e as { status?: number }).status === 401
@@ -71,8 +71,13 @@ export function ProviderDetail() {
   const [togglingProvider, setTogglingProvider] = useState(false)
   const [credToggling, setCredToggling] = useState<Set<string>>(new Set())
   const [testing, setTesting] = useState<Set<string>>(new Set())
+  const [testingAll, setTestingAll] = useState(false)
+  const [batchSummary, setBatchSummary] = useState('')
+  const [testingConnections, setTestingConnections] = useState(false)
 
-  const [protocolResults, setProtocolResults] = useState<Record<string, ModelProtocolTestResult[]>>({})
+  // 每个模型最近一次「对话测试」的结果（按 model id）。
+  // 协议探测的结果不再放这里 —— 它已移进「编辑模型」弹窗。
+  const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>({})
 
   // 网络清单不参与成败判定：只用于概览「代理」行与编辑表单下拉的展示辅助，
   // 读不到时那两处退化即可，不该让整页变成错误态。
@@ -161,7 +166,8 @@ export function ProviderDetail() {
     setNotFound(false)
     setCreds([])
     setModels([])
-    setProtocolResults({})
+    setTestResults({})
+    setBatchSummary('')
     setCredsErr('')
     setModelsErr('')
     subsLoadedRef.current = { credentials: false, models: false }
@@ -340,12 +346,16 @@ export function ProviderDetail() {
   const testModel = async (m: UpstreamModel) => {
     if (testing.has(m.id)) return
     const providerId = idRef.current
-    setProtocolResults((previous) => ({ ...previous, [m.id]: [] }))
     setTesting((prev) => new Set(prev).add(m.id))
+    setTestResults((prev) => {
+      const next = { ...prev }
+      delete next[m.id]
+      return next
+    })
     try {
-      const results = await api.testModelProtocols(m.id)
+      const result = await api.testModel(m.id, 'chat')
       if (idRef.current !== providerId) return
-      setProtocolResults((previous) => ({ ...previous, [m.id]: results }))
+      setTestResults((previous) => ({ ...previous, [m.id]: result }))
     } catch (e) {
       if (is401(e) || idRef.current !== providerId) return
       toast.danger(`${m.model_id} · 测试失败：${(e as Error).message}`)
@@ -355,6 +365,77 @@ export function ProviderDetail() {
         next.delete(m.id)
         return next
       })
+    }
+  }
+
+  /**
+   * 一键测试该上游下全部模型。
+   *
+   * 与逐个点相比，批量唯一的额外价值是「一次看完整张表」：模型列表里有、
+   * 实际却不能用（地区限制、免费额度、下架未及时删）的条目，逐个人工点
+   * 极易漏掉。结果逐条落到每一行，汇总只给一句「x 可对话 / y 失败」。
+   */
+  const testAllModels = async () => {
+    if (testingAll) return
+    const providerId = idRef.current
+    setTestingAll(true)
+    setBatchSummary('')
+    setTestResults({})
+    try {
+      const response = await api.testProviderModels(providerId, 'chat')
+      if (idRef.current !== providerId) return
+      const byID: Record<string, ModelTestResult> = {}
+      for (const item of response.results) {
+        // 批量结果按上游模型名回显；用库里的 id 对齐到具体行。
+        const model = models.find((m) => m.model_id === item.model_id)
+        if (model) byID[model.id] = item
+      }
+      setTestResults(byID)
+      setBatchSummary(
+        response.failed > 0
+          ? `测试完成：${response.ok} 个可对话，${response.failed} 个失败（共 ${response.total} 个）`
+          : `测试完成：${response.ok} 个模型全部可对话`,
+      )
+      if (response.failed > 0) {
+        toast.danger(`${response.failed} 个模型测试失败，详情见对应行`)
+      }
+    } catch (e) {
+      if (is401(e) || idRef.current !== providerId) return
+      toast.danger('批量测试失败：' + (e as Error).message)
+    } finally {
+      if (idRef.current === providerId) setTestingAll(false)
+    }
+  }
+
+  /**
+   * 测试该上游已配置的连接协议：每条协议打一次空 body 的路径探测，
+   * 结论由后端落库，上游列表据此把测通的协议标绿。
+   */
+  const testConnections = async () => {
+    if (testingConnections) return
+    const providerId = idRef.current
+    setTestingConnections(true)
+    try {
+      const response = await api.testProviderConnections(providerId)
+      if (idRef.current !== providerId) return
+      const okCount = response.results.filter((item) => item.ok).length
+      const failed = response.results.length - okCount
+      if (response.credential_error) {
+        toast.danger('凭据不可用：' + response.credential_error)
+      }
+      if (failed === 0) {
+        toast.success(`${okCount} 条连接协议全部可用`)
+      } else {
+        toast.danger(`${failed} 条连接协议不可用，详情见列表里的协议标签`)
+      }
+      // 结论已落库，重新拉一次 provider 让绿点立即反映。
+      await loadProviderOnly()
+    } catch (e) {
+      if (!is401(e) && idRef.current === providerId) {
+        toast.danger('测试连接失败：' + (e as Error).message)
+      }
+    } finally {
+      if (idRef.current === providerId) setTestingConnections(false)
     }
   }
 
@@ -396,6 +477,15 @@ export function ProviderDetail() {
         }
         actions={
           <>
+            {/* 测「已配置的这几条协议通不通」并把结论落库：
+                上游列表据此把测通的协议标绿。空 body 路径探测，不产生推理计费。 */}
+            <Button
+              variant="outline"
+              isDisabled={loading || testingConnections}
+              onPress={() => void testConnections()}
+            >
+              {testingConnections ? '测试中…' : '测试连接协议'}
+            </Button>
             <Button
               variant="outline"
               isDisabled={loading}
@@ -513,11 +603,14 @@ export function ProviderDetail() {
               models={models}
               defaultProtocol={provider.connections[0]?.protocol ?? provider.protocol}
               testing={testing}
-              protocolResults={protocolResults}
+              testResults={testResults}
+              testingAll={testingAll}
+              batchSummary={batchSummary}
               error={modelsErr}
               onRetry={() => void loadModels(true)}
               onAdd={() => setModelModal({ open: true, editing: null, discover: true })}
               onTest={(m) => void testModel(m)}
+              onTestAll={() => void testAllModels()}
               onEdit={(m) => setModelModal({ open: true, editing: m })}
               onRemove={(m) => void removeModel(m)}
               onRoute={(m) => navigate(`/routes?model=${encodeURIComponent(m.id)}`)}
@@ -533,7 +626,8 @@ export function ProviderDetail() {
         networks={networks}
         onClose={() => setEditOpen(false)}
         onSaved={async () => {
-          setProtocolResults({})
+          setTestResults({})
+          setBatchSummary('')
           await Promise.all([loadProviderOnly(), reloadSub()])
         }}
       />
@@ -556,7 +650,14 @@ export function ProviderDetail() {
           open={modelModal.open}
           onClose={() => setModelModal((f) => ({ ...f, open: false }))}
           onSaved={() => {
-            setProtocolResults((previous) => ({ ...previous, [editingModel.id]: [] }))
+            // 模型配置变了，上一次对话测试的结论就不再代表当前配置 —— 清掉，
+            // 免得把「旧配置能通」当成「现在也能通」。
+            setTestResults((previous) => {
+              const next = { ...previous }
+              delete next[editingModel.id]
+              return next
+            })
+            setBatchSummary('')
             return reloadSub()
           }}
         />

@@ -3,6 +3,7 @@ package store
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,62 @@ func (err *ProviderConnectionInUseError) Error() string {
 
 var ErrProviderConnectionMissing = errors.New("所选协议连接不存在，请刷新后选择")
 var ErrProviderCredentialMissing = errors.New("所选 API Key 不存在或不属于该上游，请刷新后选择")
+
+// ConnectionHealth 是一条连接协议最近一次实测的结论。
+//
+// 它不是运行时健康度：冷却/可用凭据另有一套状态。这里只记录
+// 「管理员点过测试，并且当时这条协议通/不通」。
+type ConnectionHealth struct {
+	OK        bool   `json:"ok"`
+	LatencyMs int64  `json:"latency_ms"`
+	TestedAt  int64  `json:"tested_at"` // 毫秒时间戳，与库内其它时间列同口径
+	Message   string `json:"message,omitempty"`
+}
+
+// SetProviderConnectionHealth 记录一条连接协议的实测结论。
+func (s *Store) SetProviderConnectionHealth(ctx context.Context, providerID, protocol string, health ConnectionHealth) error {
+	if protocol == "" {
+		return nil
+	}
+	return s.SetProviderConnectionHealthBatch(ctx, providerID, map[string]ConnectionHealth{protocol: health})
+}
+
+// SetProviderConnectionHealthBatch 在同一事务里写入多条协议的实测结论。
+//
+// 为什么必须是事务内读-改-写：connection_health 是一个 JSON 对象。两次探测
+// （例如表单里的「检测协议」与详情页的「测试连接」并发）各自读到旧值再整体
+// 写回时，后写的会覆盖先写的 —— 不报错，只是另一条协议的结论凭空消失。
+func (s *Store) SetProviderConnectionHealthBatch(ctx context.Context, providerID string, health map[string]ConnectionHealth) error {
+	if providerID == "" || len(health) == 0 {
+		return nil
+	}
+	return s.RunTx(ctx, func(ctx context.Context, tx Tx) error {
+		var raw string
+		if err := tx.QueryRowContext(ctx, `SELECT connection_health FROM providers WHERE id = ?`, providerID).Scan(&raw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		merged := make(map[string]ConnectionHealth)
+		if raw != "" {
+			if err := json.Unmarshal([]byte(raw), &merged); err != nil {
+				// 坏 JSON 从空 map 重建：不静默保留半截状态，也不让一次
+				// 探测把整列写坏卡死（下次探测会重新覆盖成合法值）。
+				merged = make(map[string]ConnectionHealth)
+			}
+		}
+		for protocol, item := range health {
+			merged[protocol] = item
+		}
+		encoded, err := json.Marshal(merged)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE providers SET connection_health = ? WHERE id = ?`, string(encoded), providerID)
+		return err
+	})
+}
 
 func encodeProviderConnections(connections []ProviderConnection) (string, error) {
 	if len(connections) == 0 {

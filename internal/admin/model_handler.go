@@ -562,6 +562,20 @@ type modelTestResponse struct {
 	// 一个完全不同的动作（换 key / 开权限 / 改模型名 / 充值 / 等一会），
 	// 必须点破，否则用户只能自己把英文错误翻译成操作判断。
 	Hint string `json:"hint,omitempty"`
+	// Mode 是这次探测用的形态：chat（真实对话）或 probe（最小推理）。
+	Mode string `json:"mode,omitempty"`
+	// HTTPStatus 是上游返回的状态码（0 = 没拿到响应）。地区限制这类 403
+	// 的原文各家不同，状态码才是稳定的那部分。
+	HTTPStatus int `json:"http_status,omitempty"`
+	// Protocol 是实际走的线上协议；CredentialID/Label 是实际用的那把 Key。
+	//
+	// 探测与数据面选 Key 的规则不同（数据面在健康 Key 里按权重挑），
+	// 多 Key 权限不一致时，这两个字段是解释「测试绿、真用红」的唯一线索。
+	Protocol        string `json:"protocol,omitempty"`
+	CredentialID    string `json:"credential_id,omitempty"`
+	CredentialLabel string `json:"credential_label,omitempty"`
+	// Reply 是模型真的回答了什么（截断到 160 字符）。「能对话」的最终证据。
+	Reply string `json:"reply,omitempty"`
 }
 
 // probeErrorHint 把上游错误翻成管理员下一步该做什么。
@@ -781,26 +795,104 @@ func (h *ModelHandler) Test(w http.ResponseWriter, r *http.Request, id string) {
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
-	res := upstream.TestUpstreamModel(ctx, h.store, m, h.masterKey, cfg)
+	mode, err := upstream.ParseModelProbeMode(r.URL.Query().Get("mode"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res := upstream.TestUpstreamModel(ctx, h.store, m, h.masterKey, cfg, mode)
 	writeJSON(w, http.StatusOK, modelTestReply(m, res))
+}
+
+// @ts-type ProviderModelTestResult
+type providerModelTestResult struct {
+	// ModelName 是展示名（可空）。model_id 已由内嵌的 modelTestResponse 提供，
+	// 这里不能再声明一次同名字段 —— 同深度不同名字段会在 JSON 里产生重复键，
+	// 编码器只会保留浅层那个，另一处就成了永远不生效的死字段。
+	ModelName string `json:"model_name,omitempty"`
+	modelTestResponse
+}
+
+// @ts-type ProviderModelTestResponse
+type providerModelTestResponse struct {
+	Mode    string                    `json:"mode"`
+	Total   int                       `json:"total"`
+	OK      int                       `json:"ok"`
+	Failed  int                       `json:"failed"`
+	Results []providerModelTestResult `json:"results"`
+}
+
+// TestProviderModels 对某个上游下的全部模型做一次对话测试（批量）。
+//
+// 结果**逐模型**返回而不是整批一个状态：批量测试的价值就在于看哪几个红、
+// 以及红在哪一步（403 地区限制 / 404 名字 / 429 限流 各自动作不同）。
+//
+// 预算：并发 3（见 upstream.TestProviderModels）、每模型最长 60s、整批上限
+// 5 分钟。超时是**每个模型独立**的，所以最坏情况是一两个卡住的模型吃掉
+// 自己的预算，不会把整批拖死。
+func (h *ModelHandler) TestProviderModels(w http.ResponseWriter, r *http.Request, providerID string) {
+	if !requireProvider(w, r, h.store, providerID) {
+		return
+	}
+	mode, err := upstream.ParseModelProbeMode(r.URL.Query().Get("mode"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cfg := h.cfg
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+
+	results, err := upstream.TestProviderModels(ctx, h.store, providerID, h.masterKey, cfg, mode)
+	if err != nil {
+		writeServerError(w, "test provider models", err)
+		return
+	}
+	response := providerModelTestResponse{
+		Mode:    string(mode),
+		Total:   len(results),
+		Results: make([]providerModelTestResult, 0, len(results)),
+	}
+	for index := range results {
+		item := results[index]
+		if item.OK {
+			response.OK++
+		} else {
+			response.Failed++
+		}
+		response.Results = append(response.Results, providerModelTestResult{
+			ModelName:         item.ModelName,
+			modelTestResponse: modelTestReply(&store.UpstreamModel{ModelID: item.ModelID, ProviderID: providerID}, item.ModelProbeResult),
+		})
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func modelTestReply(m *store.UpstreamModel, res upstream.ModelProbeResult) modelTestResponse {
 	resp := modelTestResponse{
-		Status:       "ok",
-		ModelID:      m.ModelID,
-		ProviderID:   m.ProviderID,
-		LatencyMs:    res.LatencyMs,
-		InputTokens:  res.InputTokens,
-		OutputTokens: res.OutputTokens,
-		InBand:       res.InBand,
+		Status:          "ok",
+		ModelID:         m.ModelID,
+		ProviderID:      m.ProviderID,
+		LatencyMs:       res.LatencyMs,
+		InputTokens:     res.InputTokens,
+		OutputTokens:    res.OutputTokens,
+		InBand:          res.InBand,
+		Mode:            string(res.Mode),
+		HTTPStatus:      res.HTTPStatus,
+		Protocol:        res.Protocol,
+		CredentialID:    res.CredentialID,
+		CredentialLabel: res.CredentialLabel,
+		Reply:           res.Reply,
 	}
 	if res.Err != nil {
 		resp.Status = "error"
 		resp.Message = res.Err.Error()
 		resp.Hint = probeErrorHint(res.Err)
 	} else {
-		resp.Message = fmt.Sprintf("模型可用，%dms", res.LatencyMs)
+		resp.Message = fmt.Sprintf("模型可对话，%dms", res.LatencyMs)
 	}
 	return resp
 }

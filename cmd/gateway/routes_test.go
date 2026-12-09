@@ -10,10 +10,10 @@ import (
 func TestBuildApp_RegistersEveryCataloguedRoute(t *testing.T) {
 	app, _ := newDiscardApp(t)
 
-	// 88 是当前真实生产契约（含 5 条 /admin/api/ 方法兜底与 3 条 /v1
+	// 90 是当前真实生产契约（含 5 条 /admin/api/ 方法兜底与 3 条 /v1
 	// 子树兜底）。端点增删必须显式更新这个数，不能靠测试里手抄第三份清单。
-	if len(app.Routes) != 88 {
-		t.Fatalf("生产路由契约应为 88 条，实际 %d 条", len(app.Routes))
+	if len(app.Routes) != 90 {
+		t.Fatalf("生产路由契约应为 90 条，实际 %d 条", len(app.Routes))
 	}
 	seen := make(map[string]registeredRoute)
 	for _, r := range app.Routes {
@@ -32,6 +32,8 @@ func TestBuildApp_RegistersEveryCataloguedRoute(t *testing.T) {
 	required := []string{
 		"POST /v1/chat/completions", "POST /v1/messages", "POST /v1/responses",
 		"POST /v1/responses/compact", "POST /admin/api/models/{id}/protocols/test",
+		"POST /admin/api/providers/{id}/models/test",
+		"POST /admin/api/providers/{id}/connections/test",
 		"POST /admin/api/models/{id}/capabilities",
 		"GET /v1/models", "GET /healthz", "GET /admin/",
 		// 模型详情必须是 {model...}（通配剩余整段）：列表端点会下发

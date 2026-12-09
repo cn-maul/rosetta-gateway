@@ -374,7 +374,9 @@ test('生产路由快照完整且免鉴权端点集合固定', () => {
   // 新增用量分组时间序列、手动选择路由目标端点，以及路由目标最近活动聚合
   // （GET /admin/api/usage/targets，取代路由页拉 1000 条 history 再前端分组），
   // 移除旧模型总表。
-  assert.equal(API_ROUTES.length, 88, '路由增删必须同步承认契约变化')
+  // +1：上游批量对话测试（POST /admin/api/providers/{id}/models/test）。
+  // +1：测试已配置的连接协议（POST /admin/api/providers/{id}/connections/test）。
+  assert.equal(API_ROUTES.length, 90, '路由增删必须同步承认契约变化')
   assert.equal(new Set(API_ROUTES.map((r) => r.pattern)).size, API_ROUTES.length, '路由 pattern 不得重复')
 
   const publicRoutes = API_ROUTES
@@ -403,6 +405,7 @@ test('生产路由快照完整且免鉴权端点集合固定', () => {
     'PUT /admin/api/routes/{id}/preferred-model',
     'GET /admin/api/usage/history.csv',
     'GET /admin/api/usage/targets',
+    'POST /admin/api/providers/{id}/connections/test',
   ]) {
     assert.ok(patterns.has(pattern), `缺少生产路由 ${pattern}`)
   }

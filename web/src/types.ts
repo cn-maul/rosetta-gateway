@@ -7,6 +7,14 @@ export interface Provider {
   protocol: string
   endpoint: string
   connections: ProviderConnection[]
+  /**
+   * 每条连接协议**最近一次实测**的结论（协议 → 结论）。
+   *
+   * 与 ready 的区别：ready 是运行时「凭据池能不能建起来」，这个是
+   * 「上次点测试时这条协议通不通」。没测过的协议不在对象里 ——
+   * 「未知」不能画成「失败」，否则新加的上游会满屏红点。
+   */
+  connection_health?: Record<string, ConnectionHealth>
   /** 提供商默认 Key；空串 = 自动使用最早添加的启用 Key。 */
   default_credential_id: string
   enabled: boolean
@@ -313,10 +321,55 @@ export interface ModelTestResult {
    * 直接点破能省掉用户自己把英文错误翻译成操作判断这一步。
    */
   hint?: string
+  /** 这次探测用的形态：`chat`（真实对话，默认）或 `probe`（最小推理）。 */
+  mode?: 'chat' | 'probe'
+  /**
+   * 上游返回的 HTTP 状态码（0/缺席 = 没拿到响应）。
+   *
+   * 地区限制这类 403 的原文各家不同，状态码才是稳定的那一部分；
+   * 前端据此把「是不是权限/地区问题」说清楚。
+   */
+  http_status?: number
+  /** 实际走的线上协议（chat / response / anthropic）。 */
+  protocol?: string
+  /**
+   * 实际使用的上游凭据。
+   *
+   * 探测选 Key 的规则与真实流量不同（数据面在健康 Key 里按权重挑），
+   * 多 Key 权限不一致时（最典型：某把 Key 所在地区不提供该模型），
+   * 这两个字段是解释「测试绿、真用红」的唯一线索。
+   */
+  credential_id?: string
+  credential_label?: string
+  /** 模型真实回答的内容（截断到 160 字符）——「能对话」的最终证据。 */
+  reply?: string
 }
 
 export interface ModelProtocolTestResult extends ModelTestResult {
   protocol: string
+}
+
+/**
+ * 探测形态。
+ *
+ * - `chat`：真实对话（system + user + 要求非空回答）。默认，能暴露地区限制、
+ *   免费模型限流、200 + 空回答这类「探测绿、真用红」的情形。
+ * - `probe`：最小推理（max_tokens=1），最省，但只证明「能推理」。
+ */
+export type ModelProbeMode = 'chat' | 'probe'
+
+/** 批量测试里的一行：在单模型结果上补一个展示名。 */
+export interface ProviderModelTestResult extends ModelTestResult {
+  model_name?: string
+}
+
+/** 批量对话测试的响应：逐模型结果 + 汇总计数。 */
+export interface ProviderModelTestResponse {
+  mode: 'chat' | 'probe'
+  total: number
+  ok: number
+  failed: number
+  results: ProviderModelTestResult[]
 }
 
 /**
@@ -1039,7 +1092,33 @@ export interface ProtocolProbeEntry {
   ok: boolean
   status: number
   message: string
+  /** 该条路径探测的往返耗时（毫秒）。 */
+  latency_ms: number
 }
 export interface ProtocolProbeResult {
   results: ProtocolProbeEntry[]
+}
+/** 一条连接协议最近一次实测的结论。 */
+export interface ConnectionHealth {
+  ok: boolean
+  latency_ms: number
+  /** 毫秒时间戳。 */
+  tested_at: number
+  message?: string
+}
+
+/** 「测试该上游已配置的连接」的一行结果。 */
+export interface ProviderConnectionProbeResult {
+  protocol: string
+  endpoint: string
+  ok: boolean
+  status: number
+  latency_ms: number
+  message: string
+}
+
+export interface ProviderConnectionsProbeResponse {
+  results: ProviderConnectionProbeResult[]
+  /** 非空表示一把可用 Key 都没读到：ok 只说明路径存在，不代表能转发。 */
+  credential_error?: string
 }

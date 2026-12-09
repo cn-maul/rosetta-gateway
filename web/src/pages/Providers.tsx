@@ -301,12 +301,28 @@ export function Providers() {
                         <span className="text-muted mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                           {[...new Set([p.protocol, ...(p.connections ?? []).map((connection) => connection.protocol)])]
                             .filter(Boolean)
-                            .map((wire) => (
-                              <span key={wire} className={`${PROTOCOL_TONES[wire] ?? 'tone-primary'} protocol-pill`}>
-                                <span className="tone-dot size-1.5 rounded-full" aria-hidden="true" />
-                                {protocolLabel(wire)}
-                              </span>
-                            ))}
+                            .map((wire) => {
+                              // 测通过的协议标绿：一眼看出「这个上游哪几种协议真能用」。
+                              // 没测过 / 失败保持协议自身色相，靠 title 说明 ——
+                              // 把「未知」也画成异常色，会让刚加的上游看起来像坏了。
+                              const health = p.connection_health?.[wire]
+                              const ok = health?.ok === true
+                              const title = !health
+                                ? `${protocolLabel(wire)} · 尚未测试这条连接协议`
+                                : ok
+                                  ? `${protocolLabel(wire)} · 已测通 ${health.latency_ms} ms · ${new Date(health.tested_at).toLocaleString('zh-CN')}`
+                                  : `${protocolLabel(wire)} · 测试未通过：${health.message || '原因未知'}`
+                              return (
+                                <span
+                                  key={wire}
+                                  title={title}
+                                  className={`${ok ? 'tone-ok' : (PROTOCOL_TONES[wire] ?? 'tone-primary')} protocol-pill`}
+                                >
+                                  <span className="tone-dot size-1.5 rounded-full" aria-hidden="true" />
+                                  {protocolLabel(wire)}
+                                </span>
+                              )
+                            })}
                           <span>· {p.model_count ?? '—'} 模型 / {p.cred_count ?? '—'} 共享凭据</span>
                         </span>
                       </div>

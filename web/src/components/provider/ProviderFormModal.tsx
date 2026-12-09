@@ -141,6 +141,9 @@ export function ProviderFormModal({
           endpoint: connection.endpoint,
           ...(isEdit ? { credential_id: credentialId || undefined } : { api_key: apiKey.trim() || undefined }),
           network_id: networkId,
+          // 编辑已保存的上游时带上 id：探测结论会落库，列表页据此把
+          // 测通的协议标绿。新建时还没有 id，只在表单里显示。
+          ...(isEdit ? { provider_id: provider.id } : {}),
         })
         return [
           connection.protocol,

@@ -7,9 +7,59 @@ import { StatusChip, type StatusTone } from '../ui/StatusChip'
 import { fmtSpeed, fmtSec, fmtPercent, fmtTokens } from '../fmt'
 import { effortTone } from '../effortTone'
 import { thinkingDialectLabel } from '../thinkingDialect'
-import type { ModelProtocolTestResult, UpstreamModel } from '../types'
+import type { ModelTestResult, UpstreamModel } from '../types'
 
 const protocolLabels: Record<string, string> = { chat: 'Chat', response: 'Responses', anthropic: 'Messages' }
+
+/** 失败时 chip 上的简短标签：有状态码就给状态码，那是唯一稳定的分类。 */
+function failureLabel(result: ModelTestResult): string {
+  return result.http_status && result.http_status > 0 ? `失败 ${result.http_status}` : '失败'
+}
+
+/**
+ * 一行对话测试结果。
+ *
+ * 成功时把**模型真实回答**露出来：状态码绿不等于能对话（200 + 空正文、
+ * 200 + 拒绝话术都真实存在），一段回答才是唯一可信的证据。
+ * 失败时优先显示 hint（下一步动作），英文原文收进 title —— 用户要的不是
+ * 堆栈，而是「该改哪里」。
+ */
+function ModelTestResultLine({ result }: { result?: ModelTestResult }) {
+  if (!result) return null
+  const detail = [
+    result.message,
+    result.hint,
+    result.credential_label ? `Key: ${result.credential_label}` : '',
+    result.protocol ? `协议: ${protocolLabels[result.protocol] ?? result.protocol}` : '',
+    result.mode === 'probe' ? '模式: 最小探测（不代表能对话）' : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+  if (result.status === 'ok') {
+    return (
+      <div className="mt-1 flex min-w-0 flex-col gap-0.5" role="status">
+        <span title={detail}>
+          <StatusChip tone="ok">可对话 {result.latency_ms} ms</StatusChip>
+        </span>
+        {result.reply ? (
+          <span className="text-muted line-clamp-1 text-[11px]" title={result.reply}>
+            回答：{result.reply}
+          </span>
+        ) : null}
+      </div>
+    )
+  }
+  return (
+    <div className="mt-1 flex min-w-0 flex-col gap-0.5" role="status">
+      <span title={detail}>
+        <StatusChip tone="err">{failureLabel(result)}</StatusChip>
+      </span>
+      <span className="text-warning line-clamp-2 text-[11px]" title={detail}>
+        {result.hint || result.message}
+      </span>
+    </div>
+  )
+}
 
 /**
  * 上游模型面板：某个上游下声明的模型列表（详情页下半部分）。
@@ -112,13 +162,19 @@ interface UpstreamModelPanelProps {
   models: UpstreamModel[]
   /** 提供商默认连接的协议，用于模型未显式选择连接时的展示。 */
   defaultProtocol: string
-  /** 正在探测的 model id 集合。 */
+  /** 正在测试的 model id 集合。 */
   testing: Set<string>
-  protocolResults: Record<string, ModelProtocolTestResult[]>
+  /** 每个模型最近一次对话测试的结果（按 model id）。 */
+  testResults: Record<string, ModelTestResult>
+  /** 批量测试是否在跑。 */
+  testingAll: boolean
+  /** 批量测试的汇总文案（跑完才有）。 */
+  batchSummary?: string
   error?: string
   onRetry?: () => void
   onAdd: () => void
   onTest: (m: UpstreamModel) => void
+  onTestAll: () => void
   onEdit: (m: UpstreamModel) => void
   onRemove: (m: UpstreamModel) => void
   onRoute: (m: UpstreamModel) => void
@@ -128,11 +184,14 @@ export function UpstreamModelPanel({
   models,
   defaultProtocol,
   testing,
-  protocolResults,
+  testResults,
+  testingAll,
+  batchSummary,
   error,
   onRetry,
   onAdd,
   onTest,
+  onTestAll,
   onEdit,
   onRemove,
   onRoute,
@@ -140,10 +199,31 @@ export function UpstreamModelPanel({
   return (
     <section className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold">上游模型（{models.length}）</h2>
-        <Button variant="outline" size="sm" onPress={onAdd}>
-          添加模型
-        </Button>
+        <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+          <h2 className="text-sm font-semibold">上游模型（{models.length}）</h2>
+          {batchSummary ? (
+            <span className="text-muted text-[11px]" role="status">
+              {batchSummary}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-2">
+          {/* 一键测全部：逐个模型各跑一次真实对话。
+              价值不在「快」，而在一次看完哪几个红、红在哪一步 ——
+              单个点太容易漏掉那些「模型列表里有、实际不能用」的条目。 */}
+          <Button
+            variant="outline"
+            size="sm"
+            isDisabled={testingAll || models.length === 0}
+            aria-label={`测试全部 ${models.length} 个模型能否对话，会产生少量上游用量`}
+            onPress={onTestAll}
+          >
+            {testingAll ? '测试中…' : '测试全部'}
+          </Button>
+          <Button variant="outline" size="sm" onPress={onAdd}>
+            添加模型
+          </Button>
+        </div>
       </div>
 
       <DataTable
@@ -182,15 +262,7 @@ export function UpstreamModelPanel({
                         <div className="text-muted mt-1 text-[11px]" title={m.endpoint || undefined}>
                           {protocolLabels[m.connection_protocol || m.protocol || defaultProtocol] ?? '默认连接'}{m.native_protocol ? ' · 原生' : ''}{m.native_responses_compact ? ' · 压缩' : ''}
                         </div>
-                        <div className="mt-1 flex flex-col gap-1" role="status">
-                          {protocolResults[m.id]?.map((result) => (
-                            <span key={result.protocol} title={[result.message, result.hint].filter(Boolean).join(' · ')}>
-                              <StatusChip tone={result.status === 'ok' ? 'ok' : 'err'}>
-                                {protocolLabels[result.protocol] ?? '默认协议'} {result.status === 'ok' ? `${result.latency_ms} ms` : '失败'}
-                              </StatusChip>
-                            </span>
-                          ))}
-                        </div>
+                        <ModelTestResultLine result={testResults[m.id]} />
                       </div>
                     </Table.Cell>
                     <Table.Cell>{capacityCell(m)}</Table.Cell>
@@ -216,17 +288,19 @@ export function UpstreamModelPanel({
                     </Table.Cell>
                     <Table.Cell>
                       <div className="flex items-center gap-1">
-                        {/* 真实发一次 max_tokens=1 的推理请求。与已移除的
-                            provider 级测试不同，这个能证明「这个 model_id
-                            现在真的能推理」（下架/无权限/名字写错都会红）。 */}
+                        {/* 真实发一次「system + user」的对话，并要求非空回答。
+                            与旧的 max_tokens=1 探测不同：地区限制、免费模型
+                            限流、200 + 空回答这些「探测绿、真用红」的情形
+                            只有在接近真实形态的请求上才会显形。
+                            协议探测已移到「编辑模型」弹窗里。 */}
                         <Button
                           variant="outline"
                           size="sm"
                           isDisabled={testing.has(m.id)}
-                          aria-label={`测试 ${m.model_id} 的协议连接，会产生少量上游用量`}
+                          aria-label={`测试 ${m.model_id} 能否对话，会产生少量上游用量`}
                           onPress={() => onTest(m)}
                         >
-                          {testing.has(m.id) ? '测试中…' : '测协议'}
+                          {testing.has(m.id) ? '测试中…' : '对话测试'}
                         </Button>
                         <Button variant="outline" size="sm" onPress={() => onEdit(m)}>
                           编辑

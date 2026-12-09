@@ -67,7 +67,9 @@ test('Go DTO contract contains every reviewed frontend response type', () => {
   // 回来改它，从而被迫确认「前端确实有这个接口、字段真的对得上」。
   // +2：按所选协议/Key 拉取模型能力的请求与响应。
   // +2：路由目标最近活动（UsageTargetStat / UsageTargetsPage）。
-  assert.equal(DTO_CONTRACTS.length, 48)
+  // +2：批量对话测试（ProviderModelTestResult / ProviderModelTestResponse）。
+  // +2：连接协议实测（ProviderConnectionProbeResult / ProviderConnectionsProbeResponse）。
+  assert.equal(DTO_CONTRACTS.length, 52)
   const targets = DTO_CONTRACTS.map((contract) => contract.tsType)
   assert.ok(targets.includes('UsageTimeseriesRecord') && targets.includes('UsageTimeseriesResponse'))
   assert.ok(targets.includes('ProviderConnection') && targets.includes('ProviderConnectionInput'))

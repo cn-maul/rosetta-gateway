@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -74,6 +75,10 @@ type protocolProbeRequest struct {
 	CredentialID string `json:"credential_id"`
 	// NetworkID 空串 / "direct" = 直连；否则必须是 networks 表里的一条。
 	NetworkID string `json:"network_id"`
+	// ProviderID 可选：带上它时，探测结论会**持久化**到该上游的
+	// connection_health，供上游列表把「测通的协议」标绿。
+	// 新建上游时还没有 id，不传即可（结论只在表单里显示）。
+	ProviderID string `json:"provider_id"`
 }
 
 // protocolProbeEntry 是一条协议路径的探测结论。
@@ -87,6 +92,9 @@ type protocolProbeEntry struct {
 	OK       bool   `json:"ok"`
 	Status   int    `json:"status"`
 	Message  string `json:"message"`
+	// LatencyMs 是这次路径探测的往返耗时。带上它有两个用途：
+	// 表单里能看出「协议通但很慢」，上游列表的健康点也能显示上次测得多久。
+	LatencyMs int64 `json:"latency_ms"`
 }
 
 // @ts-type ProtocolProbeResult
@@ -107,6 +115,29 @@ var protocolProbePaths = []struct {
 	{wireproto.Chat, "/chat/completions"},
 	{wireproto.Response, "/responses"},
 	{wireproto.Anthropic, "/messages"},
+}
+
+// probePathFor 返回某协议对应的探测路径。
+func probePathFor(protocol string) (string, bool) {
+	for _, item := range protocolProbePaths {
+		if item.protocol == protocol {
+			return item.path, true
+		}
+	}
+	return "", false
+}
+
+// probeHealth 把一次路径探测的结论翻译成「这条协议现在能不能用」。
+//
+// 401/403 不算可用：路径存在只说明「协议接」，而凭据/权限不对意味着
+// 真实转发必然失败 —— 那正是绿点不该亮的情形。404/405 是路径不存在，
+// 也不算。其余状态（2xx、400 缺字段、422、429）都表示请求真的到达了
+// 该协议的处理器。
+func probeHealth(entry protocolProbeEntry) bool {
+	if !entry.OK {
+		return false
+	}
+	return entry.Status != http.StatusUnauthorized && entry.Status != http.StatusForbidden
 }
 
 // ProbeProtocols 并发探测三条协议路径。
@@ -208,7 +239,201 @@ func (h *ProviderHandler) ProbeProtocols(w http.ResponseWriter, r *http.Request)
 	}
 	wg.Wait()
 
+	// 带 provider_id 时把结论落库：上游列表用它把「测通的协议」标绿。
+	// 只在该 endpoint 确实属于这个上游时写 —— 表单里可能正在改地址，
+	// 把另一个地址的结论记到这个上游名下会误导人。
+	if providerID := strings.TrimSpace(req.ProviderID); providerID != "" {
+		h.persistConnectionHealth(r.Context(), providerID, endpoint, results)
+	}
+
 	writeJSON(w, http.StatusOK, protocolProbeResult{Results: results})
+}
+
+// persistConnectionHealth 把一次协议探测的结论落到 providers.connection_health。
+//
+// 失败只记日志、不影响探测结论：结论本身已经拿到了，落库只是给列表页的
+// 一个附加信号，不该因为它失败而把结果一起丢掉。
+func (h *ProviderHandler) persistConnectionHealth(ctx context.Context, providerID, endpoint string, results []protocolProbeEntry) {
+	provider, err := h.store.GetProvider(ctx, providerID)
+	if err != nil || provider == nil || !providerOwnsEndpoint(provider, endpoint) {
+		return
+	}
+	// 只记**用这个 endpoint 的那几条协议**。
+	// 一个上游可能给不同协议配了不同地址（chat 走 A、anthropic 走 B），
+	// 探测 A 得到的结论不能记到 B 名下。
+	target := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	owned := make(map[string]bool, len(provider.Connections)+1)
+	if strings.TrimRight(strings.TrimSpace(provider.Endpoint), "/") == target {
+		owned[provider.Protocol] = true
+	}
+	for _, connection := range provider.Connections {
+		if strings.TrimRight(strings.TrimSpace(connection.Endpoint), "/") == target {
+			owned[connection.Protocol] = true
+		}
+	}
+	now := time.Now().UnixMilli()
+	health := make(map[string]store.ConnectionHealth, len(results))
+	for _, entry := range results {
+		// 表单会固定试三条，只留与这个地址相关且确实配置了的那些协议。
+		if !owned[entry.Protocol] {
+			continue
+		}
+		health[entry.Protocol] = store.ConnectionHealth{
+			OK:        probeHealth(entry),
+			LatencyMs: entry.LatencyMs,
+			TestedAt:  now,
+			Message:   entry.Message,
+		}
+	}
+	if len(health) == 0 {
+		return
+	}
+	if err := h.store.SetProviderConnectionHealthBatch(ctx, providerID, health); err != nil {
+		slog.Warn("record provider connection health failed", "provider_id", providerID, "error", err)
+	}
+}
+
+// providerConnectionProbeResult 是「测试该上游已配置的全部连接」的一行结果。
+// @ts-type ProviderConnectionProbeResult
+type providerConnectionProbeResult struct {
+	Protocol  string `json:"protocol"`
+	Endpoint  string `json:"endpoint"`
+	OK        bool   `json:"ok"`
+	Status    int    `json:"status"`
+	LatencyMs int64  `json:"latency_ms"`
+	Message   string `json:"message"`
+}
+
+// @ts-type ProviderConnectionsProbeResponse
+type providerConnectionsProbeResponse struct {
+	Results []providerConnectionProbeResult `json:"results"`
+	// CredentialError 非空表示一把可用 Key 都没读到：此时的 ok 只说明
+	// 「路径存在」，不代表能真实转发（401/403 已被判成不 OK，但缺 key 时
+	// 上游可能直接放行路径探测）。
+	CredentialError string `json:"credential_error,omitempty"`
+}
+
+// TestConnections 逐个测试该上游**已配置的连接协议**，并把结论持久化。
+//
+// 与 ProbeProtocols 的分工：
+//   - ProbeProtocols 回答「这个地址支持哪几种协议」，用于**新上游**选连接；
+//   - TestConnections 回答「我已经配的这几条现在通不通」，结果落库，
+//     上游列表据此把测通的协议标绿。
+//
+// 用空 body 的路径探测而不是发推理：连接可能一个模型都没导入，而且这个问题
+// 问的是「这条协议接不接」，不是「模型回答得好不好」——后者由模型对话测试回答。
+// 空 body 探测不产生推理计费。
+func (h *ProviderHandler) TestConnections(w http.ResponseWriter, r *http.Request, providerID string) {
+	ctx := r.Context()
+	provider, err := h.store.GetProvider(ctx, providerID)
+	if err != nil {
+		writeServerError(w, "get provider", err)
+		return
+	}
+	if provider == nil {
+		writeError(w, http.StatusNotFound, "上游不存在")
+		return
+	}
+
+	proxyURL, err := h.resolveProbeProxy(ctx, provider.NetworkID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	client, err := upstream.ProbeHTTPClientFor(proxyURL, protocolProbeTimeout)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	apiKey, keyErr := h.providerProbeKey(ctx, *provider)
+	connections := provider.Connections
+	if len(connections) == 0 {
+		// 旧上游没有连接列表：把默认 protocol+endpoint 当成唯一一条。
+		connections = []store.ProviderConnection{{Protocol: provider.Protocol, Endpoint: provider.Endpoint}}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, protocolProbeBudget)
+	defer cancel()
+
+	results := make([]providerConnectionProbeResult, len(connections))
+	health := make([]store.ConnectionHealth, len(connections))
+	var wg sync.WaitGroup
+	for index, connection := range connections {
+		wg.Add(1)
+		go func(index int, connection store.ProviderConnection) {
+			defer wg.Done()
+			path, known := probePathFor(connection.Protocol)
+			if !known {
+				results[index] = providerConnectionProbeResult{
+					Protocol: connection.Protocol, Endpoint: connection.Endpoint,
+					Message: "未知协议，无法探测",
+				}
+				return
+			}
+			entry := probeOneProtocol(probeCtx, client, connection.Endpoint, apiKey, connection.Protocol, path)
+			healthy := probeHealth(entry)
+			results[index] = providerConnectionProbeResult{
+				Protocol: entry.Protocol, Endpoint: connection.Endpoint,
+				OK: healthy, Status: entry.Status,
+				LatencyMs: entry.LatencyMs, Message: entry.Message,
+			}
+			health[index] = store.ConnectionHealth{
+				OK: healthy, LatencyMs: entry.LatencyMs,
+				TestedAt: time.Now().UnixMilli(), Message: entry.Message,
+			}
+		}(index, connection)
+	}
+	wg.Wait()
+
+	batch := make(map[string]store.ConnectionHealth, len(connections))
+	for index, connection := range connections {
+		batch[connection.Protocol] = health[index]
+	}
+	if err := h.store.SetProviderConnectionHealthBatch(ctx, providerID, batch); err != nil {
+		slog.Warn("record provider connection health failed", "provider_id", providerID, "error", err)
+	}
+
+	response := providerConnectionsProbeResponse{
+		Results:         make([]providerConnectionProbeResult, 0, len(results)),
+		CredentialError: "",
+	}
+	response.Results = append(response.Results, results...)
+	if keyErr != nil {
+		response.CredentialError = keyErr.Error()
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+// providerProbeKey 取该上游的探测用 Key：默认凭据优先，其次最早添加的启用凭据。
+func (h *ProviderHandler) providerProbeKey(ctx context.Context, provider store.Provider) (string, error) {
+	creds, err := h.store.ListCredentials(ctx, provider.ID)
+	if err != nil {
+		return "", err
+	}
+	if provider.DefaultCredentialID != "" {
+		for _, c := range creds {
+			if c.ID != provider.DefaultCredentialID {
+				continue
+			}
+			if !c.Enabled {
+				break
+			}
+			if key, err := decryptSecret(c.APIKeyEnc, h.masterKey); err == nil && key != "" {
+				return key, nil
+			}
+			break
+		}
+	}
+	for _, c := range creds {
+		if !c.Enabled {
+			continue
+		}
+		if key, err := decryptSecret(c.APIKeyEnc, h.masterKey); err == nil && key != "" {
+			return key, nil
+		}
+	}
+	return "", fmt.Errorf("该上游没有可用凭据：只能验证路径存在，无法验证鉴权")
 }
 
 // providerOwnsEndpoint 报告 endpoint 是否是 provider 已配置的任一连接地址。
@@ -236,8 +461,13 @@ func providerOwnsEndpoint(provider *store.Provider, endpoint string) bool {
 
 // probeOneProtocol 探测单条路径，永不返回 error —— 失败也是结论。
 func probeOneProtocol(ctx context.Context, client *http.Client, endpoint, apiKey, protocol, path string) protocolProbeEntry {
+	start := time.Now()
 	probeURL := joinProbeURL(endpoint, path)
 	entry := protocolProbeEntry{Protocol: protocol}
+	finish := func() protocolProbeEntry {
+		entry.LatencyMs = time.Since(start).Milliseconds()
+		return entry
+	}
 	// 消息里回显地址是为了让管理员能直接复制去 curl；走脱敏函数是纵深
 	// 防御 —— endpoint 在校验阶段已禁掉 userinfo/查询串，但这个函数不只
 	// 服务于「已校验」的输入。
@@ -252,7 +482,7 @@ func probeOneProtocol(ctx context.Context, client *http.Client, endpoint, apiKey
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, probeURL, strings.NewReader(probeRequestBody))
 	if err != nil {
 		entry.Message = fmt.Sprintf("%s 请求构造失败：%v", shown, err)
-		return entry
+		return finish()
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -278,7 +508,7 @@ func probeOneProtocol(ctx context.Context, client *http.Client, endpoint, apiKey
 		// api_key 在 header 里，http 包不会把它拼进 error，这里也绝不再
 		// 手动拼 header 进去。
 		entry.Message = fmt.Sprintf("%s 请求失败：%v", shown, err)
-		return entry
+		return finish()
 	}
 	defer resp.Body.Close()
 	// 排空少量 body 让连接可复用；上限截断是为了防止上游回一个巨大错误页
@@ -303,7 +533,7 @@ func probeOneProtocol(ctx context.Context, client *http.Client, endpoint, apiKey
 	default:
 		entry.Message = fmt.Sprintf("%s 路径存在（HTTP %d）", shown, status)
 	}
-	return entry
+	return finish()
 }
 
 // resolveProbeProxy 把 network_id 解析成代理地址（空串 = 直连）。

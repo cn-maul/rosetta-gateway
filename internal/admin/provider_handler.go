@@ -80,6 +80,11 @@ type providerResponse struct {
 	Protocol    string                       `json:"protocol"`
 	Endpoint    string                       `json:"endpoint"`
 	Connections []providerConnectionResponse `json:"connections"`
+	// ConnectionHealth 是每条连接协议最近一次实测的结论（协议 → 结论）。
+	//
+	// 列表页据此把「测通过的协议」标绿；没测过的协议不在 map 里 ——
+	// 「未知」必须与「失败」分开画，否则新加的上游会满屏红点。
+	ConnectionHealth map[string]store.ConnectionHealth `json:"connection_health"`
 	// DefaultCredentialID 为空表示自动：运行时取最早添加的启用 Key。
 	DefaultCredentialID string `json:"default_credential_id"`
 	Enabled             bool   `json:"enabled"`
@@ -519,6 +524,7 @@ func toProviderResponse(p store.Provider) providerResponse {
 		Protocol:            p.Protocol,
 		Endpoint:            p.Endpoint,
 		Connections:         connections,
+		ConnectionHealth:    p.ConnectionHealth,
 		DefaultCredentialID: p.DefaultCredentialID,
 		Enabled:             p.Enabled,
 		TimeoutMs:           p.TimeoutMs,

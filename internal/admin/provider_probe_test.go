@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -451,5 +452,135 @@ func TestProbeProtocolsResponseShape(t *testing.T) {
 		if msg, _ := item["message"].(string); msg == "" {
 			t.Fatalf("第 %d 条 message 不应为空: %s", i, rec.Body.String())
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 测试「已配置的连接协议」并落库（上游列表据此标绿）
+// ---------------------------------------------------------------------------
+
+func TestProviderTestConnections_PersistsGreenForWorkingProtocol(t *testing.T) {
+	up := recordingProbeUpstream(t, 0, "")
+	st := probeTestStore(t, up.srv.URL, true)
+	h := NewProviderHandler(st, testCredentialKey, config.Default())
+
+	rec := httptest.NewRecorder()
+	h.TestConnections(rec, httptest.NewRequest(http.MethodPost,
+		"/admin/api/providers/p1/connections/test", nil), "p1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp providerConnectionsProbeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v body=%s", err, rec.Body.String())
+	}
+	if len(resp.Results) != 1 || !resp.Results[0].OK {
+		t.Fatalf("假上游对所有路径回 200，chat 应测通：%+v", resp.Results)
+	}
+	if resp.CredentialError != "" {
+		t.Fatalf("有可用凭据时不该报凭据错误：%q", resp.CredentialError)
+	}
+	if up.hitCount() == 0 {
+		t.Fatal("必须真的打到上游，不能凭配置推断")
+	}
+
+	// 结论必须落库：列表页的绿点读的就是这一列。
+	provider, err := st.GetProvider(t.Context(), "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	health, ok := provider.ConnectionHealth["chat"]
+	if !ok || !health.OK {
+		t.Fatalf("chat 的连接健康应已落库为 ok：%#v", provider.ConnectionHealth)
+	}
+	if health.TestedAt == 0 || health.LatencyMs < 0 {
+		t.Fatalf("落库的结论应带测试时间与耗时：%#v", health)
+	}
+}
+
+// 403 不能标绿：路径存在只说明协议接得住，权限/地区不对时真实转发必然失败。
+func TestProviderTestConnections_ForbiddenIsNotGreen(t *testing.T) {
+	up := recordingProbeUpstream(t, http.StatusForbidden,
+		`{"error":{"message":"This model is not available in your region"}}`)
+	st := probeTestStore(t, up.srv.URL, true)
+	h := NewProviderHandler(st, testCredentialKey, config.Default())
+
+	rec := httptest.NewRecorder()
+	h.TestConnections(rec, httptest.NewRequest(http.MethodPost,
+		"/admin/api/providers/p1/connections/test", nil), "p1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("探测失败是结论，管理接口仍应 200；got %d", rec.Code)
+	}
+	var resp providerConnectionsProbeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].OK {
+		t.Fatalf("403 不能算可用：%+v", resp.Results)
+	}
+	if resp.Results[0].Status != http.StatusForbidden {
+		t.Fatalf("应带出 403，实际 %d", resp.Results[0].Status)
+	}
+	provider, err := st.GetProvider(t.Context(), "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if health := provider.ConnectionHealth["chat"]; health.OK {
+		t.Fatalf("403 的结论不能落成 ok：%#v", health)
+	}
+}
+
+func TestProviderTestConnections_WithoutCredentialStillProbes(t *testing.T) {
+	up := recordingProbeUpstream(t, 0, "")
+	st := probeTestStore(t, up.srv.URL, false)
+	h := NewProviderHandler(st, testCredentialKey, config.Default())
+
+	rec := httptest.NewRecorder()
+	h.TestConnections(rec, httptest.NewRequest(http.MethodPost,
+		"/admin/api/providers/p1/connections/test", nil), "p1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp providerConnectionsProbeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.CredentialError == "" {
+		t.Fatal("没有凭据时必须明确说出来：此时的 ok 只代表路径存在")
+	}
+}
+
+// 表单里的「检测协议」在编辑已保存上游时也要落库：
+// 带 provider_id 且 endpoint 属于该上游 → 写入 connection_health。
+func TestProviderProbeProtocols_PersistsWhenProviderIDGiven(t *testing.T) {
+	up := recordingProbeUpstream(t, 0, "")
+	st := probeTestStore(t, up.srv.URL, true)
+	h := NewProviderHandler(st, testCredentialKey, config.Default())
+
+	body, _ := json.Marshal(map[string]any{
+		"endpoint":      up.srv.URL,
+		"credential_id": "c1",
+		"network_id":    "",
+		"provider_id":   "p1",
+	})
+	req := httptest.NewRequest(http.MethodPost,
+		"/admin/api/providers/probe-protocols", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ProbeProtocols(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	provider, err := st.GetProvider(t.Context(), "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// p1 只配置了 chat 一条连接，因此只应记录 chat。
+	if _, ok := provider.ConnectionHealth["chat"]; !ok {
+		t.Fatalf("已配置的 chat 协议结论应落库：%#v", provider.ConnectionHealth)
+	}
+	if _, ok := provider.ConnectionHealth["anthropic"]; ok {
+		t.Fatalf("未配置的协议不该落库（表单固定试三条）：%#v", provider.ConnectionHealth)
 	}
 }

@@ -293,6 +293,11 @@ func BuildApp(d Deps) *App {
 		// 「这个 model_id 现在真的能推理」—— 仅凭 /models 列表无法区分
 		// 模型下架、账号无权限、名字写错。见 upstream.TestUpstreamModel。
 		{Pattern: "POST /admin/api/models/{id}/test", Handler: func(w http.ResponseWriter, r *http.Request) { modelHandler.Test(w, r, r.PathValue("id")) }, Public: false},
+		// 批量对话测试：把一个上游下的全部模型各跑一次真实对话。
+		// 逐个模型返回结果 —— 批量测试的价值在于看哪几个红、红在哪一步。
+		{Pattern: "POST /admin/api/providers/{id}/models/test", Handler: func(w http.ResponseWriter, r *http.Request) { modelHandler.TestProviderModels(w, r, r.PathValue("id")) }, Public: false},
+		// 测试该上游已配置的连接协议，并把结论落库（列表页据此标绿）。
+		{Pattern: "POST /admin/api/providers/{id}/connections/test", Handler: func(w http.ResponseWriter, r *http.Request) { providerHandler.TestConnections(w, r, r.PathValue("id")) }, Public: false},
 		{Pattern: "POST /admin/api/models/{id}/protocols/test", Handler: func(w http.ResponseWriter, r *http.Request) { modelHandler.TestProtocols(w, r, r.PathValue("id")) }, Public: false},
 		{Pattern: "POST /admin/api/models/{id}/capabilities", Handler: func(w http.ResponseWriter, r *http.Request) { modelHandler.Capabilities(w, r, r.PathValue("id")) }, Public: false},
 

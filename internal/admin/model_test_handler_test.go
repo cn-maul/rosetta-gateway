@@ -192,8 +192,17 @@ func probeHandler(t *testing.T, st *store.Store) *ModelHandler {
 
 // callTest 调 handler.Test 并解出响应体。
 func callTest(t *testing.T, h *ModelHandler, id string) (*httptest.ResponseRecorder, modelTestResponse) {
+	return callTestQuery(t, h, id, "")
+}
+
+// callTestQuery 同上，可带 query（例如 mode=probe）。
+func callTestQuery(t *testing.T, h *ModelHandler, id, query string) (*httptest.ResponseRecorder, modelTestResponse) {
 	t.Helper()
-	req := jsonRequest(http.MethodPost, "/admin/api/models/"+id+"/test", bytes.NewBufferString(`{}`))
+	url := "/admin/api/models/" + id + "/test"
+	if query != "" {
+		url += "?" + query
+	}
+	req := jsonRequest(http.MethodPost, url, bytes.NewBufferString(`{}`))
 	rec := httptest.NewRecorder()
 	h.Test(rec, req, id)
 	var resp modelTestResponse
@@ -242,15 +251,19 @@ func TestModelTest_NoCredentialFailsWithoutTouchingUpstream(t *testing.T) {
 	}
 }
 
-// 这是本端点的核心断言：成功路径必须真的对**该模型**发出一次**最小**推理请求。
+// 这是本端点的核心断言：默认走**真实对话形态**，且打的是**该模型**。
 //
-// 具体断言三件事，缺一不可：
-//   - 请求打到了 /chat/completions（证明是推理调用，不是 /models）；
-//   - body 里的 model == 配置的 model_id（证明测的是这一行，不是别的模型）；
-//   - max_tokens（或 max_completion_tokens）== 1（证明成本被压到最低 ——
-//     这是「真实推理」方案在经济上可接受的全部前提，回归时会最先被破坏）；
-//   - 没有 stream=true（证明走的是非流式：探测不需要 SSE 那套失败路径）。
-func TestModelTest_SendsMinimalRealInferenceToTheRightModel(t *testing.T) {
+// 为什么默认不再是 max_tokens=1：那种请求证明不了「能对话」。上游对
+// 「这个模型在你这儿能不能用」的判定，可能只在与真实形态接近的请求上
+// 才显形（地区限制、免费模型限流、必须带 system 的模型）。代价是每次
+// 多几十个 token，相对误判的代价可以忽略。
+//
+// 断言四件事：
+//   - 打到 /chat/completions（是推理调用，不是 /models）；
+//   - model == 该行配置的 model_id；
+//   - 带 system + user 两条消息，max_tokens 大于 1；
+//   - 非流式。
+func TestModelTest_DefaultsToRealConversation(t *testing.T) {
 	up := recordingProbeUpstream(t, 0, "")
 	st := probeTestStore(t, up.srv.URL, true)
 	h := probeHandler(t, st)
@@ -278,22 +291,76 @@ func TestModelTest_SendsMinimalRealInferenceToTheRightModel(t *testing.T) {
 	if body["model"] != "probe-model" {
 		t.Fatalf("必须用该行配置的 model_id 探测，实际 model=%v", body["model"])
 	}
-	// SDK 默认发 max_completion_tokens，部分上游要求 max_tokens；
-	// 两种拼写都接受，但**必须恰好有一个且等于 1**。
+	// SDK 默认发 max_completion_tokens，部分上游要求 max_tokens，两种都接受。
 	cap1, ok1 := body["max_completion_tokens"]
 	cap2, ok2 := body["max_tokens"]
 	if !ok1 && !ok2 {
-		t.Fatalf("探测请求必须带输出上限（max_tokens=1），实际 body=%v", body)
+		t.Fatalf("探测请求必须带输出上限，实际 body=%v", body)
 	}
 	got := cap1
 	if ok2 {
 		got = cap2
 	}
-	if v, isNum := got.(float64); !isNum || v != 1 {
-		t.Fatalf("输出上限必须是 1（成本下限），实际 %v", got)
+	if v, isNum := got.(float64); !isNum || v <= 1 {
+		t.Fatalf("对话探测的输出上限必须大于 1（否则测不出「能对话」），实际 %v", got)
+	}
+	// system + user：真实对话形态的一部分。
+	messages, ok := body["messages"].([]any)
+	if !ok || len(messages) != 2 {
+		t.Fatalf("对话探测必须带 system + user 两条消息，实际 %v", body["messages"])
+	}
+	if role, _ := messages[0].(map[string]any)["role"].(string); role != "system" {
+		t.Fatalf("第一条消息应为 system，实际 %v", messages[0])
+	}
+	// 回显真实回答：这是「能对话」的最终证据。
+	if resp.Reply == "" {
+		t.Fatal("成功时应回显模型真实回答（reply）")
 	}
 	if s, ok := body["stream"]; ok && s == true {
 		t.Fatalf("探测走非流式，不该带 stream=true；body=%v", body)
+	}
+}
+
+// mode=probe 保留旧的最小请求：只要「能推理」，成本压到 1 个 token。
+// 它仍然是批量/高频场景下的省点选项。
+func TestModelTest_ProbeModeStaysMinimal(t *testing.T) {
+	up := recordingProbeUpstream(t, 0, "")
+	st := probeTestStore(t, up.srv.URL, true)
+	h := probeHandler(t, st)
+
+	rec, resp := callTestQuery(t, h, "m1", "mode=probe")
+	if rec.Code != http.StatusOK || resp.Status != "ok" {
+		t.Fatalf("code=%d status=%q message=%q", rec.Code, resp.Status, resp.Message)
+	}
+	if resp.Mode != "probe" {
+		t.Fatalf("响应必须回显 mode，实际 %q", resp.Mode)
+	}
+
+	body := up.lastRequest(t)
+	got := body["max_completion_tokens"]
+	if got == nil {
+		got = body["max_tokens"]
+	}
+	if v, isNum := got.(float64); !isNum || v != 1 {
+		t.Fatalf("probe 模式的输出上限必须是 1，实际 %v", got)
+	}
+	messages, _ := body["messages"].([]any)
+	if len(messages) != 1 {
+		t.Fatalf("probe 模式只发一条消息，实际 %v", body["messages"])
+	}
+}
+
+// mode=无效值必须 400，而不是静默按默认模式跑。
+func TestModelTest_UnknownModeIs400(t *testing.T) {
+	up := recordingProbeUpstream(t, 0, "")
+	h := probeHandler(t, probeTestStore(t, up.srv.URL, true))
+
+	rec, _ := callTestQuery(t, h, "m1", "mode=bogus")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("未知 mode 应 400，实际 %d body=%s", rec.Code, rec.Body.String())
+	}
+	if n := up.hitCount(); n != 0 {
+		t.Fatalf("参数非法时不该打上游，实际 %d 次", n)
 	}
 }
 
@@ -388,5 +455,123 @@ func TestModelTest_NilConfigDoesNotPanic(t *testing.T) {
 	}
 	if resp.Status != "ok" {
 		t.Fatalf("nil cfg 应回落到默认配置并完成探测，got %q message=%q", resp.Status, resp.Message)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 批量对话测试（POST /admin/api/providers/{id}/models/test）
+// ---------------------------------------------------------------------------
+
+func TestModelTestBatch_TestsEveryModelOnce(t *testing.T) {
+	up := recordingProbeUpstream(t, 0, "")
+	st := probeTestStore(t, up.srv.URL, true)
+	ctx := t.Context()
+	for _, item := range []struct{ id, model string }{
+		{"m2", "probe-second"},
+		{"m3", "probe-third"},
+	} {
+		if err := st.CreateUpstreamModel(ctx, &store.UpstreamModel{
+			ID: item.id, ProviderID: "p1", ModelID: item.model,
+		}); err != nil {
+			t.Fatalf("create model %s: %v", item.id, err)
+		}
+	}
+	h := probeHandler(t, st)
+
+	rec := httptest.NewRecorder()
+	h.TestProviderModels(rec, httptest.NewRequest(http.MethodPost,
+		"/admin/api/providers/p1/models/test", nil), "p1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp providerModelTestResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v body=%s", err, rec.Body.String())
+	}
+	if resp.Total != 3 || resp.OK != 3 || resp.Failed != 0 {
+		t.Fatalf("want total=3 ok=3 failed=0, got %+v", resp)
+	}
+	if len(resp.Results) != 3 {
+		t.Fatalf("每个模型都要有一行结果，实际 %d 行", len(resp.Results))
+	}
+	seen := make(map[string]bool, 3)
+	for _, item := range resp.Results {
+		if seen[item.ModelID] {
+			t.Fatalf("模型 %s 在结果里出现了两次", item.ModelID)
+		}
+		seen[item.ModelID] = true
+		if item.Status != "ok" || item.Reply == "" {
+			t.Fatalf("模型 %s 应有 ok + 真实回答，实际 %+v", item.ModelID, item)
+		}
+	}
+	// 三个模型各打一次上游：批量不能漏测，也不能重复计费。
+	if n := up.hitCount(); n != 3 {
+		t.Fatalf("应有 3 次上游调用，实际 %d 次", n)
+	}
+}
+
+// 批量测试不能把「整批一个状态」当成结果：红的那些必须逐条带上原因。
+func TestModelTestBatch_ReportsPerModelFailure(t *testing.T) {
+	up := recordingProbeUpstream(t, http.StatusForbidden,
+		`{"error":{"message":"This model is not available in your region","type":"invalid_request_error","code":"region_restricted"}}`)
+	st := probeTestStore(t, up.srv.URL, true)
+	h := probeHandler(t, st)
+
+	rec := httptest.NewRecorder()
+	h.TestProviderModels(rec, httptest.NewRequest(http.MethodPost,
+		"/admin/api/providers/p1/models/test", nil), "p1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("上游报错是测试结论，管理接口仍应 200；got %d", rec.Code)
+	}
+	var resp providerModelTestResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.Failed != 1 || resp.OK != 0 || len(resp.Results) != 1 {
+		t.Fatalf("want failed=1 ok=0，实际 %+v", resp)
+	}
+	item := resp.Results[0]
+	if item.Status != "error" {
+		t.Fatalf("status 应为 error，实际 %q", item.Status)
+	}
+	if item.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("必须带出上游状态码 403，实际 %d", item.HTTPStatus)
+	}
+	if !strings.Contains(item.Message, "not available in your region") {
+		t.Fatalf("必须原样透出上游原因，实际 %q", item.Message)
+	}
+	if item.Hint == "" {
+		t.Fatal("失败必须给下一步动作（hint），否则用户只能自己翻译英文错误")
+	}
+}
+
+// 上游没有任何模型时返回空结果而不是 500。
+func TestModelTestBatch_EmptyProviderReturnsEmptyList(t *testing.T) {
+	up := recordingProbeUpstream(t, 0, "")
+	st := probeTestStore(t, up.srv.URL, true)
+	ctx := t.Context()
+	// probeTestStore 建了 m1；换一个没有任何模型的上游。
+	if err := st.CreateProvider(ctx, &store.Provider{
+		ID: "p2", Slug: "empty", Name: "Empty",
+		Endpoint: up.srv.URL, Protocol: "chat", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := probeHandler(t, st)
+	rec := httptest.NewRecorder()
+	h.TestProviderModels(rec, httptest.NewRequest(http.MethodPost,
+		"/admin/api/providers/p2/models/test", nil), "p2")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp providerModelTestResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.Total != 0 || len(resp.Results) != 0 {
+		t.Fatalf("空上游应返回空列表，实际 %+v", resp)
+	}
+	if n := up.hitCount(); n != 0 {
+		t.Fatalf("没有模型时不该打上游，实际 %d 次", n)
 	}
 }

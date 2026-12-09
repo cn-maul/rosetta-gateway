@@ -140,6 +140,7 @@ func (s *Store) ensureCompatibleSchema(ctx context.Context) error {
 		{"routes", "preferred_model_id", "TEXT REFERENCES upstream_models(id) ON DELETE SET NULL"},
 		{"providers", "connections", "TEXT NOT NULL DEFAULT '[]'"},
 		{"providers", "default_credential_id", "TEXT NOT NULL DEFAULT ''"},
+		{"providers", "connection_health", "TEXT NOT NULL DEFAULT '{}'"},
 		{"upstream_models", "connection_protocol", "TEXT NOT NULL DEFAULT ''"},
 		{"upstream_models", "credential_id", "TEXT NOT NULL DEFAULT ''"},
 		{"upstream_models", "protocol", "TEXT NOT NULL DEFAULT ''"},
@@ -1045,7 +1046,11 @@ var canonicalSchemaStatements = []string{
 		created_at         INTEGER NOT NULL,
 		updated_at         INTEGER NOT NULL,
 		connections        TEXT NOT NULL DEFAULT '[]',
-		default_credential_id TEXT NOT NULL DEFAULT ''
+		default_credential_id TEXT NOT NULL DEFAULT '',
+		-- 每条连接协议最近一次实测的结论（JSON：协议 → {ok,latency_ms,tested_at,message}）。
+		-- 与运行时 Ready 不同：这是管理员做过的一次「这条协议通不通」的记录，
+		-- 用于把测通的协议在界面上标绿；没测过就是空对象，不代表失败。
+		connection_health  TEXT NOT NULL DEFAULT '{}'
 	)`,
 	`CREATE TABLE provider_credentials (
 		id             TEXT PRIMARY KEY,
