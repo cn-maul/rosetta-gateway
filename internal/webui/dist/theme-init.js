@@ -13,16 +13,9 @@
 // 逻辑与 src/App.vue 的 THEME_KEY / 主题三态回退保持一致；改动时两处要同步。
 (function () {
   try {
-    // 默认就是 HeroUI 原生；旧键 / 损坏值都不参与首帧，避免闪回三色主题。
-    var palette = 'hero';
-    var savedPalette = localStorage.getItem('rosetta.pref.palette.v2');
-    if (savedPalette) {
-      try { savedPalette = JSON.parse(savedPalette); } catch (e) { /* 回落 hero */ }
-      if (savedPalette === 'hero' || savedPalette === 'mist' || savedPalette === 'sand') {
-        palette = savedPalette;
-      }
-    }
-    document.documentElement.dataset.palette = palette;
+    // 配色固定为 HeroUI 原生（海盐蓝 / 深青金两套已删除）。
+    // 属性仍然要写：theme.css 用 [data-palette="hero"] 选择扁平化覆盖规则。
+    document.documentElement.dataset.palette = 'hero';
     var saved = localStorage.getItem('rosetta_gw_theme');
     // saved === 'system'（或未设置）时跟随系统，'light' 时强制浅色。
     var dark = saved === 'dark' ||

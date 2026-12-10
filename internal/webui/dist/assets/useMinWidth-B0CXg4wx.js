@@ -1,1 +1,0 @@
-import{r as e}from"./rolldown-runtime-XKyaHtl9.js";import{v as t}from"./react-C-Ki0UBj.js";var n=e(t(),1);function r(e){let[t,r]=(0,n.useState)(()=>typeof window>`u`||window.matchMedia(e).matches);return(0,n.useEffect)(()=>{let t=window.matchMedia(e),n=e=>r(e.matches);return r(t.matches),t.addEventListener(`change`,n),()=>t.removeEventListener(`change`,n)},[e]),t}export{r as t};

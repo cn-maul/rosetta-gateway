@@ -1,21 +1,15 @@
 import { Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Link, NavLink, Outlet, useLocation, useMatches, useNavigate } from 'react-router-dom'
 import { Avatar, Button, Dropdown, Label, toast } from '@heroui/react'
-import { Check, ChevronDown, Globe, LogOut, Menu, Moon, Palette, Settings, Sun, UserRound } from 'lucide-react'
+import { ChevronDown, Globe, LogOut, Menu, Moon, Settings, Sun, UserRound } from 'lucide-react'
 import { ApiFail, logout, session } from '../api'
 import type { RouteHandle } from '../router'
-import { usePalette, useTheme } from './theme'
+import { useTheme } from './theme'
 import { BrandMark } from './BrandMark'
 import { loadBranding, useBranding } from './branding'
 import { ADMIN_NAV, USER_NAV } from './nav'
 import { PageFallback } from './PageFallback'
 import { prefetchRoute } from '../pageLoaders'
-
-const PALETTE_SWATCHES = {
-  hero: ['#f4f4f5', '#006fee', '#18181b'],
-  mist: ['#094067', '#3da9fc', '#d83452'],
-  sand: ['#004643', '#f9bc60', '#c53a3a'],
-} as const
 
 const compactLayout = window.matchMedia('(width < 56rem)')
 const canPopover = Object.hasOwn(HTMLElement.prototype, 'popover')
@@ -31,7 +25,6 @@ export function Shell() {
   const navigate = useNavigate()
   const { pathname } = useLocation()
   const { dark, toggle } = useTheme()
-  const { palette, setPalette } = usePalette()
   const { name } = useBranding()
   const matches = useMatches()
   const page = matches.at(-1)?.handle as RouteHandle | undefined
@@ -100,52 +93,6 @@ export function Shell() {
         </Button>
         <span className="workspace-location">{page?.title}</span>
         <div className="ms-auto flex shrink-0 items-center gap-1">
-          <Dropdown>
-            <Dropdown.Trigger aria-label="切换配色" className="workspace-bar-action grid size-9 place-items-center rounded-lg">
-              <Palette size={17} aria-hidden />
-            </Dropdown.Trigger>
-            <Dropdown.Popover>
-              <Dropdown.Menu
-                aria-label="配色"
-                selectionMode="single"
-                disallowEmptySelection
-                selectedKeys={[palette]}
-                onSelectionChange={(keys) => {
-                  if (keys !== 'all') {
-                    setPalette(keys.has('sand') ? 'sand' : keys.has('mist') ? 'mist' : 'hero')
-                  }
-                }}
-              >
-                <Dropdown.Item id="hero" textValue="HeroUI 原生">
-                  <span className="flex items-center gap-1" aria-hidden="true">
-                    {PALETTE_SWATCHES.hero.map((color) => (
-                      <span key={color} className="size-2.5 rounded-full" style={{ background: color }} />
-                    ))}
-                  </span>
-                  <Label>HeroUI 原生</Label>
-                  {palette === 'hero' ? <Check size={14} aria-hidden /> : null}
-                </Dropdown.Item>
-                <Dropdown.Item id="mist" textValue="海盐蓝">
-                  <span className="flex items-center gap-1" aria-hidden="true">
-                    {PALETTE_SWATCHES.mist.map((color) => (
-                      <span key={color} className="size-2.5 rounded-full" style={{ background: color }} />
-                    ))}
-                  </span>
-                  <Label>海盐蓝</Label>
-                  {palette === 'mist' ? <Check size={14} aria-hidden /> : null}
-                </Dropdown.Item>
-                <Dropdown.Item id="sand" textValue="深青金">
-                  <span className="flex items-center gap-1" aria-hidden="true">
-                    {PALETTE_SWATCHES.sand.map((color) => (
-                      <span key={color} className="size-2.5 rounded-full" style={{ background: color }} />
-                    ))}
-                  </span>
-                  <Label>深青金</Label>
-                  {palette === 'sand' ? <Check size={14} aria-hidden /> : null}
-                </Dropdown.Item>
-              </Dropdown.Menu>
-            </Dropdown.Popover>
-          </Dropdown>
           <Button isIconOnly variant="ghost" aria-label={dark ? '切换到亮色模式' : '切换到暗色模式'} onPress={toggle}>
             {dark ? <Sun size={17} aria-hidden /> : <Moon size={17} aria-hidden />}
           </Button>

@@ -23,6 +23,9 @@ export const CHART_COLORS = {
   foreground: 'var(--foreground)',
 } as const
 
+/** 刻度、提示里的数值统一走等宽字体：数字对齐，文字仍用无衬线。 */
+export const CHART_FONT = 'var(--font-mono)'
+
 export function ChartTooltipBox({ title, children }: { title: ReactNode; children: ReactNode }) {
   return (
     <div className="bg-overlay text-overlay-foreground border-separator min-w-40 rounded-lg border px-3 py-2 text-[11.5px] shadow-lg">
@@ -49,7 +52,7 @@ export function TooltipRow({
         ) : null}
         {label}
       </span>
-      <b className="tabular-nums">{value}</b>
+      <b className="font-mono tabular-nums">{value}</b>
     </div>
   )
 }

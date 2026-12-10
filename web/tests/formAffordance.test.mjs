@@ -46,11 +46,13 @@ async function listTsx(dir) {
 test('输入控件的底色与边框在 theme.css 里被显式覆盖', async () => {
   const css = await read('src/theme.css')
 
-  // 底色不能和卡片同色：用 surface-secondary 这条已有的语义令牌，而不是写死色值。
+  // 底色不能沿用 HeroUI 的 --white（暗色下会与卡片同色）：显式落到语义令牌上。
+  // 只保留 HeroUI 原生配色后，亮色沿用 --surface（白色 field + 1px 边框分层），
+  // 暗色由 [data-theme="dark"] 覆盖成自己的 --surface。
   assert.match(
     css,
-    /--field-background:\s*var\(--surface-secondary\)/,
-    'theme.css 必须把 --field-background 退到 --surface-secondary，否则输入框与卡片同色',
+    /--field-background:\s*var\(--surface\)/,
+    'theme.css 必须显式给 --field-background 赋值，不能沿用 HeroUI 的 --white',
   )
   assert.match(
     css,

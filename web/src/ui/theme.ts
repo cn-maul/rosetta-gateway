@@ -5,7 +5,6 @@
 // 首帧防闪（同步脚本），这里负责运行期：切换、系统主题跟随、meta color-scheme 同步。
 // 改主题语义时两处要同步改。
 import { useEffect, useState } from 'react'
-import { oneOf, usePersistedState } from './usePersistedState'
 
 type ThemePref = 'dark' | 'light' | 'system'
 
@@ -75,16 +74,12 @@ export function useTheme() {
   return { dark, toggle }
 }
 
-const palettes = ['hero', 'mist', 'sand'] as const
-const parsePalette = oneOf(palettes)
-
-export function usePalette() {
-  // 新键让旧的三色实验不覆盖 HeroUI 原生默认；用户主动选择后仍会持久化。
-  const [palette, setPalette] = usePersistedState('palette.v2', 'hero', parsePalette)
-
-  useEffect(() => {
-    document.documentElement.dataset.palette = palette
-  }, [palette])
-
-  return { palette, setPalette }
-}
+// 配色只有一套：HeroUI 原生。
+//
+// 历史上还有「海盐蓝」「深青金」两套，已删除。理由：每个组件都要在三套
+// 令牌下各校验一次对比度，而 hero 还要额外写一层扁平化覆盖
+// （theme.css 里 [data-palette="hero"] 那一长串），三套并存时任何新组件
+// 都得写三遍验证 —— 维护成本远高于「多一种观感」的收益。
+//
+// data-palette 属性仍要写出（theme.css 用它选 hero 的覆盖规则），由
+// public/theme-init.js 在首帧完成；运行期不再变化，因此这里没有对应 Hook。

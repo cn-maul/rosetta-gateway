@@ -6,12 +6,14 @@ interface SectionCardProps {
   title?: ReactNode
   actions?: ReactNode
   children: ReactNode
+  className?: string
+  contentClassName?: string
 }
 
-export function SectionCard({ title, actions, children }: SectionCardProps) {
+export function SectionCard({ title, actions, children, className = '', contentClassName = '' }: SectionCardProps) {
   const hasHead = title !== undefined || actions !== undefined
   return (
-    <Card className="section-card gap-0 rounded-xl border border-separator bg-surface p-0 shadow-none">
+    <Card className={`section-card gap-0 rounded-xl border border-separator bg-surface p-0 shadow-none ${className}`}>
       {hasHead ? (
         <Card.Header className="px-5 pt-5 pb-3">
           <div className="flex w-full flex-wrap items-center justify-between gap-3">
@@ -20,7 +22,9 @@ export function SectionCard({ title, actions, children }: SectionCardProps) {
           </div>
         </Card.Header>
       ) : null}
-      <Card.Content className={hasHead ? 'px-5 pb-5' : 'p-5'}>{children}</Card.Content>
+      <Card.Content className={(hasHead ? 'px-5 pb-5' : 'p-5') + (contentClassName ? ' ' + contentClassName : '')}>
+        {children}
+      </Card.Content>
     </Card>
   )
 }

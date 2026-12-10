@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { Alert, Button, ListBox, Select, ToggleButton, ToggleButtonGroup } from '@heroui/react'
-import { Area, Bar, CartesianGrid, ComposedChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { Alert, Button, ListBox, Select } from '@heroui/react'
+import { Bar, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { ArrowRight, RefreshCw } from 'lucide-react'
 import { api, isAdmin } from '../api'
 import { RequestGeneration } from '../asyncState'
@@ -10,11 +10,11 @@ import { fmtNum, fmtPercent, fmtSec, fmtTokens } from '../fmt'
 import { rangeBounds } from '../range'
 import type { Stats, UsageGroupEntry } from '../types'
 import { bucketForPoint, buildUsageSeries, type UsageBucket } from '../usageSeries'
-import { CHART_COLORS, ChartEmpty, ChartTooltipBox, TooltipRow } from '../ui/chart'
+import { CHART_COLORS, CHART_FONT, ChartEmpty, ChartTooltipBox, TooltipRow } from '../ui/chart'
+import { Meter, MetricDeck, MiniBars, ProgressRing, Sparkline } from '../ui/MetricDeck'
 import { PageHeader } from '../ui/PageHeader'
 import { SectionCard } from '../ui/SectionCard'
 import { SkeletonBlock } from '../ui/SkeletonBlock'
-import { StatStrip } from '../ui/StatStrip'
 import { oneOf, usePersistedState } from '../ui/usePersistedState'
 
 const ranges = [
@@ -28,9 +28,6 @@ const ranges = [
 ]
 const isRangeKey = oneOf(ranges.map(({ key }) => key))
 const defaultRange = ranges[2]
-
-const isMetric = oneOf(['count', 'tokens'] as const)
-type Metric = 'count' | 'tokens'
 
 interface PanelResult<Data> {
   data: Data | null
@@ -56,7 +53,6 @@ export function Overview() {
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const [preferredRange, setPreferredRange] = usePersistedState('overview.range', defaultRange.key, isRangeKey)
-  const [metric, setMetric] = usePersistedState<Metric>('overview.metric', 'count', isMetric)
   const range = ranges.find(({ key }) => key === (params.get('range') ?? preferredRange)) ?? defaultRange
   const [result, setResult] = useState<OverviewResult | null>(null)
   const [loading, setLoading] = useState(true)
@@ -153,8 +149,6 @@ export function Overview() {
           </Link>
         }
       />
-      <GatewayIntro admin={admin} />
-
       <section aria-labelledby="gateway-traffic-title" className="grid min-w-0 gap-4">
         <header className="flex flex-wrap items-center justify-between gap-3">
           <h2 id="gateway-traffic-title" className="text-xl font-semibold tracking-tight">调用概况</h2>
@@ -172,65 +166,75 @@ export function Overview() {
                 })
               }}
             >
-              <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
+              <Select.Trigger className="h-10"><Select.Value /><Select.Indicator /></Select.Trigger>
               <Select.Popover>
                 <ListBox aria-label="统计时间范围选项">
                   {ranges.map(({ key, label }) => <ListBox.Item key={key} id={key} textValue={label}>{label}</ListBox.Item>)}
                 </ListBox>
               </Select.Popover>
             </Select>
-            <Button size="sm" variant="secondary" isDisabled={busy} onPress={() => void load()}>
+            <Button className="h-10" variant="secondary" isDisabled={busy} onPress={() => void load()}>
               <RefreshCw size={15} aria-hidden /> 刷新
             </Button>
           </div>
         </header>
 
         {current?.stats.error ? <LoadError message={current.stats.error} stale={stats !== null} /> : null}
-        <OverviewMetrics stats={stats} busy={busy} />
+        <OverviewMetrics stats={stats} busy={busy} buckets={buckets} />
 
-        <div className="gateway-traffic-grid">
-          <SectionCard
-            title="调用趋势"
-            actions={
-              <ToggleButtonGroup
-                aria-label="趋势指标"
-                selectionMode="single"
-                disallowEmptySelection
-                selectedKeys={[metric]}
-                onSelectionChange={(keys) => {
-                  const [key] = keys
-                  const next = isMetric(key)
-                  if (next !== null) setMetric(next)
-                }}
-              >
-                <ToggleButton id="count" size="sm">请求</ToggleButton>
-                <ToggleButton id="tokens" size="sm">Token</ToggleButton>
-              </ToggleButtonGroup>
-            }
-          >
-            {current?.trend.error ? <LoadError message={current.trend.error} stale={current.trend.data !== null} /> : null}
-            {buckets.length > 0 ? (
-              <TrendChart buckets={buckets} metric={metric} onPick={openDay} />
-            ) : busy ? (
-              <SkeletonBlock className="h-[240px] w-full" />
-            ) : !current?.trend.error || current.trend.data ? (
-              <ChartEmpty text="所选时段还没有调用记录" />
-            ) : null}
+        <div className="gateway-traffic-grid dash-tray">
+          <SectionCard>
+            <div className="flex flex-col gap-4">
+              <header className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                  <h3 className="text-muted text-xs font-medium">调用趋势</h3>
+                  <span className="metric-value text-2xl font-semibold leading-none">
+                    {stats ? fmtNum(stats.total_requests) : '—'}
+                  </span>
+                  <span className="text-muted text-xs">次请求 · {range.label}</span>
+                </div>
+                <div className="text-muted flex shrink-0 items-center gap-4 text-xs">
+                  <span className="flex items-center gap-2">
+                    <span aria-hidden className="bg-accent size-2 rounded-sm" />请求
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span aria-hidden className="border-muted w-4 border-t-2 border-dashed" />Token
+                  </span>
+                </div>
+              </header>
+
+              {current?.trend.error ? <LoadError message={current.trend.error} stale={current.trend.data !== null} /> : null}
+              {buckets.length > 0 ? (
+                <TrendChart buckets={buckets} onPick={openDay} />
+              ) : busy ? (
+                <SkeletonBlock className="h-60 w-full" />
+              ) : !current?.trend.error || current.trend.data ? (
+                <ChartEmpty text="所选时段还没有调用记录" />
+              ) : null}
+              {buckets.length > 0 ? <TrendSummary buckets={buckets} /> : null}
+            </div>
           </SectionCard>
 
-          <SectionCard title="请求结果" actions={stats ? (
-            <Link className="tone-secondary tone-strong text-sm font-medium hover:underline" to={{
-              pathname: '/history',
-              search: new URLSearchParams({
-                from: String(stats.requested_from),
-                to: String(stats.requested_to),
-              }).toString(),
-            }}>查看明细</Link>
-          ) : undefined}>
+          <SectionCard
+            className="h-full"
+            contentClassName="flex flex-1 flex-col"
+            title="请求结果"
+            actions={stats ? (
+              <Link className="tone-secondary tone-strong text-sm font-medium hover:underline" to={{
+                pathname: '/history',
+                search: new URLSearchParams({
+                  from: String(stats.requested_from),
+                  to: String(stats.requested_to),
+                }).toString(),
+              }}>查看明细</Link>
+            ) : undefined}
+          >
             <RequestOutcomes stats={stats} />
           </SectionCard>
         </div>
       </section>
+
+      <GatewayIntro admin={admin} />
     </div>
   )
 }
@@ -243,55 +247,135 @@ function LoadError({ message, stale }: { message: string; stale: boolean }) {
   )
 }
 
-function OverviewMetrics({ stats, busy }: { stats: Stats | null; busy: boolean }) {
+function OverviewMetrics({ stats, busy, buckets }: { stats: Stats | null; busy: boolean; buckets: UsageBucket[] }) {
   const completed = stats ? stats.success_count + stats.error_count : 0
+  const rate = stats && completed > 0 ? stats.success_count / completed : null
+  const counts = buckets.map((bucket) => bucket.count)
+  const tokens = buckets.map((bucket) => bucket.tokens)
+  const ttfb = stats && stats.ttfb_samples > 0 ? stats.avg_ttfb_ms / 1000 : null
+  const hasCounts = counts.some((value) => value > 0)
+  const hasTokens = tokens.some((value) => value > 0)
   return (
-    <StatStrip
+    <MetricDeck
       ariaLabel="调用指标"
       loading={busy}
       items={[
-        { label: '请求数', value: stats ? fmtNum(stats.total_requests) : '—', tone: 'primary' },
-        { label: 'Token 用量', value: stats ? fmtTokens(stats.total_tokens) : '—', tone: 'secondary' },
-        { label: '成功率', value: stats && completed > 0 ? `${fmtPercent(stats.success_count / completed)}%` : '—', tone: 'highlight' },
-        { label: '平均首字延迟', value: stats && stats.ttfb_samples > 0 ? `${fmtSec(stats.avg_ttfb_ms)} s` : '—', tone: 'primary' },
+        {
+          label: '请求数',
+          value: stats ? fmtNum(stats.total_requests) : '—',
+          visual: hasCounts ? <Sparkline points={counts} color="var(--accent)" fill /> : undefined,
+        },
+        {
+          label: 'Token 用量',
+          value: stats ? fmtTokens(stats.total_tokens) : '—',
+          visual: hasTokens ? <MiniBars points={tokens} /> : undefined,
+        },
+        {
+          label: '成功率',
+          value: rate !== null ? `${fmtPercent(rate)}%` : '—',
+          visual: <ProgressRing value={rate ?? 0} />,
+        },
+        {
+          label: '首字延迟',
+          unit: '秒',
+          value: ttfb !== null ? fmtSec(stats!.avg_ttfb_ms) : '—',
+          visual: ttfb !== null ? <Meter value={ttfb} max={2} /> : undefined,
+        },
       ]}
     />
   )
 }
 
 function RequestOutcomes({ stats }: { stats: Stats | null }) {
-  const outcomes = [
-    { label: '成功', count: stats?.success_count, tone: 'bg-success' },
-    { label: '失败', count: stats?.error_count, tone: 'bg-danger' },
-    { label: '取消', count: stats?.canceled_count, tone: 'bg-muted' },
+  const success = stats?.success_count ?? 0
+  const failed = stats?.error_count ?? 0
+  const canceled = stats?.canceled_count ?? 0
+  const total = success + failed + canceled
+  const share = (count: number) => (total > 0 ? (count / total) * 100 : 0)
+  const rows = [
+    { label: '成功', count: success, tone: 'bg-accent' },
+    { label: '失败', count: failed, tone: 'bg-danger' },
+    { label: '取消', count: canceled, tone: 'bg-muted/40' },
   ]
   return (
-    <ul className="divide-y divide-separator">
-      {outcomes.map(({ label, count, tone }) => (
-        <li key={label} className="flex min-h-12 items-center gap-3 text-sm">
-          <span aria-hidden className={`size-2 rounded-full ${tone}`} />
-          {label}
-          <span className="ms-auto font-semibold tabular-nums">{count === undefined ? '—' : fmtNum(count)}</span>
-        </li>
-      ))}
-    </ul>
+    <div className="flex h-full flex-col gap-4">
+      <div
+        className="bg-surface-secondary flex h-2 overflow-hidden rounded-full"
+        role="img"
+        aria-label={stats ? `成功 ${success} 次，失败 ${failed} 次，取消 ${canceled} 次` : '请求结果构成'}
+      >
+        {stats && total > 0
+          ? rows.filter((row) => row.count > 0).map((row) => (
+              <span key={row.label} className={row.tone} style={{ width: `${share(row.count)}%` }} />
+            ))
+          : null}
+      </div>
+      <ul className="divide-y divide-separator">
+        {rows.map((row) => (
+          <li key={row.label} className="flex min-h-9 items-center gap-2 text-sm">
+            <span aria-hidden className={`size-2 shrink-0 rounded-full ${row.tone}`} />
+            <span>{row.label}</span>
+            <span className="metric-value text-muted ms-auto w-12 text-right text-xs">
+              {stats && total > 0 ? `${fmtPercent(share(row.count) / 100)}%` : '—'}
+            </span>
+            <span className="metric-value w-16 text-right">
+              {stats ? fmtNum(row.count) : '—'}
+            </span>
+          </li>
+        ))}
+      </ul>
+      <p className="border-separator text-muted mt-auto border-t pt-3 text-xs">
+        <OutcomeInsight stats={stats} />
+      </p>
+    </div>
   )
 }
 
-function TrendChart({ buckets, metric, onPick }: {
+function OutcomeInsight({ stats }: { stats: Stats | null }) {
+  if (!stats) return <>—</>
+  const failed = stats.error_count
+  const canceled = stats.canceled_count
+  const completed = stats.success_count + failed
+  if (completed === 0) {
+    return canceled > 0
+      ? <>仅有 {fmtNum(canceled)} 次取消，暂无成功或失败的请求</>
+      : <>所选时段还没有请求</>
+  }
+  return (
+    <>
+      成功率 <b className="metric-value text-accent">{fmtPercent(stats.success_count / completed)}%</b>
+      {failed > 0
+        ? <>，失败 <b className="metric-value text-foreground">{fmtNum(failed)}</b> 次待排查</>
+        : <>，无失败请求</>}
+    </>
+  )
+}
+
+function TrendSummary({ buckets }: { buckets: UsageBucket[] }) {
+  const peak = buckets.reduce((best, bucket) => (bucket.count > best.count ? bucket : best), buckets[0])
+  const tokens = buckets.reduce((sum, bucket) => sum + bucket.tokens, 0)
+  return (
+    <p className="border-separator text-muted flex flex-wrap items-center gap-x-2 gap-y-1 border-t pt-3 text-xs">
+      峰值
+      <b className="metric-value text-foreground font-medium">{peak.labFull}</b>
+      <span aria-hidden>·</span>
+      <b className="metric-value text-foreground font-medium">{fmtNum(peak.count)}</b> 次
+      <span aria-hidden>·</span>
+      合计 <b className="metric-value text-foreground font-medium">{fmtTokens(tokens)}</b> Token
+    </p>
+  )
+}
+
+function TrendChart({ buckets, onPick }: {
   buckets: UsageBucket[]
-  metric: Metric
   onPick: (bucket: UsageBucket) => void
 }) {
-  const gradient = useId()
-  const format = metric === 'tokens' ? fmtTokens : fmtNum
-  const color = metric === 'tokens' ? CHART_COLORS.info : CHART_COLORS.accent
   return (
-    <figure aria-label={metric === 'tokens' ? 'Token 趋势' : '请求趋势'}>
+    <figure aria-label="调用趋势">
       <ResponsiveContainer width="100%" height={240}>
         <ComposedChart
           data={buckets}
-          margin={{ top: 8, right: 8, bottom: 0, left: 0 }}
+          margin={{ top: 8, right: 0, bottom: 0, left: 0 }}
           className="cursor-pointer"
           accessibilityLayer
           onClick={(state) => {
@@ -299,37 +383,32 @@ function TrendChart({ buckets, metric, onPick }: {
             if (bucket) onPick(bucket)
           }}
         >
-          <defs>
-            <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={color} stopOpacity={0.26} />
-              <stop offset="100%" stopColor={color} stopOpacity={0.03} />
-            </linearGradient>
-          </defs>
-          <CartesianGrid stroke={CHART_COLORS.grid} strokeDasharray="4 5" vertical={false} />
+          <CartesianGrid stroke={CHART_COLORS.grid} strokeDasharray="2 6" vertical={false} />
           <XAxis dataKey="key" interval="preserveStartEnd" minTickGap={18} axisLine={false} tickLine={false}
-            tick={{ fill: CHART_COLORS.muted, fontSize: 11 }}
+            tick={{ fill: CHART_COLORS.muted, fontSize: 11, fontFamily: CHART_FONT }}
             tickFormatter={(key: string) => buckets.find((bucket) => bucket.key === key)?.labFull ?? key}
           />
-          <YAxis width={48} allowDecimals={false} axisLine={false} tickLine={false} tickFormatter={format}
-            tick={{ fill: CHART_COLORS.muted, fontSize: 11 }}
+          <YAxis yAxisId="count" width={44} allowDecimals={false} axisLine={false} tickLine={false} tickFormatter={fmtNum}
+            tick={{ fill: CHART_COLORS.muted, fontSize: 11, fontFamily: CHART_FONT }}
           />
-          <Tooltip content={({ active, payload }) => {
+          <YAxis yAxisId="tokens" orientation="right" width={48} allowDecimals={false} axisLine={false} tickLine={false}
+            tickFormatter={fmtTokens}
+            tick={{ fill: CHART_COLORS.muted, fontSize: 11, fontFamily: CHART_FONT }}
+          />
+          <Tooltip cursor={{ fill: CHART_COLORS.grid, fillOpacity: 0.35 }} content={({ active, payload }) => {
             if (!active || !payload?.length) return null
             const row = payload[0].payload as UsageBucket
             return (
               <ChartTooltipBox title={row.tip}>
-                <TooltipRow label="请求" value={fmtNum(row.count)} />
-                <TooltipRow label="Token" value={fmtTokens(row.tokens)} />
+                <TooltipRow color={CHART_COLORS.accent} label="请求" value={fmtNum(row.count)} />
+                <TooltipRow color={CHART_COLORS.muted} label="Token" value={fmtTokens(row.tokens)} />
               </ChartTooltipBox>
             )
           }} />
-          {metric === 'count' ? (
-            <Bar dataKey="count" fill={color} radius={[4, 4, 0, 0]} maxBarSize={36} isAnimationActive={false} />
-          ) : (
-            <Area type="monotone" dataKey="tokens" stroke={color} strokeWidth={2} fill={`url(#${gradient})`}
-              dot={buckets.length === 1} isAnimationActive={false}
-            />
-          )}
+          <Bar yAxisId="count" dataKey="count" fill={CHART_COLORS.accent} radius={[4, 4, 0, 0]} maxBarSize={28} isAnimationActive={false} />
+          <Line yAxisId="tokens" type="monotone" dataKey="tokens" stroke={CHART_COLORS.muted} strokeWidth={1.5}
+            strokeDasharray="4 4" dot={false} isAnimationActive={false}
+          />
         </ComposedChart>
       </ResponsiveContainer>
     </figure>

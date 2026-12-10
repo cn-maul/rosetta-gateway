@@ -14,6 +14,11 @@
   --container-app: 82rem;
   --spacing-gutter: clamp(1rem, 3vw, 2.75rem);
 
+  /* 仪表盘刻度：间距一律走 4px 基准（.5/.75/1/1.5rem）；
+     灰托与白卡的圆角联动，外圆角 = 内圆角 + 底托内边距。 */
+  --dash-radius: 0.75rem;
+  --dash-tray-pad: 0.5rem;
+
   /* 滚动条改成细轨：宽表的横向滚动条原来是一整条灰带，压在最后一行下面，
      比表格本身更显眼。这里统一 WebKit 与 Firefox 两条路径。 */
   --sb-size: 8px;
@@ -93,6 +98,8 @@ body {
   --overlay: var(--surface);
   --surface-secondary: oklch(0.9524 0.0013 286.37);
   --surface-tertiary: oklch(0.9373 0.0013 286.37);
+  /* 指标卡灰托：亮色比页面底色再深一档，白卡浮在上面。 */
+  --dash-tray-bg: var(--surface-secondary);
   --border: oklch(0.9 0.004 286.32);
   --separator: oklch(0.92 0.004 286.32);
   --muted: oklch(0.5517 0.0138 285.94);
@@ -116,84 +123,6 @@ body {
   --gateway-wash: var(--surface-secondary);
   --gateway-wash-2: var(--surface-secondary);
   --gateway-wash-3: var(--surface-secondary);
-}
-/* 旧「海盐蓝」配色保留为可选主题，不再是默认值。 */
-[data-palette="mist"] {
-  --nav-bg: #094067;
-  --nav-fg: #f4fbff;
-  --nav-muted: #b7d4e6;
-  --nav-hover: color-mix(in oklab, #ffffff 11%, transparent);
-  --nav-active-bg: #3da9fc;
-  --nav-active-fg: #062a45;
-  --page-tint: #d8eefe;
-  --accent: #126b9e;
-  --accent-bright: #3da9fc;
-  --accent-foreground: #fff;
-  --accent-soft: #d9ecfa;
-  --accent-soft-foreground: #0b4c74;
-  --info: #087f8c;
-  --info-strong: #07636d;
-  --info-foreground: #fff;
-  --info-soft: #d9f2f1;
-  --highlight: #d83452;
-  --highlight-strong: #a91a35;
-  --highlight-foreground: #fff;
-  --highlight-soft: #fde3e9;
-  --background: var(--page-tint);
-  --foreground: #122c3b;
-  --surface: #fffffe;
-  --surface-secondary: #e7f4fc;
-  --surface-tertiary: #d5ebf7;
-  --border: #b7d7e8;
-  --separator: #d1e5f0;
-  --muted: #4f6b7a;
-  --gateway-wash: #cfeaff;
-  --gateway-wash-2: #d6f5ee;
-  --gateway-wash-3: #ffe0e6;
-  --success: oklch(0.58 0.12 166);
-  --warning: oklch(0.68 0.13 70);
-  --danger: oklch(0.58 0.18 24);
-  --default: var(--surface-secondary);
-  --radius: 0.625rem;
-  --surface-shadow: 0 1px 2px oklch(0.2 0.02 190 / 0.04), 0 10px 30px -24px oklch(0.2 0.02 190 / 0.25);
-  --field-shadow: none;
-  --field-background: var(--surface-secondary);
-  --field-border: var(--border);
-  --field-border-width: 1px;
-}
-[data-palette="sand"] {
-  /* 深青 + 金 + 陶红：同样按「框架 / 操作 / 强调」分配面积。 */
-  --nav-bg: #004643;
-  --nav-fg: #f7fffb;
-  --nav-muted: #b6d9ce;
-  --nav-hover: color-mix(in oklab, #ffffff 12%, transparent);
-  --nav-active-bg: #f9bc60;
-  --nav-active-fg: #2c2103;
-  --page-tint: #e6f2ed;
-  --accent: #0f766e;
-  --accent-bright: #2aa79b;
-  --accent-foreground: #fff;
-  --accent-soft: #d9eee8;
-  --accent-soft-foreground: #084f49;
-  --info: #9a6700;
-  --info-strong: #7a5000;
-  --info-foreground: #fff;
-  --info-soft: #fdf0d5;
-  --highlight: #c53a3a;
-  --highlight-strong: #9e2525;
-  --highlight-foreground: #fff;
-  --highlight-soft: #fbe5e2;
-  --background: var(--page-tint);
-  --foreground: #18332d;
-  --surface: #fffffe;
-  --surface-secondary: #edf5f0;
-  --surface-tertiary: #dfece5;
-  --border: #bfd6cb;
-  --separator: #d7e6de;
-  --muted: #526b62;
-  --gateway-wash: #fdf0d5;
-  --gateway-wash-2: #d9f0e7;
-  --gateway-wash-3: #fbe5e2;
 }
 [data-theme="dark"] {
   color-scheme: dark;
@@ -223,6 +152,9 @@ body {
   --overlay: var(--surface);
   --surface-secondary: oklch(0.257 0.0037 286.14);
   --surface-tertiary: oklch(0.2721 0.0024 247.91);
+  /* 暗色下 HeroUI 的 surface-secondary 比卡片更亮；灰托要沉下去，
+     保持「页面 < 灰托 < 白卡」的灰阶层级。 */
+  --dash-tray-bg: oklch(0.166 0.006 286);
   --border: oklch(0.28 0.006 286.033);
   --separator: oklch(0.25 0.006 286.033);
   --muted: oklch(0.705 0.015 286.067);
@@ -239,77 +171,6 @@ body {
   --gateway-wash: var(--surface-secondary);
   --gateway-wash-2: var(--surface-secondary);
   --gateway-wash-3: var(--surface-secondary);
-}
-[data-theme="dark"][data-palette="mist"] {
-  --nav-bg: #061826;
-  --nav-fg: #eff9ff;
-  --nav-muted: #9cbcd1;
-  --nav-hover: color-mix(in oklab, #ffffff 9%, transparent);
-  --nav-active-bg: #58b8ff;
-  --nav-active-fg: #04131f;
-  --page-tint: #081521;
-  --accent: #58b8ff;
-  --accent-bright: #58b8ff;
-  --accent-foreground: #04131f;
-  --accent-soft: color-mix(in oklab, var(--accent) 20%, transparent);
-  --accent-soft-foreground: #a9dcff;
-  --info: #5de0cf;
-  --info-strong: #92f0e4;
-  --info-foreground: #041b19;
-  --info-soft: color-mix(in oklab, var(--info) 19%, transparent);
-  --highlight: #ff7a92;
-  --highlight-strong: #ffb0be;
-  --highlight-foreground: #2b0710;
-  --highlight-soft: color-mix(in oklab, var(--highlight) 20%, transparent);
-  --background: var(--page-tint);
-  --foreground: #edf7fb;
-  --surface: #102332;
-  --overlay: var(--surface);
-  --surface-secondary: #173244;
-  --surface-tertiary: #1e4055;
-  --border: #2d5168;
-  --surface-shadow: none;
-  --separator: #203b4e;
-  --muted: #a6c1d2;
-  --success: oklch(0.76 0.11 166);
-  --warning: oklch(0.79 0.12 72);
-  --danger: oklch(0.7 0.16 24);
-  --gateway-wash: #123450;
-  --gateway-wash-2: #0e3d3a;
-  --gateway-wash-3: #4a1f2a;
-}
-[data-theme="dark"][data-palette="sand"] {
-  --nav-bg: #032b28;
-  --nav-fg: #f5fffb;
-  --nav-muted: #acd5c9;
-  --nav-hover: color-mix(in oklab, #ffffff 10%, transparent);
-  --nav-active-bg: #ffd17a;
-  --nav-active-fg: #2b2106;
-  --page-tint: #071614;
-  --accent: #6bd6c8;
-  --accent-bright: #6bd6c8;
-  --accent-foreground: #031b19;
-  --accent-soft: color-mix(in oklab, var(--accent) 18%, transparent);
-  --accent-soft-foreground: #a4f0e5;
-  --info: #ffd17a;
-  --info-strong: #ffe0a8;
-  --info-foreground: #291e05;
-  --info-soft: color-mix(in oklab, var(--info) 18%, transparent);
-  --highlight: #ff8a7f;
-  --highlight-strong: #ffb8b1;
-  --highlight-foreground: #2d0907;
-  --highlight-soft: color-mix(in oklab, var(--highlight) 18%, transparent);
-  --background: var(--page-tint);
-  --foreground: #f1faf6;
-  --surface: #102622;
-  --surface-secondary: #19332d;
-  --surface-tertiary: #22433b;
-  --border: #2f5149;
-  --separator: #224039;
-  --muted: #a8c9bf;
-  --gateway-wash: #453719;
-  --gateway-wash-2: #113b34;
-  --gateway-wash-3: #46231f;
 }
 /* 三色语义别名：组件只需要挂 tone-*，颜色随亮暗与配色切换。 */
 .tone-primary {
@@ -437,22 +298,27 @@ body {
   }
 
   .workspace-nav-group {
-    margin-block-end: 1.25rem;
+    margin-block-end: 1.5rem;
 
-    p { padding-inline: .75rem; margin-block-end: .45rem; font-size: .72rem; font-weight: 600; letter-spacing: .055em; color: var(--nav-muted); }
+    /* 侧栏两条共用对齐边：图标列（= 分组标题左边缘）与文字列。
+       链接改成两列网格后，图标 18px、文字 14px 各自竖向对齐。 */
+    p { padding-inline: .75rem; margin-block-end: .5rem; font-size: .72rem; font-weight: 600; letter-spacing: .055em; color: var(--nav-muted); }
     ul { list-style: none; display: grid; gap: .25rem; }
     a {
-      display: flex;
+      display: grid;
+      grid-template-columns: 1.125rem minmax(0, 1fr);
       align-items: center;
-      gap: .7rem;
-      min-block-size: 2.65rem;
-      padding: .45rem .75rem;
-      border-radius: .65rem;
+      column-gap: .75rem;
+      min-block-size: 2.5rem;
+      padding: .5rem .75rem;
+      border-radius: var(--radius);
       border: 1px solid transparent;
       font-size: .875rem;
       color: var(--nav-muted);
       text-decoration: none;
       transition: background-color .15s ease, color .15s ease, border-color .15s ease;
+
+      & > svg { inline-size: 1.125rem; block-size: 1.125rem; }
 
       &:hover { background: var(--nav-hover); color: var(--nav-fg); }
       &[aria-current="page"] {
@@ -535,6 +401,51 @@ body {
     &[data-tone="danger"] { --stat-tone: var(--danger); }
   }
   .stat-strip-value { color: var(--stat-strong, var(--foreground)); }
+
+  /* 指标卡：白卡嵌灰托。外圆角严格 = 内圆角 + 底托内边距，
+     间距与内边距统一走 4px 刻度，卡片之间的间隔固定为 8px。 */
+  .metric-tray {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--dash-tray-pad);
+    padding: var(--dash-tray-pad);
+    border: 1px solid var(--separator);
+    border-radius: calc(var(--dash-radius) + var(--dash-tray-pad));
+    background: var(--dash-tray-bg);
+  }
+  .metric-card {
+    display: flex;
+    flex-direction: column;
+    gap: .25rem;
+    min-inline-size: 0;
+    padding: 1rem;
+    border: 1px solid var(--separator);
+    border-radius: var(--dash-radius);
+    background: var(--surface);
+  }
+  /* 趋势 / 构成同样沿用灰托：底托放大后只换网格列宽。 */
+  .dash-tray {
+    padding: var(--dash-tray-pad);
+    border: 1px solid var(--separator);
+    border-radius: calc(var(--dash-radius) + var(--dash-tray-pad));
+    background: var(--dash-tray-bg);
+  }
+  /* 规则：文字用无衬线、数字用等宽。 */
+  .metric-value {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -.01em;
+  }
+  .metric-visual {
+    display: flex;
+    align-items: flex-end;
+    block-size: 2.5rem;
+    margin-block-start: auto;
+  }
+
+  @container workspace-main (inline-size >= 44rem) {
+    .metric-tray { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
 
   .section-card {
     position: relative;
@@ -668,7 +579,8 @@ body {
 
   @container workspace-main (inline-size >= 52rem) {
     .gateway-intro { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
-    .gateway-traffic-grid { grid-template-columns: minmax(0, 1fr) minmax(15rem, .44fr); }
+    /* 下方分块：趋势图 2/3，构成模块 1/3。 */
+    .gateway-traffic-grid { grid-template-columns: minmax(0, 2fr) minmax(17rem, 1fr); }
   }
 
   @media (forced-colors: active) {
